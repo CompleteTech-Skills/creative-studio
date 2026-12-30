@@ -141,7 +141,7 @@ def worker_trajectory_checks():
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
     names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','slab_faces','slab_detour','can_reach_slab_side',
            'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','initial_overlaps',
-           'energy_gain','check_trajectories'}
+           'energy_gain','REBOUND_LIMIT','REBOUND_SETTLE_STEPS','dead_rebound','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
     namespace=vars(physics_rigid).copy()
@@ -170,7 +170,7 @@ class TrajectoryCheckTests(unittest.TestCase):
     def body(self,identifier,mode,shape,translation,*,rotation=(0,0,0,1),mass=1):
         shape=dict(type='box',size=list(shape)) if isinstance(shape,(tuple,list)) else dict(type='sphere',radius=shape)
         return dict(id=identifier,mode=mode,transform=dict(translation=list(translation),rotation=list(rotation)),
-            mass=dict(kilograms=mass if mode=='dynamic' else 0),colliders=[dict(shape=shape)])
+            mass=dict(kilograms=mass if mode=='dynamic' else 0),colliders=[dict(shape=shape,material='surface')])
 
     def check(self,bodies,paths,**options):
         """Return the message and last valid frame, or None when accepted."""
@@ -187,12 +187,12 @@ class TrajectoryCheckTests(unittest.TestCase):
         return self.worker['initial_overlaps'](bodies)
 
     def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1,
-                           half_extents=None):
+                           half_extents=None,restitution=1,turns=()):
         world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
-            solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
+            materials=[dict(id='surface',restitution=restitution)],solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
-            rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
+            rotation=dict(turns)[b['id']][k] if b['id'] in dict(turns) else b['transform']['rotation']) for b in bodies]) for k in range(count)]
         native=deepcopy(bodies)
         for body,pose in zip(native,states[0]['bodies']):
             body['transform']=pose
@@ -781,6 +781,85 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertEqual(failure.body_ids,['ball'])
         self.assertIsNone(self.check(bodies,paths))
 
+    # Center heights of a .5 m box dropped on a .2 m, 1 kg box at restitution 0,
+    # sampled at 24 fps from the impact on. Both should end at .45.
+    # 10 kg from 3 m at 2400 solver steps a second: it bounces and falls off later.
+    REBOUND_10_FROM_3M=[.4627,.5191,.5585,.5808,.5861,.5744,.5456,.5124]
+    # 1 kg from 3 m and 10 kg from 1 m at 240: pushed out of a normal penetration.
+    PUSHED_1_FROM_3M=[.4344,.4749,.4985,.505,.4945,.4669,.4516,.4518]
+    PUSHED_10_FROM_1M=[.4475,.4637,.4628,.4553,.45,.4512,.4504,.4499]
+
+    def rebound(self,gap,after,*,mass=10,thrown=None,beside=.6,**options):
+        """Drop a box on a light one, then follow the recorded heights."""
+        top=.45+gap;fall=[top-9.81*(k/24)**2/2 for k in range(100)]
+        fall=[y for y in fall if y>.47];heights=fall+after
+        bodies=[self.body('light','dynamic',(.2,.2,.2),(0,.1,0)),self.body('heavy','dynamic',(.5,.5,.5),(0,top,0),mass=mass),
+                self.body('floor','static',(10,1,10),(0,-.5,0))]
+        paths=dict(light=[(0,.1,0)]*len(heights),heavy=[(0,y,0) for y in heights])
+        if thrown:
+            # Another body lands at the same moment and could pay for the rebound.
+            bodies.append(self.body('other','dynamic',(.5,.5,.5),(beside,top,0),mass=thrown))
+            paths['other']=[(beside,max(.25,top-9.81*(k/24)**2/2),0) for k in range(len(heights))]
+        options.setdefault('restitution',0)
+        return self.trajectory_failure(bodies,paths,**options),len(fall)-1
+
+    def test_recorded_rebound_without_restitution_is_refused(self):
+        failure,last=self.rebound(3,self.REBOUND_10_FROM_3M,step=2400)
+        self.assertIsNotNone(failure)
+        self.assertEqual(failure.body_ids,['heavy','light'])
+        self.assertEqual(self.worker['LAST_VALID_FRAME'],last)
+        self.assertRegex(str(failure),r'heavy hit light at 7\.6\d m/s and rebounded at 1\.6\d m/s although both have restitution 0')
+        self.assertTrue(str(failure).endswith('lower the mass ratio or the drop, or use the pybullet backend.'))
+
+    def test_push_out_of_a_normal_penetration_is_accepted(self):
+        for gap,after,mass in [(3,self.PUSHED_1_FROM_3M,1),(1,self.PUSHED_10_FROM_1M,10)]:
+            with self.subTest(gap=gap,mass=mass):
+                self.assertIsNone(self.rebound(gap,after,mass=mass)[0])
+
+    def test_rebound_limit_counts_solver_steps_and_frame_rate(self):
+        for fps in (24,30,60,120,240):
+            for share,refused in [(.18,False),(.24,True)]:
+                with self.subTest(fps=fps,share=share):
+                    heights=self.elastic(3.45,.45,fps,int(fps*((1+2*share)*math.sqrt(6/9.81))),share**2)
+                    bodies=[self.body('light','dynamic',(.2,.2,.2),(0,.1,0)),self.body('heavy','dynamic',(.5,.5,.5),(0,3.45,0),mass=10),
+                            self.body('floor','static',(10,1,10),(0,-.5,0))]
+                    paths=dict(heavy=[(0,y,0) for y in heights])
+                    failure=self.trajectory_failure(bodies,paths,fps=fps,step=2400,restitution=0)
+                    self.assertEqual(failure is not None,refused)
+                    # Three coarse solver steps of gravity are allowed beside the fifth.
+                    self.assertIsNone(self.trajectory_failure(bodies,paths,fps=fps,step=60,restitution=0))
+                    if refused:
+                        self.assertIsNotNone(self.trajectory_failure(bodies,paths,fps=fps,step=60,substeps=40,restitution=0))
+
+    def test_rebound_check_works_in_any_gravity_direction(self):
+        heights=self.elastic(3.45,.45,24,27,.24**2)
+        for axis,sign in [(0,1),(1,-1),(2,1)]:
+            place=lambda y:tuple(-sign*y if i==axis else 0 for i in range(3))
+            bodies=[self.body('light','dynamic',(.2,.2,.2),place(.1)),self.body('heavy','dynamic',(.5,.5,.5),place(3.45),mass=10),
+                    self.body('floor','static',(10,1,10) if axis==1 else (1,10,10) if axis==0 else (10,10,1),place(-.5))]
+            gravity=[sign*9.81 if i==axis else 0 for i in range(3)]
+            failure=self.trajectory_failure(bodies,dict(heavy=[place(y) for y in heights]),gravity=gravity,step=2400,restitution=0)
+            self.assertIsNotNone(failure)
+
+    def test_rebound_with_an_outside_cause_is_left_alone(self):
+        after=self.REBOUND_10_FROM_3M
+        field=dict(frame_range=dict(start=0,end=30),vector=[0,1,0],strength=.1)
+        for reason,options in [('restitution above zero',dict(restitution=.1)),('force',dict(forces=[field])),
+                               ('another heavy body lands beside it',dict(thrown=10))]:
+            with self.subTest(reason):
+                self.assertIsNone(self.rebound(3,after,step=2400,**options)[0])
+        # A light body cannot bring enough energy to explain the rebound.
+        self.assertIsNotNone(self.rebound(3,after,step=2400,thrown=.1)[0])
+        # Overlapping the falling box by 1 mm at the start is another matter.
+        self.assertIsNone(self.rebound(3,after,step=2400,thrown=.1,beside=.499)[0])
+
+    def test_spin_before_the_hit_can_explain_a_rebound(self):
+        after=self.REBOUND_10_FROM_3M
+        count=self.rebound(3,after,step=2400)[1]+1+len(after)
+        turn=lambda rate:[(0,0,math.sin(rate*k/48),math.cos(rate*k/48)) for k in range(count)]
+        self.assertIsNone(self.rebound(3,after,step=2400,turns=dict(heavy=turn(10)))[0])
+        self.assertIsNotNone(self.rebound(3,after,step=2400,turns=dict(heavy=turn(.5)))[0])
+
 
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit actual solver gate required')
 class NativeRigidTests(unittest.TestCase):
@@ -1024,14 +1103,18 @@ class NativeRigidTests(unittest.TestCase):
         already refuses. Returns heights, or raises as simulate() would.
         """
         from physics_backend_example import _box,_sphere
-        adapter=physics.BlenderBackend(os.environ['HATCH_BLENDER'])
         world,_=build_inputs();ball,floor=world['bodies']
         ball['colliders'][0]['shape']=dict(type='sphere',radius=shape);ball['transform']['translation']=[0,height,0]
         ball['mass']['kilograms']=.001 if shape<.01 else 1
         floor['colliders'][0]['shape']=dict(type='box',size=slab);floor['transform']['translation']=[0,-slab[1]/2,0]
         world['materials'][0]['restitution']=restitution;world['solver']['substeps']=substeps
         world['forces']=list(forces)
-        meshes={name:dict(vertices=mesh[0],triangles=mesh[1]) for name,mesh in [('ball',_sphere(shape)),('floor',_box(slab))]}
+        states=self.run_packaged_worker(world,dict(ball=_sphere(shape),floor=_box(slab)))
+        return [self.pose(states,k)['translation'][1] for k in range(49)]
+
+    def run_packaged_worker(self,world,meshes):
+        adapter=physics.BlenderBackend(os.environ['HATCH_BLENDER'])
+        meshes={name:dict(vertices=mesh[0],triangles=mesh[1]) for name,mesh in meshes.items()}
         with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as name:
             root=Path(name);worker=physics._worker_bytes('blender');(root/'worker.py').write_bytes(worker)
             (root/'worker-job.json').write_bytes(physics.canonical(dict(protocol=1,mode='simulate',world=world,meshes=meshes,
@@ -1041,7 +1124,7 @@ class NativeRigidTests(unittest.TestCase):
             except physics.BackendError:
                 self.assertFalse((root/'states.json').exists(),'A refused bake must not leave samples to publish.')
                 raise
-            return [self.pose(physics.parse((root/'states.json').read_bytes()),k)['translation'][1] for k in range(49)]
+            return physics.parse((root/'states.json').read_bytes())
 
     def test_real_delayed_force_cannot_hide_earlier_tunneling(self):
         for start,strength in [(16,5),(30,.2)]:
@@ -1072,6 +1155,39 @@ class NativeRigidTests(unittest.TestCase):
         self.assertEqual(raised.exception.report['category'],'numerical-instability')
         self.assertEqual(raised.exception.report['body_ids'],['ball'])
         self.assertIn('gained at least',str(raised.exception))
+
+    def test_real_heavy_box_rebounding_from_a_lighter_one_is_refused(self):
+        from physics_backend_example import _box
+        def drop(ratio,gap,rate):
+            world,_=build_inputs(dynamic_shape='box',frames=73);light,floor=world['bodies'];heavy=deepcopy(light)
+            for body,identifier,size,height,mass in [(light,'light',.2,.1,1),(heavy,'heavy',.5,.45+gap,ratio)]:
+                body['id']=identifier;body['transform']['translation']=[0,height,0];body['mass']['kilograms']=mass
+                body['colliders'][0]['shape']['size']=[size]*3
+            floor['colliders'][0]['shape']['size']=[10,1,10];floor['transform']['translation']=[0,-.5,0]
+            world['bodies']=[light,heavy,floor];world['materials'][0]['restitution']=0
+            world['solver'].update(fixed_step=dict(numerator=1,denominator=rate),substeps=1)
+            return self.run_packaged_worker(world,dict(light=_box([.2]*3),heavy=_box([.5]*3),floor=_box([10,1,10])))
+        for ratio,gap,rate,last in [(10,3,2400,18),(20,2,240,15)]:
+            with self.subTest(ratio=ratio,gap=gap):
+                with self.assertRaises(physics.BackendError) as raised:drop(ratio,gap,rate)
+                self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+                self.assertEqual(raised.exception.report['last_valid_frame'],last)
+                self.assertEqual(raised.exception.report['body_ids'],['heavy','light'])
+        for ratio,gap in [(10,1),(1,3)]:
+            self.assertAlmostEqual(self.pose(drop(ratio,gap,240),72,'heavy')['translation'][1],.45,delta=.01)
+
+    def test_real_rebound_fails_the_complete_simulation_and_direct_holds(self):
+        from physics_rigid_example import build_stack_inputs
+        for backend in ['blender','pybullet']:
+            world,payloads=build_stack_inputs(backend=backend,drop=3);world['materials'][0]['restitution']=0
+            world['solver'].update(fixed_step=dict(numerator=1,denominator=2400),substeps=1);world['budgets']['steps']=10000
+            if backend=='pybullet':
+                states,_=self.run_world(backend,world,payloads)
+                self.assertAlmostEqual(self.pose(states,72,'heavy')['translation'][1],1.5,delta=.01)
+                continue
+            with self.assertRaises(physics.BackendError) as raised:self.run_world(backend,world,payloads)
+            self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+            self.assertEqual(raised.exception.report['body_ids'],['heavy','cube'])
 
     def test_real_drop_clears_the_admitted_mesh_beside_the_declared_slab(self):
         from physics_backend_example import _box, _sphere
