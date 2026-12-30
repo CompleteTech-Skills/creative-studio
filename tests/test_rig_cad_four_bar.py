@@ -295,6 +295,19 @@ class AngularCouplerTests(unittest.TestCase):
         self.assertEqual(caught.exception.joint_id, 'driven')
         self.assertEqual(caught.exception.sample_index, 2)
 
+    def test_supplied_joint_limits_with_and_without_couplers(self):
+        for couplers in ([], [('mesh', 'gear', 'input', 'branch', 0.5)]):
+            a = self.assembly([('input', [-20, 20]), ('branch', [-20, 20])], couplers)
+            with self.subTest(couplers=couplers):
+                self.assertEqual(evaluate_angular_couplers(a, {'input': [-20, 20]})['input'],
+                                 [-20, 20])
+                for angle in (-30, 30):
+                    with self.subTest(angle=angle):
+                        with self.assertRaises(CouplerError) as caught:
+                            evaluate_angular_couplers(a, {'input': [0, angle]})
+                        self.assertEqual((caught.exception.code, caught.exception.joint_id,
+                                          caught.exception.sample_index), ('angular_limit', 'input', 1))
+
     def test_validated_piston_aim_is_unsupported(self):
         a = self.assembly([('driver', [-2, 2]), ('driven', [-2, 2])],
                           [('piston', 'gear', 'driver', 'driven', 1)])

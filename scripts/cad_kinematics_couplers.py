@@ -70,10 +70,13 @@ def evaluate_angular_couplers(assembly, driver_samples, *, phase_offsets=None,
         if len(samples) > max_samples:
             raise CouplerError('sample_limit', joint_id)
         clean = []
+        limits = joints[joint_id].get('limits', {}).get('angular_rad')
         for i, angle in enumerate(samples):
             converted = _finite_float(angle)
             if converted is None:
                 raise CouplerError('invalid_sample', joint_id, i)
+            if limits is not None and not limits[0] <= converted <= limits[1]:
+                raise CouplerError('angular_limit', joint_id, i)
             clean.append(converted)
         values[joint_id] = clean
     if sample_count is None:
