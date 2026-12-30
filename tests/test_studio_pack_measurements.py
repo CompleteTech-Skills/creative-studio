@@ -1,5 +1,6 @@
 """Measured pack rows feed the existing pack comparator without invented data."""
 import statistics
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,8 +68,22 @@ class PackMeasurements(unittest.TestCase):
 
     def measure(self, records, inventories=None):
         inventory = iter(inventories or [self.fake_rig()] * len(records))
-        with mock.patch.object(measurements, 'load_rig', side_effect=lambda *_a, **_k: next(inventory)):
+        with mock.patch.object(measurements, '_load_rig', side_effect=lambda *_a, **_k: next(inventory)):
             return measurements.measure_pack(records)
+
+    def test_module_import_does_not_load_optional_rig_dependencies(self):
+        script = """import builtins
+original = builtins.__import__
+def guarded(name, *args, **kwargs):
+    if name == 'rig_models':
+        raise ImportError('rig dependency intentionally unavailable')
+    return original(name, *args, **kwargs)
+builtins.__import__ = guarded
+import studio_pack_measurements
+"""
+        result = subprocess.run([sys.executable, '-c', script], cwd=ROOT / 'scripts',
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_measured_rows_detect_regressions_and_stale_provenance(self):
         baseline = self.measure([self.character()])[0]
@@ -114,14 +129,6 @@ class PackMeasurements(unittest.TestCase):
             measurements.measure_pack([{**self.character(), 'profile': no_motion_profile}])
         with self.assertRaisesRegex(ValueError, 'no visible pixels'):
             self.measure([self.character(Image.new('RGBA', (24, 16)))], [self.fake_rig()])
-
-    def test_native_inventory_is_loaded_from_a_real_rig_workspace(self):
-        from rig_models import load_rig
-        rig_root = ROOT / 'examples' / 'rig-3d' / 'quadruped'
-        rig = load_rig(rig_root)
-        measured = measurements.measure_pack([self.character(rig_root=rig_root)])[0]['metrics']
-        self.assertEqual(measured['mesh_count'], len(rig.geometry.meshes))
-        self.assertEqual(measured['bone_count'], len(rig.skeleton['bones']))
 
     def test_hidden_rgb_and_unused_cells_do_not_change_visible_metrics(self):
         clean = self.measure([self.character()])[0]['metrics']

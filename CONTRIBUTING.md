@@ -48,6 +48,7 @@ environment and optional tool. Run each gate in its own environment, on Python
 | Animation and IK | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py animation-ik` | None needed |
 | Import and export | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py interoperability` | Needs Node and the Khronos validator, with `HATCH_RIG_INTEROP_TEST=1` |
 | Operations and archives | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py operations-archive` | None needed |
+| Studio pack measurements | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py studio-pack` | None needed |
 | Model3D | `requirements-rig-test.txt` | `python -m unittest discover -s tests -p "test_model3d_*.py" -v` | Khronos validator tests are skipped when it is missing |
 | Everything, with strict skips | `requirements-render3d-test.txt` (includes `requirements-rig-test.txt`) | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, executable `/usr/bin/prlimit`, and the tools and switches for top-level tests below; an unexpected skip fails |
 

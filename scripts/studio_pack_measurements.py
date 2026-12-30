@@ -10,7 +10,6 @@ from PIL import Image
 from extract_strip_frames import pixels
 from studio_provenance_ledger import verify
 from studio_qa_runner import measure_atlas
-from rig_models import load_rig
 from profile_spec import load_profile
 
 MAX_CHARACTERS = 64
@@ -50,6 +49,11 @@ def _load_image(value):
                 raise ValueError('atlas exceeds the pixel limit')
             return source.convert('RGBA')
     raise ValueError('atlas must be a Pillow image or image path')
+
+
+def _load_rig(root):
+    from rig_models import load_rig
+    return load_rig(root)
 
 
 def _metrics(atlas, profile, reference_palette, rig_root):
@@ -97,7 +101,7 @@ def _metrics(atlas, profile, reference_palette, rig_root):
         raise ValueError('profile must provide frame comparisons for frame_diff_variance')
     mean = sum(frame_values) / len(frame_values)
     variance = sum((value - mean) ** 2 for value in frame_values) / len(frame_values)
-    rig = load_rig(rig_root)
+    rig = _load_rig(rig_root)
     if not isinstance(rig.skeleton.get('bones'), list):
         raise ValueError('native rig must provide a complete bone inventory')
     return {'bbox_area_ratio': area_ratio, 'palette_distance': distance,
