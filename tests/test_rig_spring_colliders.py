@@ -37,7 +37,7 @@ class SpringColliderTests(unittest.TestCase):
         amount = np.clip(np.dot(point - start, axis) / denominator, 0., 1.)
         return float(np.linalg.norm(point - (start + amount * axis)))
 
-    def assert_separated(self, samples, obstacles, *, first_frame=1, tolerance=1e-9):
+    def assert_separated(self, samples, obstacles, *, first_frame=0, tolerance=1e-9):
         # The API is particle scoped: each chain point is checked against each
         # obstacle; segment interiors are deliberately not treated as bodies.
         for frame in samples[first_frame:]:
@@ -111,6 +111,13 @@ class SpringColliderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'infeasible|converg|constraint'):
             self.solve([[0., 0., 0.], [0., 0., 0.]], rest, obstacles,
                        max_angle_rad=0.)
+
+    def test_initial_pose_inside_sphere_is_projected(self):
+        rest = np.array([[0., -1., 0.]])
+        obstacles = [dict(type='sphere', center=[.24, -.9, 0.], radius=.3)]
+        samples = self.assert_repeatable([[0., 0., 0.], [0., 0., 0.]], rest, obstacles)
+        self.assert_chain_geometry(samples, rest, self.options['max_angle_rad'])
+        self.assert_separated(samples, obstacles)
 
 
 if __name__ == '__main__':

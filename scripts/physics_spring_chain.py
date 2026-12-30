@@ -163,6 +163,17 @@ def _validate_collisions(points, colliders):
                 raise ValueError('infeasible collider constraints did not converge')
 
 
+def _project_collisions(points, rest, lengths, directions, angle, cosine, sine, colliders):
+    for _ in range(COLLISION_PASSES):
+        for i in range(1, len(points)):
+            for collider in colliders:
+                projected = _contact_projection(points[i], collider)
+                if projected is not None:
+                    points[i] = projected
+        _project_segments(points, rest, lengths, directions, angle, cosine, sine)
+    _validate_collisions(points, colliders)
+
+
 def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                 drag, damping, max_angle_rad, gravity, obstacles=()):
     """Return (frames, segments+1, 3) world positions, including the root.
@@ -197,7 +208,7 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
     angle = _number(max_angle_rad, 'max_angle_rad', 0, math.pi)
     gravity = _vectors(gravity, 'gravity')
     colliders = _colliders(obstacles)
-    collision_work = ((len(roots) - 1) * substeps * (len(rest) + 1) *
+    collision_work = (len(roots) * substeps * (len(rest) + 1) *
                       len(colliders) * COLLISION_PASSES)
     if collision_work > MAX_COLLISION_WORK:
         raise ValueError('collision work limit exceeded')
@@ -211,9 +222,13 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
         positions[i + 1] = _endpoint(positions[i], segment, lengths[i])
     previous = positions.copy()
     output = np.empty((len(roots), len(rest) + 1, 3), dtype=np.float64)
-    output[0] = positions
     decay = math.exp(-(drag + damping) * dt)
     cosine, sine = math.cos(angle), math.sin(angle)
+    if colliders:
+        _project_collisions(positions, rest, lengths, directions, angle, cosine, sine,
+                            colliders)
+        previous = positions.copy()
+    output[0] = positions
     # Reprojecting the initial pose can turn roundoff into Verlet velocity.
     at_rest = not gravity.any()
     for frame in range(1, len(roots)):
@@ -231,14 +246,8 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                 gravity + stiffness * (positions[:-1] + rest - positions[1:])) * dt * dt
             _project_segments(predicted, rest, lengths, directions, angle, cosine, sine)
             if colliders:
-                for _ in range(COLLISION_PASSES):
-                    for i in range(1, len(predicted)):
-                        for collider in colliders:
-                            projected = _contact_projection(predicted[i], collider)
-                            if projected is not None:
-                                predicted[i] = projected
-                    _project_segments(predicted, rest, lengths, directions, angle, cosine, sine)
-                _validate_collisions(predicted, colliders)
+                _project_collisions(predicted, rest, lengths, directions, angle, cosine, sine,
+                                    colliders)
             positions = predicted
             previous = old
         output[frame] = positions
