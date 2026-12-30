@@ -54,6 +54,7 @@ mkdir -p output
 foreground-env/bin/python scripts/decomposition_foreground.py propose \
   photo.png output/proposals --enable-analysis --origin 'Actual source attribution' \
   --weights maskrcnn_resnet50_fpn_coco-bf2d0c1e.pth
+foreground-env/bin/python scripts/decomposition_foreground.py inspect output/proposals
 foreground-env/bin/python scripts/decomposition_foreground.py select \
   output/proposals output/character --candidate candidate-1
 python scripts/hatch.py decompose-review-ui --run-dir output/character \
@@ -95,6 +96,36 @@ The preview uses 8-bit RGBA and the masks use 8-bit grayscale. These derived
 PNGs contain only the header, image data and end chunk. The reader checks PNG
 checksums through the end chunk, including on the source. The retained source
 keeps its original bytes and color metadata.
+
+`inspect` validates the receipt and its artifacts, computes coverage from the
+same source and candidate mask bytes used for validation, and prints the
+coverage object as JSON. It runs offline with Pillow, without Torch, model
+weights or the Linux filesystem support required for publication. Inspection
+leaves the receipt and proposal files untouched.
+
+Source support includes every pixel with alpha greater than zero, including
+fractional-alpha edges. Uncovered support is the portion outside the union of
+all admitted candidate masks. Its classification remains unresolved because
+it could be background or a missed subject. Pixels with zero alpha are
+outside source support.
+
+| Coverage field | Meaning |
+| --- | --- |
+| `candidate_count` | Number of admitted candidate masks. |
+| `source_support_pixels`, `transparent_pixels` | Counts of pixels with positive and zero source alpha, respectively. |
+| `covered_pixels`, `uncovered_pixels` | Counts of source support pixels inside and outside the candidate union, respectively. Each covered pixel counts once, including pixels shared by candidates. |
+| `overlap_pixels` | Number of pixels covered by at least two candidates. |
+| `uncovered_status`, `overlap_status` | Each is independently `unresolved` when its count is positive and `none` when its count is zero. |
+| `next_step` | `manual_selection` with zero candidates, otherwise `review_candidates`. |
+
+In Python, `decomposition_foreground.inspect(root)` returns a dictionary with
+`receipt` (the unchanged validated dictionary), `coverage` (the same counts
+and statuses printed by the command), and `uncovered_mask` (a source-sized
+Pillow `L` image with value 255 on uncovered support and 0 elsewhere).
+A zero-candidate receipt leaves all visible support uncovered. Use the
+[existing manual decomposition workflow](character-decomposition.md#start-a-decomposition)
+to select foreground in that case.
+
 Candidate masks can overlap: no detection silently steals pixels from another.
 Explicitly selecting several IDs unions their masks into one imported character;
 select each separately into separate new runs for multiple characters. The union
