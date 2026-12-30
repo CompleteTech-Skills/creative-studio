@@ -8,6 +8,8 @@ This module does not evaluate poses, render, or publish bridge artifacts.
 import math
 from numbers import Real
 
+from bridge_2d3d_framing import fit_projected_bounds, view_basis
+
 MAX_VERTEX_SAMPLES = 2_000_000
 MAX_POSES = 4096
 MAX_COORDINATE = 1_000_000
@@ -55,34 +57,25 @@ def frame_turntable(poses, *, directions=8, elevation_deg=30, width=256, height=
         raise ValueError('at least one pose is required')
 
     names = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
-    elevation = math.radians(elevation_deg)
-    se, ce = (1.0, 0.0) if elevation_deg == 90 else (math.sin(elevation), math.cos(elevation))
     bases = []
     xmin = xmax = ymin = ymax = 0.0  # Include the ground pivot even outside the geometry.
     for index in range(directions):
-        angle = 2 * math.pi * index / directions
-        s, c = math.sin(angle), math.cos(angle)
-        right = (c, 0.0, -s)
-        up = (-se * s, ce, -se * c)
-        back = (ce * s, se, ce * c)
+        right, up, back = view_basis(index * 360 / directions, elevation_deg)
         max_depth = -math.inf
+        view_xmin = view_xmax = view_ymin = view_ymax = 0.0
         for x, y, z in points:
             px = right[0] * x + right[2] * z
             py = up[0] * x + up[1] * y + up[2] * z
             depth = back[0] * x + back[1] * y + back[2] * z
-            xmin, xmax = min(xmin, px), max(xmax, px)
-            ymin, ymax = min(ymin, py), max(ymax, py)
+            view_xmin, view_xmax = min(view_xmin, px), max(view_xmax, px)
+            view_ymin, view_ymax = min(view_ymin, py), max(view_ymax, py)
             max_depth = max(max_depth, depth)
+        xmin, xmax = min(xmin, view_xmin), max(xmax, view_xmax)
+        ymin, ymax = min(ymin, view_ymin), max(ymax, view_ymax)
         bases.append((right, up, back, max_depth + 1.0))
 
-    span_x, span_y = xmax - xmin, ymax - ymin
-    if span_x == 0 and span_y == 0:
-        raise ValueError('projected geometry and pivot have zero extent')
-    pixels_per_unit = min(width / span_x if span_x else math.inf,
-                          height / span_y if span_y else math.inf)
-    if not math.isfinite(pixels_per_unit):
-        raise ValueError('projected geometry is too small to frame')
-    cx, cy = (xmin + xmax) / 2, (ymin + ymax) / 2
+    projected_bounds = ((xmin, ymin), (xmin, ymax), (xmax, ymin), (xmax, ymax))
+    pixels_per_unit, cx, cy = fit_projected_bounds(projected_bounds, width=width, height=height)
     anchor = (width / 2 - cx * pixels_per_unit, height / 2 + cy * pixels_per_unit)
     views = []
     for index, (right, up, back, distance) in enumerate(bases):
