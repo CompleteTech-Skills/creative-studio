@@ -1,12 +1,16 @@
 """Direct project usage reports preserve exact local version pins."""
+import io
+import json
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 
 from asset_library import AssetLibrary
 from asset_library_versions import AssetVersions, ScopedResolver
 from rig_errors import RigError
 from test_asset_library_versions import VersionFixture
 
-from asset_library_usage import inspect_usage
+from asset_library_usage import inspect_usage, main
 
 
 class UsageReportTests(unittest.TestCase):
@@ -75,7 +79,29 @@ class UsageReportTests(unittest.TestCase):
         report = inspect_usage(self.resolver, ['scene'])
         self.assertEqual(len(report['unresolved']), 1)
         self.assertEqual(report['unresolved'][0]['project'], 'scene')
+        self.assertEqual(report['unresolved'][0]['error_code'], 'LIBRARY_MISSING')
+        self.assertEqual(report['projects'][0]['slots']['mesh']['error_code'], 'LIBRARY_MISSING')
         self.assertEqual(report['unused'], [self.second])
+
+    def test_missing_library_uses_scope_fallback(self):
+        self.bind('scene', 'mesh', self.first, 0)
+        state = self.resolver.bindings('scene')
+        self.resolver.libraries.pop('shared')
+        with patch.object(self.resolver, 'bindings', return_value=state):
+            report = inspect_usage(self.resolver, ['scene'])
+        self.assertEqual(report['unresolved'][0]['error_code'], 'LIBRARY_VERSION_SCOPE')
+        self.assertEqual(report['projects'][0]['slots']['mesh']['error_code'], 'LIBRARY_VERSION_SCOPE')
+
+    def test_cli_reports_rig_error_and_value_error_fallback(self):
+        args = ['--library', 'shared=unused', '--project-library', 'shared',
+                '--project-id', 'scene', '--project-id', 'scene']
+        for error, expected in [(RigError('PROJECTS', 'Invalid projects.'), 'PROJECTS'),
+                                (ValueError('Invalid input.'), 'USAGE')]:
+            with self.subTest(expected=expected), patch('asset_library_usage.AssetLibrary', side_effect=error):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    self.assertEqual(main(args), 2)
+                self.assertEqual(json.loads(stderr.getvalue())['error'], expected)
 
 
 if __name__ == '__main__':

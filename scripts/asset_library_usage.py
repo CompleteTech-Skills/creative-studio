@@ -45,10 +45,11 @@ def inspect_usage(resolver: ScopedResolver, project_ids: list[str]) -> dict:
                     {'project': project_id, 'slot': slot, 'revision': state['revision'],
                      'selected_version': manifest['version'], 'deprecated': deprecated})
             except (RigError, KeyError) as exc:
-                row.update(status='unresolved', error_code=getattr(exc, 'code', 'LIBRARY_VERSION_SCOPE'))
+                code = exc.report.get('code', 'LIBRARY_VERSION_SCOPE') if isinstance(exc, RigError) else 'LIBRARY_VERSION_SCOPE'
+                row.update(status='unresolved', error_code=code)
                 unresolved.append({'project': project_id, 'slot': slot,
                                    'revision': state['revision'], 'library': binding['library'],
-                                   'reference': reference, 'error_code': getattr(exc, 'code', 'LIBRARY_VERSION_SCOPE')})
+                                   'reference': reference, 'error_code': code})
             slots[slot] = row
         projects.append({'id': project_id, 'revision': state['revision'], 'slots': slots})
 
@@ -92,7 +93,8 @@ def main(argv=None):
         roots = [(name, AssetLibrary(Path(path))) for name, path in args.library]
         result = inspect_usage(ScopedResolver(roots, project_library=args.project_library), args.project_id)
     except (RigError, ValueError) as exc:
-        print(json.dumps({'error': getattr(exc, 'code', 'USAGE'), 'message': str(exc)}), file=sys.stderr)
+        code = exc.report.get('code', 'USAGE') if isinstance(exc, RigError) else 'USAGE'
+        print(json.dumps({'error': code, 'message': str(exc)}), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
