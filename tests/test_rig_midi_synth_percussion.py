@@ -56,22 +56,38 @@ class MidiSynthPercussionTest(unittest.TestCase):
 
     def test_pluck_loop_phase_tunes_pitches_above_quarter_sample_rate(self):
         rate = 16000
-        brightness = .5
-        older_weight = .5 - .5 * brightness
         for pitch in (108, 112):
             with self.subTest(pitch=pitch):
-                voice = synth.PluckedString(pluck_patch(brightness=brightness), pitch, rate)
+                voice = synth.PluckedString(pluck_patch(), pitch, rate)
                 frequency = midi_contracts.note_frequency_hz(pitch, 440)
                 omega = 2 * math.pi * frequency / rate
-                delay = voice._delay
-                whole = math.floor(delay)
-                fraction = delay - whole
-                tap_real = (1 - fraction) + fraction * math.cos(omega)
-                tap_imag = -fraction * math.sin(omega)
-                interpolation_lag = omega * whole - math.atan2(tap_imag, tap_real)
-                filter_lag = math.atan2(older_weight * math.sin(omega),
-                                        (1 - older_weight) + older_weight * math.cos(omega))
-                self.assertAlmostEqual(interpolation_lag + filter_lag, 2 * math.pi, places=10)
+                z = complex(math.cos(omega), -math.sin(omega))
+                response = (voice._allpass + z) / (1 + voice._allpass * z)
+                phase = voice._delay * omega - math.atan2(response.imag, response.real)
+                self.assertAlmostEqual(phase, 2 * math.pi, places=10)
+
+    def test_high_strings_retain_fundamental_without_dc(self):
+        patch = pluck_patch()
+        patch['envelope'] = {'attack_s': .001, 'decay_s': .001,
+                             'sustain_level': 1, 'release_s': .03}
+        for rate in (16000, 44100):
+            # MIDI 120 exceeds Nyquist at 16 kHz.
+            for pitch in (96, 108, 119 if rate == 16000 else 120):
+                for seed in (0, 17, 99):
+                    with self.subTest(rate=rate, pitch=pitch, seed=seed):
+                        wave = np.asarray(synth.render_pluck(patch, pitch, rate, rate // 2, seed=seed))
+                        frequency = midi_contracts.note_frequency_hz(pitch, 440)
+                        def fundamental(start, end):
+                            segment = wave[int(start * rate):int(end * rate)]
+                            t = np.arange(len(segment)) / rate
+                            return abs(np.mean(segment * np.exp(-2j * np.pi * frequency * t))) * 2
+                        early = fundamental(.05, .1)
+                        late = fundamental(.25, .3)
+                        self.assertGreater(early, .005)
+                        self.assertGreater(late / early, .20)
+                        self.assertLess(late / early, .30)
+                        segment = wave[int(.1 * rate):int(.2 * rate)]
+                        self.assertLess(abs(float(np.mean(segment))), .01)
 
     def test_pluck_ring_time_controls_decay(self):
         rate = 8000

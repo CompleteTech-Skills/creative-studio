@@ -33,46 +33,40 @@ class PluckedString:
         settings = patch['karplus_strong']
         frequency = note_frequency_hz(pitch, patch['a4_hz'])
         brightness = settings['brightness']
-        older_weight = .5 - .5 * brightness
         omega = 2 * math.pi * frequency / sample_rate
-        phase_lag = math.atan2(older_weight * math.sin(omega),
-                               (1 - older_weight) + older_weight * math.cos(omega))
         period = sample_rate / frequency
-
-        # Linear interpolation has its own phase lag, which depends on the
-        # fractional delay. Solve for a delay that includes both loop stages.
-        def loop_phase_lag(delay):
-            whole = math.floor(delay)
-            fraction = delay - whole
-            tap_real = (1 - fraction) + fraction * math.cos(omega)
-            tap_imag = -fraction * math.sin(omega)
-            interpolation_lag = omega * whole - math.atan2(tap_imag, tap_real)
-            return interpolation_lag + phase_lag
-
-        low, high = max(0.0, period - 2), period
-        for _ in range(60):
-            middle = (low + high) / 2
-            if loop_phase_lag(middle) < 2 * math.pi:
-                low = middle
-            else:
-                high = middle
-        delay = (low + high) / 2
-        if not math.isfinite(delay) or delay < 2 or delay > MAX_DELAY_SAMPLES:
+        if not math.isfinite(period) or period < 2 or period > MAX_DELAY_SAMPLES:
             raise ValueError('string delay is outside the supported range')
-        self._delay = delay
+        whole = math.floor(period)
+
+        # A first-order allpass supplies the remaining phase without the
+        # frequency-dependent loss of linear interpolation in the feedback loop.
+        phase = 2 * math.pi - whole * omega
+        self._allpass = math.sin((omega - phase) / 2) / math.sin((omega + phase) / 2)
+        self._delay = whole
+        self._previous_input = 0.0
+        self._previous_output = 0.0
         rng = random.Random(seed)
-        self._buffer = [rng.uniform(-1.0, 1.0) for _ in range(math.ceil(delay) + 1)]
+        noise = [rng.uniform(-1.0, 1.0) for _ in range(whole)]
+        older_weight = .5 - .5 * brightness
+        self._buffer = [(1 - older_weight) * value + older_weight * noise[i - 1]
+                        for i, value in enumerate(noise)]
         mean = sum(self._buffer) / len(self._buffer)
         self._buffer = [value - mean for value in self._buffer]
-        peak = max(abs(value) for value in self._buffer)
-        self._buffer = [value / peak for value in self._buffer]
+        self._dc_input = 0.0
+        self._dc_output = 0.0
+        self._dc_pole = math.exp(-2 * math.pi * 5 / sample_rate)
+        # The lossless loop cannot emit more energy than its initial state.
+        # Account for the DC filter's maximum gain as well.
+        energy = math.sqrt(sum(value * value for value in self._buffer))
+        scale = (1 + self._dc_pole) / (2 * energy)
+        self._buffer = [value * scale for value in self._buffer]
         self._position = 0
         self._ring_samples = sample_count(settings['ring_s'], sample_rate)
         self._ring_s = settings['ring_s']
         self._sample_rate = sample_rate
         self._envelope = patch['envelope']
         self._velocity_gain = velocity_gain(velocity, patch['velocity_sensitivity'])
-        self._brightness = brightness
         self._age = 0
 
     def render(self, count):
@@ -81,26 +75,21 @@ class PluckedString:
         result = []
         size = len(self._buffer)
         for _ in range(count):
-            # Linear interpolation realizes the fractional-period tap.
-            tap = (self._position - self._delay) % size
-            left = math.floor(tap)
-            fraction = tap - left
-            a = self._buffer[left]
-            b = self._buffer[(left + 1) % size]
-            delayed = a + (b - a) * fraction
-            older_tap = (self._position - self._delay - 1) % size
-            older_left = math.floor(older_tap)
-            older_fraction = older_tap - older_left
-            older_a = self._buffer[older_left]
-            older_b = self._buffer[(older_left + 1) % size]
-            older = older_a + (older_b - older_a) * older_fraction
-            next_value = (.5 + .5 * self._brightness) * delayed + (.5 - .5 * self._brightness) * older
+            delayed = self._buffer[self._position]
+            next_value = (self._allpass * delayed + self._previous_input -
+                          self._allpass * self._previous_output)
+            self._previous_input = delayed
+            self._previous_output = next_value
             self._buffer[self._position] = next_value
             self._position = (self._position + 1) % size
+            # Remove the loop's DC mode without changing its tuning or decay.
+            ac = next_value - self._dc_input + self._dc_pole * self._dc_output
+            self._dc_input = next_value
+            self._dc_output = ac
             envelope = 10 ** (-3 * self._age / max(1, self._ring_samples))
             patch_envelope = envelope_gain(self._envelope, self._ring_s,
                                            self._age / self._sample_rate)
-            result.append(next_value * envelope * patch_envelope * self._velocity_gain)
+            result.append(ac * envelope * patch_envelope * self._velocity_gain)
             self._age += 1
         return result
 
