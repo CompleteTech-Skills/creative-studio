@@ -38,6 +38,19 @@ Preset versions retain the same identity, a strictly increasing semantic version
 
 The v1 graph is a typed routing contract with bounded input/effect/output nodes, named ports, exactly one link per required input, matching RGBA/scalar/depth/vector/normal/matte/Cryptomatte types and no cycles. It does not execute nodes, infer conversion between color/data passes, or claim the Blender compositor mapping required by #252. `pass_contracts()` fixes depth as Euclidean camera distance in meters, motion vectors as pixels per frame (+X right/+Y up at document FPS), normals as canonical-world unit vectors and mattes as [0,1] coverage. Adapters must convert native passes explicitly or reject them; names alone cannot establish parity. Working color is explicitly scene-linear sRGB, alpha is explicit straight/premultiplied, and display encoding is separate. EXR requests reject PQ display encoding; actual color transformation remains backend work.
 
+## Decoded pass admission
+
+`cinematics3d_pass_admission.admit_passes(render, layout, buffers,
+budget_bytes=...)` admits callers that already hold decoded planar buffers. It
+derives dimensions, pass channel counts and component precision from the actual
+layout and buffer metadata, requires the shared buffer identity and render
+dimensions to agree, then checks the decoded payload and a conservative allowance
+for the validator's detached sample tuples and floats (128 bytes per sample) before
+calling `validate_passes`. The returned value is the validator's unchanged
+result. The allowance excludes the outer and per-pass dictionaries. This is
+not a peak process or GPU memory limit and says nothing about renderer
+scheduling, caches or other allocations.
+
 ## In-memory 3D LUT adapter
 
 `cinematics3d_lut.apply_lut(effect, pixels, table_bytes, *, input_encoding,
