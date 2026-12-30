@@ -23,6 +23,7 @@ import asset_library
 import hatch
 import production
 import production_adapter as adapter
+import production_audio_dsp as audio
 import production_render as render
 import production_workflow as workflow
 import rig_errors
@@ -81,6 +82,9 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assertEqual(chain[0].report["code"], rig_code)
             self.assertEqual(chain[0].report["message"], message)
             self.assertIsNone(chain[0].report["asset"])
+            if rig_code.startswith("AUDIO_"):
+                self.assertIsNone(chain[0].__cause__)
+                self.assertIsNone(chain[0].__context__)
         for text in expected:
             self.assertIn(text, message)
         return message
@@ -673,6 +677,92 @@ class ProductionPathErrorTests(unittest.TestCase):
         with patch.object(adapter, "_wave_info", lose_audio):
             self.assert_path_free(lambda: adapter.validate_handoff(root), os.strerror(errno.ENOENT))
 
+    def test_wav_fallback_errors_drop_the_callers_private_filename(self):
+        source = self.private/"cue.wav"
+        render.audio_fixture(source, duration_frames=1, sample_rate=8000)
+        missing = self.private/"fallback.wav"
+        output = self.private/"out.wav"
+
+        def master(path, destination=output):
+            return audio.master_wav(path, destination, ceiling_dbfs=-1)
+
+        try:
+            (self.private/"primary.wav").read_bytes()
+        except FileNotFoundError:
+            for operation in (audio.measure_wav, master):
+                with self.subTest(reader=operation.__name__):
+                    self.assert_path_free(lambda: operation(missing), rig_code="AUDIO_INPUT")
+            with self.subTest(step="existing destination"):
+                self.assert_path_free(lambda: master(source, source), rig_code="AUDIO_DESTINATION")
+            with self.subTest(step="staging"):
+                self.assert_path_free(lambda: master(source, source/"out.wav"), rig_code="AUDIO_OUTPUT")
+            with self.subTest(step="publication"), patch(
+                    "atomic_publish._rename_no_replace", side_effect=self.host_error(errno.EACCES)(output)):
+                self.assert_path_free(lambda: master(source), rig_code="AUDIO_OUTPUT")
+        self.assertEqual(list(self.private.iterdir()), [source])
+
+    def test_wav_fallback_path_provider_errors_are_path_free(self):
+        failure = self.host_error(errno.EIO)
+        path = self.private/"fallback.wav"
+
+        class Location:
+            def __fspath__(self):
+                raise failure(path)
+
+        class WrappedLocation:
+            def __fspath__(self):
+                try:
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                except PermissionError as error:
+                    raise LookupError(str(error)) from error
+
+        fps = {"numerator": 12, "denominator": 1}
+        try:
+            (self.private/"primary.wav").read_bytes()
+        except FileNotFoundError:
+            for location in (Location(), WrappedLocation()):
+                with self.subTest(provider=type(location).__name__, step="measure input"):
+                    self.assert_path_free(lambda: audio.measure_wav(location), rig_code="AUDIO_INPUT")
+                with self.subTest(provider=type(location).__name__, step="master input"):
+                    self.assert_path_free(lambda: audio.master_wav(location, path, ceiling_dbfs=-1),
+                                          rig_code="AUDIO_INPUT")
+                with self.subTest(provider=type(location).__name__, step="master destination"):
+                    self.assert_path_free(lambda: audio.master_wav(path, location, ceiling_dbfs=-1),
+                                          rig_code="AUDIO_DESTINATION")
+                with self.subTest(provider=type(location).__name__, step="mix destination"):
+                    self.assert_path_free(lambda: render.mix_audio(self.private, [], location, 1, fps),
+                                          rig_code="AUDIO_DESTINATION")
+
+    def test_processor_read_error_without_errno_drops_the_filename(self):
+        failure = OSError("cannot read " + str(self.private/"processor.py"))
+        with patch.object(audio, "sha256", side_effect=failure):
+            self.assert_path_free(audio.processor_sha256, "mastering processor", "OSError")
+
+    def test_mix_missing_source_keeps_reason_and_previous_output(self):
+        source = self.private/"cue.wav"
+        output = self.private/"mix.wav"
+        output.write_bytes(b"previous")
+        fps = {"numerator": 12, "denominator": 1}
+        track = {"file": {"path": source.name}}
+
+        def mix():
+            render.mix_audio(self.private, [track], output, 1, fps, mastering={"ceiling_dbfs": -1})
+
+        self.assert_path_free(mix, os.strerror(errno.ENOENT))
+        track["file"] = render.audio_fixture(source, duration_frames=1)
+        file_hash = render.file_hash
+
+        def lose_source_after_mix(path):
+            digest = file_hash(path)
+            if path.name == "mix.wav":
+                source.unlink()
+            return digest
+
+        with patch.object(render, "file_hash", lose_source_after_mix):
+            self.assert_path_free(mix, os.strerror(errno.ENOENT))
+        self.assertEqual(output.read_bytes(), b"previous")
+        self.assertFalse(list(self.private.glob(".audio-*")))
+
     def test_lost_project_is_not_an_absent_workflow(self):
         root, _ = self.acquisition()
         read_workflow = workflow._read_workflow
@@ -970,7 +1060,16 @@ class ProductionPathErrorTests(unittest.TestCase):
             bundle = workflow._bundle(project)
             drawing = handoff/"drawings/frame-000000.ora"
             cast = project/hatch.read(project/"project.json")["cast"]["path"]
+            cue = self.private/"cue.wav"
+            track = {"file": render.audio_fixture(cue, duration_frames=1)}
+
+            def mix():
+                render.mix_audio(self.private, [track], self.private/"mix.wav", 1,
+                                 {"numerator": 12, "denominator": 1}, mastering={"ceiling_dbfs": -1})
+
             cases = (
+                (mix, cue, 1),
+                (mix, cue, 2),
                 (lambda: render.file_hash(drawing), drawing, 1),
                 (lambda: adapter.read_openraster(drawing), drawing, 1),
                 (lambda: adapter.validate_handoff(handoff), handoff/"handoff.json", 1),

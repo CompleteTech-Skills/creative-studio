@@ -407,7 +407,6 @@ def _admitted_path(cap, root, suffix, name, exists, profile):
 
 
 
-@contextmanager
 def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default',
                  buffering: int = -1):
     """Open an admitted regular payload without following replaceable parents.
@@ -418,11 +417,52 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     A system error, also one that the caller's block raises, becomes a RigError
     with the relative name and the reason, never with the local folder.
     """
+    return _open_file(root, name, root_identity=root_identity, profile=profile, buffering=buffering)
+
+
+def is_local_filename(name: str) -> bool:
+    """Check one local filename without imposing archive portability rules."""
+    if name in ('', '.', '..') or '\0' in name or Path(name).name != name:
+        return False
+    if os.name == 'nt':
+        # Exclude devices, alternate data streams and suffixes Win32 can strip.
+        reserved = os.path.isreserved(name) if hasattr(os.path, 'isreserved') else Path(name).is_reserved()
+        return not reserved and ':' not in name and not name.endswith((' ', '.'))
+    return True
+
+
+def open_local_file(root: Path, name: str):
+    """Open a single local filename with the same read guards as an archive payload."""
+    try:
+        require(is_local_filename(name), 'RIG_PATH', 'Expected a local filename.')
+    except RigError as refused:
+        refused.__context__ = None
+        raise
+    return _open_file(root, name, local_leaf=True)
+
+
+@contextmanager
+def _open_file(root, name, *, root_identity=None, profile='default', buffering=-1, local_leaf=False):
     capability,root,root_parts = _directory_anchor(root)
     if capability is None and sys.platform == 'darwin':
-        from atomic_publish import macos_system_path
+        if __package__:
+            from .atomic_publish import macos_system_path
+        else:
+            from atomic_publish import macos_system_path
         root = macos_system_path(root)
-    target = safe_path(root, name, exists=True, profile=profile)
+
+    def current_stat():
+        if not local_leaf:
+            return safe_path(root, name, exists=True, profile=profile).stat()
+        info = target.lstat()
+        require(stat.S_ISREG(info.st_mode), 'RIG_PAYLOAD_TYPE', 'Expected a regular file without links.', asset=name)
+        return info
+
+    if local_leaf:
+        target = root / name
+    else:
+        target = safe_path(root, name, exists=True, profile=profile)
+
     def check_root(info):
         require(root_identity is None or (info.st_dev,info.st_ino) == root_identity,
                 'RIG_PAYLOAD_CHANGED','Selected source directory changed.',asset=name)
@@ -449,12 +489,16 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                 descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
             check_root(os.fstat(descriptors[-1]))
             root_open = True
+            if local_leaf:
+                current_stat()
             parts = PurePosixPath(name).parts
             for part in parts[:-1]:
                 descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
             descriptor = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=descriptors[-1])
         else:
             root_open = True
+            if local_leaf:
+                current_stat()
             descriptor = os.open(target, flags)
         with os.fdopen(descriptor, 'rb', buffering=buffering) as stream:
             before = os.fstat(stream.fileno())
@@ -478,20 +522,23 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                     actual = actual[4:]
                 require(os.path.normcase(actual) == os.path.normcase(os.path.abspath(target)),
                         'RIG_PAYLOAD_PATH', 'Opened source was redirected.', asset=name)
-            current = safe_path(root, name, exists=True, profile=profile).stat()
+            current = current_stat()
             check_root(root.stat())
             require((current.st_dev, current.st_ino) == (before.st_dev, before.st_ino),
                     'RIG_PAYLOAD_CHANGED', 'Payload changed while opening.', asset=name)
             yield stream, before
             after = os.fstat(stream.fileno())
             check_root(root.stat())
-            current = safe_path(root, name, exists=True, profile=profile).stat()
+            current = current_stat()
             def fingerprint(info):
                 fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
                 return fields if os.name == 'nt' else fields + (info.st_ctime_ns,)
             require(fingerprint(before) == fingerprint(after) == fingerprint(current),
                     'RIG_PAYLOAD_CHANGED', 'Payload changed during reading.', asset=name)
         return
+    except RigError as refused:
+        refused.__context__ = None
+        raise
     except OSError as exc:
         refused = payload_io_error(exc, name, folder=not root_open)
     finally:
