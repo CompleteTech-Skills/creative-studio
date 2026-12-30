@@ -1,6 +1,7 @@
 """Splitting the regression scope over processes must never lose or hide a test."""
 from functools import partial
 import multiprocessing
+import os
 from pathlib import Path
 import re
 import sys
@@ -75,6 +76,19 @@ class ShardedRegressionTests(unittest.TestCase):
 
     def passing(self, *names):
         return {f'test_shard_{name}.py': PASSING.format(name=name) for name in names}
+
+    def test_only_all_scope_enables_editor_browser_before_discovery(self):
+        for scope, expected in (('2d', '0'), ('all', '1')):
+            with self.subTest(scope=scope), patch.dict(os.environ, HATCH_EDITOR_BROWSER_TEST='0'):
+                files = self.passing('common')
+                files['test_shard_common.py'] = (
+                    f"import os\nif os.environ.get('HATCH_EDITOR_BROWSER_TEST') != '{expected}':\n"
+                    "    raise RuntimeError('Wrong Editor3D switch during discovery')\n"
+                    + files['test_shard_common.py'])
+                files['test_rig_shard_editor.py'] = PASSING.format(name='editor')
+                report, log = self.run_gate(files, scope=scope, workers=1)
+                self.assertTrue(report['ok'], log)
+                self.assertEqual(report['run'], 4 if scope == 'all' else 2)
 
     def test_log_order_and_results_do_not_depend_on_the_workers(self):
         files = self.passing('a', 'b', 'c', 'd', 'e')
