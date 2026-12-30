@@ -19,14 +19,16 @@ import numpy as np
 from atomic_publish import _rename_no_replace
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
+from rig_mesh_precision import preserves_face_winding
 from rig_models import Geometry, validate_geometry
 
 
 def _name(value, fallback):
     value = value or fallback
     require(isinstance(value, str) and 0 < len(value) <= 4096
-            and value == value.strip() and all(ord(c) >= 32 and ord(c) != 127 for c in value),
-            'MODEL3D_EXPORT_NAME', 'Names must be bounded single-line strings without surrounding whitespace.')
+            and value == value.strip()
+            and all(ord(c) >= 32 and ord(c) != 127 and not '\ud800' <= c <= '\udfff' for c in value),
+            'MODEL3D_EXPORT_NAME', 'Names must be bounded single-line Unicode text without surrounding whitespace.')
     return value
 
 
@@ -104,8 +106,23 @@ def _obj_payloads(geometry, limits):
     return payloads
 
 
-def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None, source_snapshot=None,
-                crease_angle_deg=None):
+def _corner_classes(geometry, channel=None):
+    """Group corners across meshes by position and optionally one attribute."""
+    from model3d_coordinates import _positions
+    rows = []
+    for mesh in geometry.meshes:
+        keys = _positions(mesh)
+        if channel is not None:
+            if channel not in mesh.attributes:
+                continue
+            keys = np.column_stack((keys, mesh.attributes[channel]))
+        rows.append(keys[mesh.triangles.ravel()])
+    _, first, inverse = np.unique(np.concatenate(rows), axis=0, return_index=True, return_inverse=True)
+    return first[inverse.ravel()]
+
+
+def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None,
+                source_snapshot=None, crease_angle_deg=None, preserve_coincidence=False):
     """Publish standalone native geometry as model.glb/.gltf or model.obj+MTL.
 
     No skin, animation, hierarchy or source polygon topology is implied by a
@@ -114,15 +131,17 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
     OBJ itself has object/material names rather than native mesh identifiers.
     crease_angle_deg splits normals in the encoded copy only; editable and
     source_snapshot still refer to the supplied, unsplit geometry.
+    preserve_coincidence protects coincident corners and their UV or color
+    seams across meshes. It also rejects collapsed or reversed UV triangles.
     """
     manifest, _ = _export_mesh(geometry, destination, format=format, limits=limits, editable=editable,
                                source_snapshot=source_snapshot, crease_angle_deg=crease_angle_deg,
-                               report_topology=False)
+                               report_topology=False, preserve_coincidence=preserve_coincidence)
     return manifest
 
 
 def _export_mesh(geometry, destination, *, format, limits=None, editable=None, source_snapshot=None,
-                 crease_angle_deg, report_topology):
+                 crease_angle_deg, report_topology, preserve_coincidence=False):
     """Measure the CLI report on the same render copy before publication."""
     require(limits is None or isinstance(limits, dict), 'MODEL3D_EXPORT_LIMIT', 'Limits must be a mapping.')
     overrides = limits or {}
@@ -206,6 +225,28 @@ def _export_mesh(geometry, destination, *, format, limits=None, editable=None, s
             require(original_degenerate.shape == encoded_degenerate.shape
                     and not np.any(~original_degenerate & encoded_degenerate),
                     'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision collapsed nondegenerate faces.')
+        if preserve_coincidence:
+            require(np.array_equal(_corner_classes(geometry), _corner_classes(encoded)),
+                    'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed which mesh corners coincide.')
+            # A surviving split in one attribute can mask a lost split in
+            # another. Check each partition separately, including across parts.
+            channels = set()
+            for before, after in zip(geometry.meshes, encoded.meshes):
+                carried = set(before.attributes) - {'NORMAL', 'TANGENT'}
+                require(carried == set(after.attributes) - {'NORMAL', 'TANGENT'},
+                        'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed corner attributes.')
+                # A chart can fold even when all corner groups survive.
+                # In the XY plane the Z cross component is the UV determinant.
+                for channel in ('TEXCOORD_0', 'TEXCOORD_1'):
+                    if channel in carried:
+                        original_uv = np.pad(before.attributes[channel], ((0, 0), (0, 1)))
+                        encoded_uv = np.pad(after.attributes[channel], ((0, 0), (0, 1)))
+                        require(preserves_face_winding(original_uv, before.triangles, encoded_uv, after.triangles),
+                                'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision collapsed or reversed a UV triangle.')
+                channels.update(carried)
+            for channel in sorted(channels):
+                require(np.array_equal(_corner_classes(geometry, channel), _corner_classes(encoded, channel)),
+                        'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed a UV or color seam.')
         if editable_bytes is not None:
             payloads['editable.json'] = editable_bytes
             (stage/'editable.json').write_bytes(editable_bytes)

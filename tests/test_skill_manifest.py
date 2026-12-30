@@ -126,10 +126,11 @@ class SkillManifestTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertIn(entries[0], foundations.splitlines())
         links = local_links(entries[0])
-        for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/ply.md",
-                      "model3d/blender-named-parts.md", "model3d/collider-vertex-limit-status.md"):
+        for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/lod.md",
+                      "model3d/ply.md", "model3d/blender-named-parts.md",
+                      "model3d/collider-vertex-limit-status.md"):
             with self.subTest(guide=guide):
-                self.assertIn("references/" + guide, links)
+                self.assertEqual(links.count("references/" + guide), 1)
 
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -179,9 +180,15 @@ class SkillManifestTests(unittest.TestCase):
         self.assertEqual(links.count('references/lookdev-procedural-textures.md'), 1)
         self.assertIn('python scripts/pbr_library_contracts.py validate --file', entries[0])
 
-    def test_models_link_to_ply_guide(self):
+    def test_models_link_to_lod_and_ply_guides(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
+        self.assertIn('references/model3d/lod.md', local_links(models))
         self.assertIn('references/model3d/ply.md', local_links(models))
+
+    def test_mesh_foundation_covers_crease_splitting_and_lod_tiers(self):
+        guide = read('references/model3d/mesh-foundation.md')
+        self.assertIn('--crease-angle-deg', guide)
+        self.assertIn('lod.md', local_links(guide))
 
     def test_plant_validation_in_3d_foundations(self):
         section = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
