@@ -1,4 +1,4 @@
-"""Deterministic trimmed point-to-point rigid ICP for bounded 3D arrays.
+"""Deterministic trimmed point-to-point and point-to-plane rigid ICP.
 
 ``register`` maps source to target using column-vector homogeneous transforms.
 Coordinates are finite and limited to 1e6 in magnitude, with at most 100,000
@@ -40,15 +40,61 @@ def _nearest(source, target):
     return indices, distances
 
 
+def _rotation_increment(vector):
+    """Return the proper rotation represented by a rotation vector."""
+    import numpy as np
+
+    angle = float(np.linalg.norm(vector))
+    if angle < 1e-12:
+        # The second-order term keeps the matrix orthogonal to floating point
+        # accuracy for the tiny updates at the end of ICP.
+        skew = np.array([[0.0, -vector[2], vector[1]],
+                         [vector[2], 0.0, -vector[0]],
+                         [-vector[1], vector[0], 0.0]])
+        return np.eye(3) + skew + 0.5 * (skew @ skew)
+    axis = vector / angle
+    skew = np.array([[0.0, -axis[2], axis[1]],
+                     [axis[2], 0.0, -axis[0]],
+                     [-axis[1], axis[0], 0.0]])
+    return np.eye(3) + math.sin(angle) * skew + (1.0 - math.cos(angle)) * (skew @ skew)
+
+
+def _point_to_plane_update(points, matches, normals):
+    """Estimate a centered linearized six degree of freedom update."""
+    import numpy as np
+
+    center = points.mean(axis=0)
+    relative = points - center
+    # n . (w x p + v) = (p x n) . w + n . v
+    jacobian = np.column_stack((np.cross(relative, normals), normals))
+    residual = np.einsum('ij,ij->i', normals, matches - points)
+
+    # Scale columns before rank detection and solving. Rotation and translation
+    # have different units, and this prevents cloud scale from deciding whether
+    # a geometrically observable degree of freedom is discarded.
+    scales = np.linalg.norm(jacobian, axis=0)
+    if not np.isfinite(scales).all() or np.any(scales == 0):
+        raise ValueError('underconstrained point-to-plane correspondences')
+    scaled = jacobian / scales
+    solution, _, rank, _ = np.linalg.lstsq(scaled, residual, rcond=1e-12)
+    if rank < 6:
+        raise ValueError('underconstrained point-to-plane correspondences')
+    return solution / scales, center
+
+
 def register(source, target, *, initial_transform=None, trim_quantile=1.0,
-             max_iterations=100, tolerance=1e-9):
+             max_iterations=100, tolerance=1e-9, point_to_plane=False,
+             target_normals=None):
     """Align source to target and return transform, inlier ratio and RMSE history.
 
     Each iteration keeps floor(trim_quantile * source count) smallest squared
     distances (source order breaks ties), fits an SE(3) update, and records the
     post-update RMSE of those fixed pairs. Convergence means consecutive RMSEs
     differ by at most tolerance; reaching the iteration limit is not convergence.
-    Degenerate (less than rank two) correspondences raise ValueError.
+    Degenerate (less than rank two) point-to-point correspondences raise
+    ValueError. Point-to-plane mode requires explicit target normals and raises
+    ValueError when the selected matches cannot observe all six pose degrees
+    of freedom.
     """
     import numpy as np
 
@@ -75,6 +121,24 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
 
     source = cloud(source, 'source')
     target = cloud(target, 'target')
+    if not isinstance(point_to_plane, bool):
+        raise ValueError('point_to_plane must be a boolean')
+    if point_to_plane:
+        if target_normals is None:
+            raise ValueError('target_normals are required for point-to-plane registration')
+        try:
+            normals = real_array(target_normals)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('target_normals must be a finite numeric Nx3 array') from exc
+        if (normals.shape != target.shape or not np.isfinite(normals).all()
+                or np.any(np.abs(normals) > 1e6)):
+            raise ValueError('target_normals must match target and contain finite bounded 3D vectors')
+        lengths = np.linalg.norm(normals, axis=1)
+        if not np.isfinite(lengths).all() or np.any(lengths <= 1e-12):
+            raise ValueError('target_normals must be nonzero finite vectors')
+        normals = normals / lengths[:, None]
+    elif target_normals is not None:
+        raise ValueError('target_normals require point_to_plane=True')
     if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or not 1 <= max_iterations <= 10000:
         raise ValueError('max_iterations must be an integer in [1, 10000]')
     try:
@@ -111,22 +175,34 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
         moved = source @ transform[:3, :3].T + transform[:3, 3]
         indices, squared = _nearest(moved, target)
         selected = np.argsort(squared, kind='stable')[:count]
-        # Fit the absolute pose from the original points. Applying the current
-        # pose first can round a short line into a triangle at large offsets.
         a, b = source[selected], target[indices[selected]]
-        local_a, local_b = a - a[0], b - b[0]
-        center_a, center_b = local_a.mean(axis=0), local_b.mean(axis=0)
-        covariance = (local_a - center_a).T @ (local_b - center_b)
-        u, singular, vt = np.linalg.svd(covariance)
-        if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
-            raise ValueError('degenerate correspondences cannot determine a rigid rotation')
-        correction = np.eye(3)
-        correction[2, 2] = np.linalg.det(vt.T @ u.T)
-        rotation = vt.T @ correction @ u.T
-        translation = (b[0] - rotation @ a[0]) + (center_b - rotation @ center_a)
-        transform[:3, :3], transform[:3, 3] = rotation, translation
-        residual = a @ rotation.T + translation - b
-        rmse = float(np.sqrt(np.mean(np.sum(residual * residual, axis=1))))
+        if point_to_plane:
+            matched_normals = normals[indices[selected]]
+            moved_selected = moved[selected]
+            update, center = _point_to_plane_update(moved_selected, b, matched_normals)
+            rotation = _rotation_increment(update[:3])
+            translation = center - rotation @ center + update[3:]
+            transform[:3, :3] = rotation @ transform[:3, :3]
+            transform[:3, 3] = rotation @ transform[:3, 3] + translation
+            residual_points = (moved_selected - center) @ rotation.T + center + update[3:] - b
+            residual = np.einsum('ij,ij->i', matched_normals, residual_points)
+            rmse = float(np.sqrt(np.mean(residual * residual)))
+        else:
+            # Fit the absolute pose from the original points. Applying the current
+            # pose first can round a short line into a triangle at large offsets.
+            local_a, local_b = a - a[0], b - b[0]
+            center_a, center_b = local_a.mean(axis=0), local_b.mean(axis=0)
+            covariance = (local_a - center_a).T @ (local_b - center_b)
+            u, singular, vt = np.linalg.svd(covariance)
+            if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
+                raise ValueError('degenerate correspondences cannot determine a rigid rotation')
+            correction = np.eye(3)
+            correction[2, 2] = np.linalg.det(vt.T @ u.T)
+            rotation = vt.T @ correction @ u.T
+            translation = (b[0] - rotation @ a[0]) + (center_b - rotation @ center_a)
+            transform[:3, :3], transform[:3, 3] = rotation, translation
+            residual = a @ rotation.T + translation - b
+            rmse = float(np.sqrt(np.mean(np.sum(residual * residual, axis=1))))
         history.append(rmse)
         if len(history) > 1 and abs(history[-2] - rmse) <= tolerance:
             converged = True
