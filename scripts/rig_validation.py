@@ -117,6 +117,11 @@ def validate_rig(rig, *, require_animation=False) -> dict:
         validate_controllers(rig.skeleton, rig.manifest['controllers'])
         from rig_facial import validate_eyelid_bindings
         validate_eyelid_bindings(rig)
+        from rig_facial_sides import validate_facial_sides
+        for diagnostic in validate_facial_sides(rig):
+            status = diagnostic.get('status')
+            _check(report, diagnostic['name'], status == 'passed', diagnostic['message'],
+                   unavailable=status in ('unavailable', 'inconclusive'), warning=status == 'warning')
         _check(report, 'structure', True, 'Finite acyclic skeleton, geometry and controller graph.', 0)
         report['metrics'].update(hierarchy_cycles=0, invalid_joint_references=0, bones=skeleton_report['bones'],
                                   vertices=rig.geometry.vertex_count, triangles=rig.geometry.triangle_count)
