@@ -124,3 +124,109 @@ def cantilever_snap_fit(*, length, root_width, tip_width, thickness,
                                     'degenerate_faces', 'nonmanifold_edges')):
         raise ValueError('dimensions produce a degenerate mesh')
     return mesh, {'strain': strain, 'yield_strain': yield_strain, 'within_yield': True}
+
+
+def pcb_standoff_boss(*, height, wall, through_bore, insert_counterbore,
+                      shoulder_depth, rib_count=0, rib_width=None, segments=48):
+    """Build a watertight PCB boss in meters with its axis along +Y.
+
+    ``through_bore`` and ``insert_counterbore`` are diameters. ``wall`` is
+    radial wall thickness; ``rib_width`` is each gusset's tangential width at
+    the boss outside wall. Ribs are evenly spaced and taper into the wall.
+    The counterbore opens at the top and leaves a shoulder at
+    ``height-shoulder_depth``.
+    """
+    height = _number('height', height)
+    wall = _number('wall', wall)
+    through_bore = _number('through_bore', through_bore)
+    insert_counterbore = _number('insert_counterbore', insert_counterbore)
+    shoulder_depth = _number('shoulder_depth', shoulder_depth)
+    if isinstance(rib_count, bool) or not isinstance(rib_count, int) or rib_count < 0:
+        raise ValueError('rib_count must be a nonnegative integer')
+    if isinstance(segments, bool) or not isinstance(segments, int) or not 12 <= segments <= 256:
+        raise ValueError('segments must be an integer between 12 and 256')
+    if rib_count and rib_count > segments // 4:
+        raise ValueError('rib_count exceeds tessellation limit')
+    if rib_width is None:
+        rib_width = wall * 0.5 if rib_count else 0.0
+    else:
+        rib_width = _number('rib_width', rib_width)
+    dims = (height, wall, through_bore, insert_counterbore, shoulder_depth)
+    if any(value < 1e-9 or value > 1e3 for value in dims):
+        raise ValueError('dimensions must be between 1e-9 and 1000 meters')
+    bore_radius = through_bore / 2
+    cb_radius = insert_counterbore / 2
+    outer_radius = bore_radius + wall
+    if cb_radius <= bore_radius or cb_radius >= outer_radius:
+        raise ValueError('insert_counterbore must fit inside the boss wall and exceed the through bore')
+    if shoulder_depth >= height:
+        raise ValueError('shoulder_depth must be less than height')
+    if rib_count:
+        rib_width = _number('rib_width', rib_width)
+        if rib_width >= 2 * math.pi * outer_radius / rib_count:
+            raise ValueError('rib spacing collides at the boss wall')
+        if rib_width < 2 * math.pi * outer_radius / segments:
+            raise ValueError('rib_width is below the angular tessellation resolution')
+        if segments * (rib_count + 1) > 8192:
+            raise ValueError('rib tessellation exceeds limit')
+
+    # A radial profile is sampled at a bounded angular resolution. Ribs are
+    # part of the outside contour, so their joins have no internal faces.
+    count = segments
+    angles = [2 * math.pi * i / count for i in range(count)]
+    outer_rings = []
+    for y in (0.0, height * 0.5, height):
+        radii = []
+        for angle in angles:
+            extension = 0.0
+            if rib_count and y < height * 0.5:
+                half = rib_width / (2 * outer_radius)
+                for k in range(rib_count):
+                    center = 2 * math.pi * k / rib_count
+                    delta = abs((angle - center + math.pi) % (2 * math.pi) - math.pi)
+                    extension = max(extension, wall * max(0.0, 1.0 - delta / half))
+                extension *= max(0.0, 1.0 - 2 * y / height)
+            radii.append(outer_radius + extension)
+        outer_rings.append((y, radii))
+
+    positions = []
+    def ring(y, radii):
+        start = len(positions)
+        positions.extend((r * math.cos(a), y, r * math.sin(a))
+                         for r, a in zip(radii, angles))
+        return start
+    outer = [ring(y, radii) for y, radii in outer_rings]
+    shoulder_y = height - shoulder_depth
+    cb_floor = ring(shoulder_y, [cb_radius] * count)
+    cb_lip = ring(height, [cb_radius] * count)
+    bore_exit = ring(0.0, [bore_radius] * count)
+    bore_shoulder = ring(shoulder_y, [bore_radius] * count)
+    faces = []
+    def bridge(a, b, reverse=False):
+        for i in range(count):
+            j = (i + 1) % count
+            if reverse:
+                faces.extend(((a+i, a+j, b+j), (a+i, b+j, b+i)))
+            else:
+                faces.extend(((a+i, b+j, a+j), (a+i, b+i, b+j)))
+    for lower, upper in zip(outer, outer[1:]):
+        bridge(lower, upper)
+    bridge(cb_floor, cb_lip, True)
+    bridge(bore_exit, bore_shoulder, True)
+    for i in range(count):
+        j = (i + 1) % count
+        # Top annulus, counterbore floor, and bottom annulus.
+        faces.extend(((outer[2]+i, cb_lip+j, outer[2]+j),
+                      (outer[2]+i, cb_lip+i, cb_lip+j)))
+        faces.extend(((cb_floor+i, bore_shoulder+j, cb_floor+j),
+                      (cb_floor+i, bore_shoulder+i, bore_shoulder+j)))
+        faces.extend(((outer[0]+i, outer[0]+j, bore_exit+j),
+                      (outer[0]+i, bore_exit+j, bore_exit+i)))
+    mesh = Mesh('pcb-standoff-boss', np.asarray(positions, dtype=float),
+                np.asarray(faces, dtype=np.int64), name='PCB standoff boss')
+    report = topology_report(mesh)
+    if any(report[key] for key in ('boundary_edges', 'inconsistent_edges',
+                                    'degenerate_faces', 'nonmanifold_edges')):
+        raise ValueError('dimensions produce a degenerate mesh')
+    return mesh, {'through_bore_radius': bore_radius, 'counterbore_radius': cb_radius,
+                  'shoulder_height': height - shoulder_depth}
