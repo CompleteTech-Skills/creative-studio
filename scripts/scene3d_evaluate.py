@@ -494,12 +494,12 @@ def resolve_materials(evaluation, registry):
 
 
 def frame_camera(evaluation, render, targets, **options):
-    """Report why automated framing is unavailable for the evaluated targets."""
+    """Return a read-only fixed-orientation camera proposal for evaluated bounds."""
     require(isinstance(targets,(list,tuple)) and 1 <= len(targets) <= 128 and
             all(isinstance(target,str) and target in evaluation['nodes'] for target in targets),
-            'Framing requires 1..128 evaluated node IDs.')
+            'Framing requires 1..128 evaluated node IDs.', 'SCENE3D_FRAMING_TARGETS')
     require(all(evaluation['nodes'][target].get('native_bounds_evaluated', False) for target in targets),
             'Framing native deformation requires sample_geometry=True for the evaluated frame.',
             'SCENE3D_EVALUATION_GEOMETRY')
-    raise RigError('SCENE3D_EVALUATION_UNSUPPORTED',
-                   'Automated camera framing requires the Camera3D constraints owner.')
+    from camera3d_framing import solve
+    return solve(evaluation, render, targets, **options)
