@@ -359,3 +359,19 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
                 continue
         field[index] = _precise_mean(position, points, original_normals, selected, radius)
     return field
+
+
+def extract_mls_surface(field, bounds, *, max_triangles=2_000_000):
+    """Extract a validated indexed closed surface from an MLS grid.
+
+    ``field`` is the [x, y, z] array returned by :func:`evaluate_mls_field`;
+    unsupported samples remain NaN and are rejected when they touch the
+    extracted surface. ``bounds`` are the inclusive grid-coordinate minimum
+    and maximum passed to the field evaluator. The returned arrays contain
+    world-coordinate vertices and consistently wound triangle indices.
+
+    Color transfer is intentionally separate from geometry extraction.
+    """
+    from mesh_isosurface import extract_isosurface
+
+    return extract_isosurface(field, bounds, level=0.0, max_triangles=max_triangles)

@@ -135,7 +135,8 @@ def regression_modules(scope='2d', directory=TESTS):
     directory = Path(directory)
     names = []
     for path in sorted(directory.glob('test_*.py')):
-        if scope == '2d' and path.name.startswith(('test_rig_', 'test_model3d_', 'test_render3d_', 'test_animation3d_')):
+        if scope == '2d' and (path.name.startswith(('test_rig_', 'test_model3d_', 'test_render3d_', 'test_animation3d_'))
+                              or path.name == 'test_robotics_sdf_export.py'):
             continue
         names.append(path.name)
     return names
