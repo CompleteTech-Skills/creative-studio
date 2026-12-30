@@ -1,0 +1,110 @@
+"""Offline tests for the deterministic MIDI pluck and drum voices."""
+import sys
+from pathlib import Path
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import midi_synth_percussion as synth
+
+
+def pluck_patch(ring_s=1.0, brightness=.5):
+    return {'a4_hz': 440, 'karplus_strong': {'ring_s': ring_s, 'brightness': brightness}}
+
+
+def drum_patch(drums):
+    return {'drum_kit': {'drums': drums}}
+
+
+def kick(pitch=36, decay_s=.1, gain_db=0):
+    return {'pitch': pitch, 'sound': 'kick',
+            'tone': {'start_hz': 160, 'end_hz': 50, 'sweep_s': .08},
+            'decay_s': decay_s, 'gain_db': gain_db}
+
+
+class MidiSynthPercussionTest(unittest.TestCase):
+    @staticmethod
+    def render_in_blocks(voice, total, block_size):
+        result = []
+        while len(result) < total:
+            result.extend(voice.render(min(block_size, total - len(result))))
+        return result
+
+    def test_pluck_fundamental_tracks_tuning_across_octaves(self):
+        rate = 16000
+        for pitch in (36, 48, 60, 72, 84):
+            with self.subTest(pitch=pitch):
+                samples = np.asarray(synth.render_pluck(pluck_patch(), pitch, rate, rate * 2), dtype=float)
+                self.assertEqual(len(samples), rate * 2)
+                self.assertTrue(np.all(np.isfinite(samples)))
+                self.assertAlmostEqual(float(np.mean(samples)), 0, delta=.02)
+                analysis = samples[rate // 4:]
+                analysis = (analysis - np.mean(analysis)) * np.hanning(len(analysis))
+                spectrum = np.abs(np.fft.rfft(analysis))
+                frequency = np.fft.rfftfreq(len(analysis), 1 / rate)
+                expected = 440 * 2 ** ((pitch - 69) / 12)
+                fundamental = (frequency >= expected - 3) & (frequency <= expected + 3)
+                peak = frequency[fundamental][int(np.argmax(spectrum[fundamental]))]
+                self.assertLessEqual(abs(peak - expected), 1.1)
+
+    def test_pluck_ring_time_controls_decay(self):
+        rate = 8000
+        samples = np.asarray(synth.render_pluck(pluck_patch(ring_s=.2), 57, rate, rate), dtype=float)
+        early = np.sqrt(np.mean(samples[rate // 10:rate // 5] ** 2))
+        late = np.sqrt(np.mean(samples[rate // 2:rate * 3 // 4] ** 2))
+        self.assertGreater(early, 0)
+        self.assertLess(late, early)
+
+    def test_pluck_is_invariant_to_render_block_size(self):
+        rate, total = 8000, 2400
+        expected = synth.PluckedString(pluck_patch(), 57, rate, seed=17).render(total)
+        for block_size in (1, 31, 256):
+            with self.subTest(block_size=block_size):
+                actual = self.render_in_blocks(synth.PluckedString(pluck_patch(), 57, rate, seed=17),
+                                               total, block_size)
+                self.assertEqual(actual, expected)
+
+    def test_drum_is_repeatable_seeded_and_independent_of_note_length(self):
+        rate = 8000
+        patch = drum_patch([kick(decay_s=.1)])
+        first = synth.render_drum(patch, 36, rate, rate, seed=22)
+        self.assertEqual(first, synth.render_drum(patch, 36, rate, rate, seed=22))
+        self.assertNotEqual(first, synth.render_drum(patch, 36, rate, rate, seed=23))
+        self.assertEqual(len(first), rate)
+        self.assertTrue(all(value == 0 for value in first[rate // 10:]))
+
+    def test_drum_gain_db_scales_amplitude_independently(self):
+        rate = 8000
+        quiet = synth.render_drum(drum_patch([kick(gain_db=-6)]), 36, rate, 400, seed=13)
+        full = synth.render_drum(drum_patch([kick(gain_db=0)]), 36, rate, 400, seed=13)
+        index = next(i for i, value in enumerate(full) if value != 0)
+        self.assertAlmostEqual(quiet[index] / full[index], 10 ** (-6 / 20), places=12)
+
+    def test_drum_pitch_assignment_is_exact(self):
+        with self.assertRaises(ValueError):
+            synth.render_drum(drum_patch([kick(36)]), 37, 8000, 800, seed=1)
+
+    def test_drum_is_invariant_to_render_block_size(self):
+        rate, total = 8000, 1600
+        patch = drum_patch([kick(decay_s=.15)])
+        expected = synth.DrumVoice(patch['drum_kit']['drums'][0], rate, seed=17).render(total)
+        for block_size in (1, 31, 256):
+            with self.subTest(block_size=block_size):
+                actual = self.render_in_blocks(synth.DrumVoice(patch['drum_kit']['drums'][0], rate, seed=17),
+                                               total, block_size)
+                self.assertEqual(actual, expected)
+
+    def test_hihat_is_seeded_noise_without_tone(self):
+        rate = 8000
+        hihat = {'pitch': 42, 'sound': 'hihat', 'tone': None, 'decay_s': .2, 'gain_db': -3}
+        patch = drum_patch([hihat])
+        first = synth.render_drum(patch, 42, rate, 800, seed=4)
+        self.assertEqual(first, synth.render_drum(patch, 42, rate, 800, seed=4))
+        self.assertNotEqual(first, synth.render_drum(patch, 42, rate, 800, seed=5))
+        self.assertTrue(any(value != 0 for value in first))
+        self.assertTrue(all(value == 0 for value in first[rate // 5:]))
+
+
+if __name__ == '__main__':
+    unittest.main()
