@@ -1083,6 +1083,20 @@ class EditorSelectionTests(unittest.TestCase):
         result, _ = self.apply('collection', collection_id='shared')
         self.assertEqual(result['selection'], ['left', 'right'])
 
+    def test_add_and_toggle_preserve_existing_nonselectable_selection(self):
+        project, scenes, nodes, session = self.state()
+        nodes[:] = [self.node('root'), self.node('left', 'root', 0),
+                    self.node('hidden', 'root', 1, selectable=False)]
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        session['base_project_sha256'] = contract_hash(project)
+        session['selection'] = ['hidden']
+        added = editor3d_selection.select(project, scenes, nodes, session,
+            'add', node_ids=['left'])
+        self.assertEqual(added['selection'], ['left', 'hidden'])
+        toggled = editor3d_selection.select(project, scenes, nodes, session,
+            'toggle', node_ids=['left'])
+        self.assertEqual(toggled['selection'], ['left', 'hidden'])
+
     def test_locked_nodes_remain_selectable_and_nonselectable_nodes_do_not(self):
         result, _ = self.apply('replace', ['locked'])
         self.assertEqual(result['selection'], ['locked'])

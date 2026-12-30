@@ -59,7 +59,7 @@ def select(project, scenes, nodes, session, operation, node_ids=(), collection_i
     nodes remain selectable; lock state is an edit permission concern.
     """
     scene, local = _context(project, scenes, nodes, session)
-    current = [node_id for node_id in session['selection'] if local[node_id]['selectable']]
+    current = list(session['selection'])
     if operation not in ('replace', 'add', 'toggle', 'clear', 'collection'):
         _error('SELECTION', 'Unknown selection operation.', str(operation))
     if operation == 'clear':

@@ -98,6 +98,19 @@ class PartnerGazeTests(unittest.TestCase):
         self.assertEqual(report['status'], 'outside-attainable-limits')
         self.assertGreater(report['viewing_error_rad'], 0.)
 
+    def test_eye_with_rest_rotation_reports_solver_forward_direction(self):
+        # The shipped eye convention has local +Z pointing along the eye bone,
+        # so its rest rotation does not leave world +Z fixed.
+        eye = next(bone for bone in self.rig.skeleton['bones'] if bone['id'] == 'b2')
+        eye['rest']['rotation'] = [np.sqrt(.5), 0., 0., np.sqrt(.5)]
+        rest_eye = evaluate_fk(self.rig.skeleton)['b2']
+        target = rest_eye[:3, 3] + np.array([0., 0., 2.])
+        from animation3d_partner_gaze import _view_report
+        report = _view_report(self.rig, {'bones': {}, 'morphs': {}}, actor(), target)
+        self.assertTrue(report['reachable'])
+        self.assertEqual(report['status'], 'reached')
+        self.assertLess(report['viewing_error_rad'], 1e-4)
+
     def test_unrelated_pose_channels_are_preserved(self):
         self.rig.manifest['facial']['eyes'] = ['b0']
         result = coordinate_gaze(self.rig, 'bend', self.rig, 'neutral', actor(), actor(2),

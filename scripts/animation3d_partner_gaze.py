@@ -72,6 +72,7 @@ def _view_report(rig, pose, observer_transform, target_world):
     eyes = rig.manifest.get('facial', {}).get('eyes', [])
     require(bool(eyes), 'RIG_GAZE_UNAVAILABLE', 'This rig has no verified eye joints.')
     world = evaluate_fk(rig.skeleton, pose)
+    rest = evaluate_fk(rig.skeleton)
     actor_world = _actor_transform(observer_transform)
     requested = np.asarray(target_world, dtype=np.float64)
     errors = []
@@ -83,7 +84,10 @@ def _view_report(rig, pose, observer_transform, target_world):
         require(math.isfinite(length) and length > 1e-10, 'ANIMATION_GAZE_TARGET',
                 'Gaze target coincides with an evaluated eye center.', asset=eye)
         desired = delta / length
-        actual = eye_world[:3, :3] @ np.array([0., 0., 1.])
+        # gaze_at aims along the eye's rest-relative local +Z. Measure the
+        # same axis after applying the evaluated pose and actor transform.
+        local_forward = np.linalg.inv(rest[eye][:3, :3]) @ np.array([0., 0., 1.])
+        actual = eye_world[:3, :3] @ local_forward
         actual /= np.linalg.norm(actual)
         errors.append(math.acos(float(np.clip(np.dot(actual, desired), -1., 1.))))
     # The worst eye is the conservative aggregate: both eyes must reach the point.
