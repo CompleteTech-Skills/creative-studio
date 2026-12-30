@@ -1,6 +1,7 @@
 """Exact payloads and revision-checked lifecycle with canonical storage."""
 from contextlib import closing
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -940,6 +941,68 @@ class CheckedVersionTests(VersionFixture):
         ref = migration.apply(plan, inventory)['reference']
         for name, path in inventory.items():
             self.assertEqual(self.library.read_file(ref, name), path.read_bytes())
+
+    def roundtrip_package(self, report):
+        """Build a native report plus the local file named by its evidence."""
+        manifest, sources = self.native_package((ROOT / 'profiles/codex-v1.json').read_bytes())
+        artifact = self.root / 'roundtrip.glb'
+        artifact.write_bytes(b'local roundtrip bytes')
+        evidence = self.root / 'export-report.json'
+        evidence.write_text(json.dumps(report), encoding='utf-8')
+        manifest = self.add_native_file(
+            manifest, sources, file_record(artifact, 'evidence/roundtrip.glb'), artifact)
+        manifest = self.add_native_file(
+            manifest, sources, file_record(evidence, 'evidence/export-report.json'), evidence)
+        return seal(manifest), sources, artifact, evidence
+
+    def test_nested_roundtrip_reference_requires_exact_paired_inventory(self):
+        migration = LegacyMigration(self.library)
+        digest = hashlib.sha256(b'local roundtrip bytes').hexdigest()
+        valid = {'export': {'verification': {'roundtrip_path': 'evidence/roundtrip.glb',
+                                             'roundtrip_sha256': digest}}}
+        manifest, sources, artifact, evidence = self.roundtrip_package(valid)
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        ref = migration.apply(plan, sources)['reference']
+        reopened = AssetLibrary(self.library.root)
+        self.assertEqual(reopened.read_file(ref, 'evidence/roundtrip.glb'), artifact.read_bytes())
+        self.assertEqual(reopened.read_file(ref, 'evidence/export-report.json'), evidence.read_bytes())
+
+        cases = [
+            ('missing path', {'roundtrip_sha256': digest}),
+            ('missing digest', {'roundtrip_path': 'evidence/roundtrip.glb'}),
+            ('wrong path', {'roundtrip_path': 'evidence/missing.glb', 'roundtrip_sha256': digest}),
+            ('wrong digest', {'roundtrip_path': 'evidence/roundtrip.glb', 'roundtrip_sha256': '0' * 64}),
+        ]
+        for label, reference in cases:
+            bad_manifest, bad_sources, _, _ = self.roundtrip_package({'nested': [reference]})
+            before = self.library.list_references()
+            with self.subTest(label=label), self.assertRaises(RigError):
+                migration.preview(bad_manifest, bad_sources, native_path='native.json')
+            self.assertEqual(self.library.list_references(), before)
+
+    def test_roundtrip_pair_is_verified_again_on_apply_and_digest_needs_its_name(self):
+        digest = hashlib.sha256(b'local roundtrip bytes').hexdigest()
+        migration = LegacyMigration(self.library)
+        manifest, sources, _, _ = self.roundtrip_package(
+            {'nested': {'roundtrip_path': 'evidence/roundtrip.glb', 'sha256': digest}})
+        with self.assertRaises(RigError):
+            migration.preview(manifest, sources, native_path='native.json')
+        self.assertEqual(self.library.list_references(), [])
+
+        manifest, sources, artifact, _ = self.roundtrip_package(
+            {'nested': {'roundtrip_path': 'evidence/roundtrip.glb', 'roundtrip_sha256': digest}})
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        artifact.write_bytes(b'changed after preview')
+        with self.assertRaises(RigError):
+            migration.apply(plan, sources)
+        self.assertEqual(self.library.list_references(), [])
+
+    def test_native_report_can_omit_optional_roundtrip_verification(self):
+        manifest, sources, _, _ = self.roundtrip_package({'export': {'status': 'retained'}})
+        migration = LegacyMigration(self.library)
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        result = migration.apply(plan, sources)
+        self.assertEqual(self.library.resolve(result['reference'])['identity']['kind'], 'legacy-pet')
 
     def test_clip_frame_fixture_markers(self):
         clip = json.loads((ROOT / 'examples/production-pilot/clips/luma-idle.json').read_bytes())
