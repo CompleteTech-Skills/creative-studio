@@ -146,7 +146,10 @@ def solve_operation(rig,parameters):
     from rig_facial import refresh_gaze_eyelids
     chain=next((c for c in rig.manifest['controllers']['ik'] if c['id']==parameters['chain']),None)
     require(chain is not None,'RIG_IK_CHAIN','Requested IK chain does not exist.')
-    result=solve_ik(rig.skeleton,pose_operation(rig,parameters),chain,parameters['target'],
+    pose=pose_operation(rig,parameters)
+    # The target is a world point, but the stored pole belongs to the character.
+    # Carry it with the root, as live contacts do, so a moved limb keeps its bend.
+    result=solve_ik(rig.skeleton,pose,chain,parameters['target'],contact_pose=pose,
                     constraints=rig.manifest['controllers']['constraints'],orientation=parameters.get('orientation'))
     if parameters.get('gaze'):result.pose=refresh_gaze_eyelids(rig,result.pose)
     return dict(pose=result.pose,report=result.report())
