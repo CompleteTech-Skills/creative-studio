@@ -11,22 +11,22 @@ import math
 import numbers
 
 
-# (upper diameter, IT7, IT6, g upper, k upper, p lower), all deviations µm.
+# (upper diameter, IT7, IT6, g upper, k lower, p lower), all deviations µm.
 # The first interval starts at 1 mm; each subsequent interval is (previous, upper].
 _ROWS = (
-    (3, 10, 6, -2, 1, 4),
-    (6, 12, 8, -4, 1, 5),
-    (10, 15, 9, -5, 1, 6),
-    (18, 18, 11, -6, 1, 8),
-    (30, 21, 13, -7, 2, 9),
-    (50, 25, 16, -9, 2, 11),
-    (80, 30, 19, -10, 2, 13),
-    (120, 35, 22, -12, 3, 15),
-    (180, 40, 25, -14, 3, 17),
-    (250, 46, 29, -15, 4, 20),
-    (315, 52, 32, -17, 4, 23),
-    (400, 57, 36, -18, 4, 25),
-    (500, 63, 40, -20, 5, 27),
+    (3, 10, 6, -2, 0, 6),
+    (6, 12, 8, -4, 1, 12),
+    (10, 15, 9, -5, 1, 15),
+    (18, 18, 11, -6, 1, 18),
+    (30, 21, 13, -7, 2, 22),
+    (50, 25, 16, -9, 2, 26),
+    (80, 30, 19, -10, 2, 32),
+    (120, 35, 22, -12, 3, 37),
+    (180, 40, 25, -14, 3, 43),
+    (250, 46, 29, -15, 4, 50),
+    (315, 52, 32, -17, 4, 56),
+    (400, 57, 36, -18, 4, 62),
+    (500, 63, 40, -20, 5, 68),
 )
 
 
@@ -49,7 +49,7 @@ def calculate_fit(nominal_mm, designation):
         raise ValueError('unsupported fit designation')
 
     lower = 1
-    for upper, it7, it6, g_upper, k_upper, p_lower in _ROWS:
+    for upper, it7, it6, g_upper, k_lower, p_lower in _ROWS:
         if (lower == 1 or nominal_mm > lower) and nominal_mm <= upper:
             break
         lower = upper
@@ -57,7 +57,7 @@ def calculate_fit(nominal_mm, designation):
     shaft_lower_um = {
         'g6': g_upper - it6,
         'h6': -it6,
-        'k6': k_upper - it6,
+        'k6': k_lower,
         'p6': p_lower,
     }[designation[3:]]
     shaft_upper_um = shaft_lower_um + it6
