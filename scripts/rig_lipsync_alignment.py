@@ -106,7 +106,7 @@ def align_transcript(transcript, duration, speech_windows):
             continue
         phones = _phones(token)
         letters = token.lower().replace("'", '')
-        if phones and all(char.isascii() and char.isalpha() for char in letters):
+        if phones and (token.startswith('[') or all(char.isascii() and char.isalpha() for char in letters)):
             slots.extend(phones)
         else:
             diagnostics.append(f'Unsupported token {token!r}; no viseme cue was created.')

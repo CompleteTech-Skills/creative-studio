@@ -84,10 +84,22 @@ class LipSyncAlignmentTests(unittest.TestCase):
         cues, warnings = align_transcript('M AA P', 1., windows)
         self.assertEqual([cue['viseme'] for cue in cues], ['PP', 'aa', 'PP'])
         self.assertEqual(warnings, [])
+        cues, warnings = align_transcript('[B AE1 T]', 1., [(.1, .9)])
+        self.assertEqual([cue['viseme'] for cue in cues], ['PP', 'aa', 'DD'])
+        self.assertEqual(warnings, [])
         cues, warnings = align_transcript('M [ZZ] P', 1., windows)
         self.assertTrue(warnings); self.assertEqual([cue['viseme'] for cue in cues], ['PP', 'PP'])
         cues, warnings = align_transcript('M AA P', 1., [])
         self.assertEqual(cues, []); self.assertTrue(warnings)
+
+    def test_bracketed_arpabet_generates_bound_viseme_cues(self):
+        rate = 8000; t = np.arange(rate) / rate
+        pcm = np.where((t >= .1) & (t < .9), 19000*np.sin(2*math.pi*220*t), 0).astype('<i2')
+        duration = self.wav(pcm, rate)
+        clip = generate_lipsync(self.rig, self.audio, transcript='[B AE1 T]')
+        validate_animation(self.rig, clip)
+        self.assertEqual(clip['duration'], duration)
+        self.assertGreater(self.weights(clip, .22)['viseme_PP'], 0.)
 
     def test_unicode_words_are_reported_instead_of_silently_truncated(self):
         cues, warnings = align_transcript('M Zürich café P', 1., [(.1, .9)])
