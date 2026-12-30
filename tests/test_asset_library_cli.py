@@ -1,5 +1,7 @@
 """Subprocess coverage for read-only local asset library discovery."""
 import json
+import shutil
+import time
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -90,6 +92,59 @@ class AssetLibraryCliTests(unittest.TestCase):
         result = self.run_cli('list', unknown, '--json')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(unknown.exists())
+
+    def _library_bytes(self):
+        return {str(path.relative_to(self.library.root)): path.read_bytes()
+                for path in self.library.root.rglob('*') if path.is_file()}
+
+    def _commands(self):
+        return [('list', self.library.root, '--json'),
+                ('inspect', self.library.root, self.second['id'], self.second['version'], '--json')]
+
+    def test_legacy_without_events_is_read_without_creating_a_table(self):
+        with sqlite3.connect(self.library.database) as db:
+            db.execute('DROP TABLE asset_events')
+            db.execute('DROP TABLE durability')
+        shutil.rmtree(self.library.root / 'records')
+        before = self._library_bytes()
+        for args in self._commands():
+            with self.subTest(command=args[0]):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                self.assertEqual(self._library_bytes(), before)
+
+    def test_locked_library_never_waits_for_a_writer_or_changes_files(self):
+        before = self._library_bytes()
+        with sqlite3.connect(self.library.database) as db:
+            db.execute('BEGIN IMMEDIATE')
+            for args in self._commands():
+                with self.subTest(lock='reserved', command=args[0]):
+                    start = time.monotonic()
+                    result = self.run_cli(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                    self.assertLess(time.monotonic() - start, 4)
+            db.execute('ROLLBACK')
+            db.execute('BEGIN EXCLUSIVE')
+            for args in self._commands():
+                with self.subTest(lock='exclusive', command=args[0]):
+                    start = time.monotonic()
+                    result = self.run_cli(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(json.loads(result.stdout)['error']['code'], 'LIBRARY_STORAGE')
+                    self.assertLess(time.monotonic() - start, 4)
+            db.execute('ROLLBACK')
+        self.assertEqual(self._library_bytes(), before)
+
+    def test_unsealed_ready_is_rejected_without_repair(self):
+        with sqlite3.connect(self.library.database) as db:
+            db.execute('DROP TABLE durability')
+        before = self._library_bytes()
+        for args in self._commands():
+            with self.subTest(command=args[0]):
+                result = self.run_cli(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout)['error']['code'], 'LIBRARY_DURABILITY')
+                self.assertEqual(self._library_bytes(), before)
 
     def test_human_inspection_is_short_and_names_exact_version(self):
         result = self.run_cli('inspect', self.library.root, self.second['id'], self.second['version'])

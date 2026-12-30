@@ -3,7 +3,10 @@
 The read-only `scripts/asset_library_cli.py` command lists exact versions in an
 existing local library and inspects one exact ID and version. It never creates
 or repairs a library. Give it the root of a library that has already been
-initialized by `AssetLibrary`.
+initialized by `AssetLibrary`. An interrupted migration with an unsealed READY
+marker is rejected; finish migration or recovery using the library owner.
+The CLI does not wait for an exclusive database lock. Concurrent publication
+may also cause a consistency error; retry after the writer finishes.
 
 ```bash
 python scripts/asset_library_cli.py list ./my-library

@@ -2,12 +2,58 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import os
 import json
 import sys
 
-from asset_library import AssetLibrary
+from asset_library import AssetLibrary, _fail
+from asset_library_storage import Storage
 from asset_library_versions import AssetVersions
 from rig_errors import RigError
+
+
+class _DiscoveryLibrary(AssetLibrary):
+    """Use the library's validation paths without opening a writer."""
+    def _initialize(self, create):
+        self.database = self.root / 'library.sqlite3'
+        self.storage = None
+        with self._connect() as db:
+            db.execute('BEGIN')
+            flagged = self._durable_flag(db)
+            self._reject_unpublished_stage(db, flagged)
+            if db.execute('SELECT version FROM settings').fetchall() != [(1,)]:
+                _fail('VERSION', 'Unsupported library storage schema.')
+            self._refresh_mode(db)
+
+    @contextmanager
+    def _connect(self, initial=False):
+        with super()._connect(initial, read_only=True) as db:
+            yield db
+
+    def _refresh_mode(self, db, *, writer=False):
+        flagged = self._durable_flag(db)
+        ready = os.path.lexists(self.root / 'records' / 'READY')
+        if ready and not flagged:
+            _fail('DURABILITY', 'Canonical storage is not sealed; run recovery or finish migration.')
+        if flagged and not ready:
+            _fail('DURABILITY', 'Required canonical records are missing.')
+        if flagged and self.storage is None:
+            self.storage = Storage(self)
+            self.storage.validate_ready()
+
+    def _begin_writer(self, db):
+        # Whole-history comparisons can fail closed during publication; never
+        # acquire a reserved lock or seal an interrupted migration here.
+        self._begin_reader(db)
+
+    def _events_locked(self, db, stream):
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='asset_events'").fetchone()
+        if not exists:
+            if self.storage and any(item['stream'] == stream for item in self.storage.event_records()):
+                _fail('DURABILITY', 'Event index differs from durable history; run recover.')
+            return []
+        return super()._events_locked(db, stream)
 
 
 def _reference(reference):
@@ -44,7 +90,7 @@ def _record(library, versions, reference, verify_payloads):
 
 def list_assets(root, limit=100, verify_payloads=False):
     """List a bounded set of references in an existing local library."""
-    library = AssetLibrary(root)
+    library = _DiscoveryLibrary(root)
     versions = AssetVersions(library)
     refs = library.list_references(limit=limit)
     return {'schema_version': 1, 'operation': 'list', 'limit': limit,
@@ -54,7 +100,7 @@ def list_assets(root, limit=100, verify_payloads=False):
 
 def inspect_asset(root, asset_id, version, verify_payloads=False):
     """Inspect one exact reference without selecting or changing it."""
-    library = AssetLibrary(root)
+    library = _DiscoveryLibrary(root)
     versions = AssetVersions(library)
     reference = next((item for item in library.list_references()
                       if item['id'] == asset_id and item['version'] == version), None)
