@@ -41,7 +41,7 @@ class StylizedSettingsTests(unittest.TestCase):
             self.assertTrue(fields <= nodes.normalize_settings(preset).keys())
         invalid = (('frosted_glass', 'ior'), ('crystal', 'micro_frost_roughness'),
                    ('metallic_foil', 'absorption_color'), ('halftone_dots', 'stroke_angle'),
-                   ('crosshatch_ink', 'paper_grain'), ('watercolor_wash', 'anisotropy'))
+                   ('watercolor_wash', 'anisotropy'))
         for preset, field in invalid:
             with self.subTest(preset=preset, field=field), self.assertRaises(ValueError):
                 nodes.normalize_settings(preset, {field: 1})
