@@ -96,14 +96,7 @@ def transition(checkpoint, status, *, error='', artifact_sha256=''):
     previous = checkpoint['status']
     if status not in _NEXT.get(previous, set()):
         raise ValueError('invalid checkpoint transition: {} to {}'.format(previous, status))
-    if not isinstance(error, str) or len(error) > 4096:
-        raise ValueError('checkpoint error must be a string of at most 4096 characters')
-    if artifact_sha256 and (len(artifact_sha256) != 64 or any(c not in '0123456789abcdef' for c in artifact_sha256)):
-        raise ValueError('artifact_sha256 must be a lowercase SHA-256 digest')
-    if status == 'completed' and not artifact_sha256:
-        raise ValueError('completion requires an artifact hash')
-    if status != 'completed' and artifact_sha256:
-        raise ValueError('only completion may record an artifact hash')
+    _validate_lifecycle_fields(status, error, artifact_sha256)
     result = copy.deepcopy(checkpoint)
     result.update(status=status, error=error, artifact_sha256=artifact_sha256)
     return result
@@ -162,11 +155,23 @@ def _validate_checkpoint(value):
     if (type(value['schema_version']) is not int or value['schema_version'] != SCHEMA_VERSION or
             value['kind'] != KIND or value['status'] not in STATUSES):
         raise ValueError('unsupported or malformed checkpoint record')
-    if not isinstance(value['error'], str) or not isinstance(value['artifact_sha256'], str):
-        raise ValueError('malformed checkpoint fields')
+    _validate_lifecycle_fields(value['status'], value['error'], value['artifact_sha256'])
     _validate_identity(value['identity'])
-    if value['status'] == 'completed' and not value['artifact_sha256']:
-        raise ValueError('completed checkpoint lacks artifact hash')
+
+
+def _validate_lifecycle_fields(status, error, artifact_sha256):
+    """Apply the same lifecycle field rules to writes and persisted records."""
+    if not isinstance(error, str) or len(error) > 4096:
+        raise ValueError('checkpoint error must be a string of at most 4096 characters')
+    if not isinstance(artifact_sha256, str):
+        raise ValueError('malformed checkpoint artifact hash')
+    if artifact_sha256 and (len(artifact_sha256) != 64 or
+                            any(char not in '0123456789abcdef' for char in artifact_sha256)):
+        raise ValueError('artifact_sha256 must be a lowercase SHA-256 digest')
+    if status == 'completed' and not artifact_sha256:
+        raise ValueError('completion requires an artifact hash')
+    if status != 'completed' and artifact_sha256:
+        raise ValueError('only completion may record an artifact hash')
 
 
 def inspect_checkpoint(path, current_identity, *, artifact_path=None,
@@ -196,9 +201,9 @@ def inspect_checkpoint(path, current_identity, *, artifact_path=None,
         return {'decision': 'completed' if valid else 'revalidate-completion',
                 'checkpoint': value, 'append_partial_movie': False,
                 'reason': 'artifact receipt revalidated' if valid else 'completion flag is not proof; revalidate artifact receipt'}
-    if status in {'stale', 'blocked', 'failed'}:
+    if status in {'stale', 'blocked', 'failed', 'cancelled'}:
         decision = status
-    elif status in {'encoding', 'verifying', 'finalizing', 'interrupted', 'cancelled'}:
+    elif status in {'encoding', 'verifying', 'finalizing', 'interrupted'}:
         decision = 'interrupted'
     else:
         decision = 'resume'

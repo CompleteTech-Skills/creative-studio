@@ -75,9 +75,11 @@ class SilentVideoCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'checkpoint.json'
             checkpoint.save_checkpoint(path, cancelled)
-            self.assertEqual(checkpoint.inspect_checkpoint(path, identity())['decision'], 'interrupted')
+            self.assertEqual(checkpoint.inspect_checkpoint(path, identity())['decision'], 'cancelled')
         with self.assertRaises(ValueError):
             checkpoint.transition(cancelled, 'completed')
+        with self.assertRaises(ValueError):
+            checkpoint.transition(cancelled, 'validating')
 
     def test_interrupted_update_reload_is_resumable_but_partial_movie_never_appended(self):
         record = checkpoint.new_checkpoint(identity())
@@ -146,6 +148,31 @@ class SilentVideoCheckpointTests(unittest.TestCase):
             path.write_text(json.dumps(record), encoding='utf-8')
             result = checkpoint.inspect_checkpoint(path, identity())
         self.assertEqual(result['decision'], 'invalid')
+
+    def test_malformed_lifecycle_fields_are_invalid_on_reload(self):
+        record = checkpoint.new_checkpoint(identity())
+        malformed = []
+
+        bad_digest = copy.deepcopy(record)
+        bad_digest['status'] = 'completed'
+        bad_digest['artifact_sha256'] = 'not-a-hash'
+        malformed.append(bad_digest)
+
+        hash_before_completion = copy.deepcopy(record)
+        hash_before_completion['artifact_sha256'] = 'f' * 64
+        malformed.append(hash_before_completion)
+
+        oversized_error = copy.deepcopy(record)
+        oversized_error['error'] = 'x' * 4097
+        malformed.append(oversized_error)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'checkpoint.json'
+            for value in malformed:
+                with self.subTest(value=value):
+                    path.write_text(json.dumps(value), encoding='utf-8')
+                    result = checkpoint.inspect_checkpoint(path, identity())
+                    self.assertEqual(result['decision'], 'invalid')
 
     def test_failed_atomic_write_preserves_previous_checkpoint(self):
         record = checkpoint.new_checkpoint(identity())
