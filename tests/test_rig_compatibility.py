@@ -78,6 +78,19 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
 
+    def test_lookdev_material_export_is_discovered_only_outside_2d(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_lookdev_material_export.py'
+        old_name = 'test_lookdev_material_export.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertIn(ROOT / 'tests' / name, (ROOT / 'tests').glob('*lookdev*py'))
+            self.assertIn(name, regression_modules('all'))
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+
     def test_mipmap_oracle_is_discovered_only_by_lookdev(self):
         from unittest.mock import patch
         sys.path.insert(0, str(ROOT / 'scripts'))
