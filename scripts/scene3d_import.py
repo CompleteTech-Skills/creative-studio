@@ -137,28 +137,18 @@ def _dump(path, value):
 
 
 def _preview(rig, destination):
-    """Generate an inspectable geometry-only PNG; no visual approval is inferred."""
+    """Generate an inspectable native preview PNG; no visual approval is inferred."""
     if rig.manifest.get('skeleton') and set(rig.weights) == set(rig.geometry.by_id()):
         from rig_render import render_rig_preview
         from rig_skinning import evaluate_deformation
         original = np.concatenate([m.positions for m in rig.geometry.meshes])
         deformed = np.concatenate([m['positions'] for m in evaluate_deformation(rig).values()])
         lower, upper = np.minimum(original.min(axis=0), deformed.min(axis=0)), np.maximum(original.max(axis=0), deformed.max(axis=0))
+        del original, deformed
         bounds = [lower.tolist(), upper.tolist()]
-        try:
-            image = render_rig_preview(rig, destination, width=256, height=256, bounds=bounds,
-                                       _allow_texture_fallback=True)
-        except RigError as exc:
-            if exc.report['code'] != 'RIG_RENDER_BUDGET':
-                raise
-            preview = _wireframe_preview(rig.geometry, destination)
-            preview['preview_fallback'] = 'memory-budget'
-            return preview
-        preview = dict(backend='hatch-native-cpu-triangle-zbuffer', textures=image.info.get('texture_shading', 'base-color-only'),
+        image = render_rig_preview(rig, destination, width=256, height=256, bounds=bounds)
+        return dict(backend='hatch-native-cpu-triangle-zbuffer', textures=image.info['texture_shading'],
                     animation='native-rest-pose', depth_test=True, bounds=bounds)
-        if 'texture_fallback' in image.info:
-            preview['texture_fallback'] = image.info['texture_fallback']
-        return preview
     return _wireframe_preview(rig.geometry, destination)
 
 

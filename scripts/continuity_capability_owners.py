@@ -120,15 +120,14 @@ class RigOwner(OwnerAdapter):
         from rig_models import load_rig
         from continuity_capabilities import _peak_memory_bytes
         # The caller reserves the whole process. Leave a bounded workspace for
-        # evaluation/evidence and pass the remaining cap into native preflight,
-        # which accounts for textures, morphs, skins and directory allocations.
+        # evaluation and evidence, and bound native loading and rendering separately.
         reservation = min(512*1024*1024, check['resources']['memory_bytes']) if check is not None else 512*1024*1024
         baseline = _peak_memory_bytes()
         if baseline is None:
             raise CapabilityRefusal('CONTINUITY_CAPABILITY_LIMIT', 'resource-memory_bytes',
                                         'Process memory measurement unavailable')
         workspace = 32*1024*1024
-        def native_limits(retained=0):
+        def remaining_memory(retained=0):
             peak = _peak_memory_bytes()
             if peak is None:
                 raise CapabilityRefusal('CONTINUITY_CAPABILITY_LIMIT', 'resource-memory_bytes',
@@ -136,13 +135,13 @@ class RigOwner(OwnerAdapter):
             available = reservation - max(peak, baseline + retained) - workspace
             if available <= 0:
                 raise CapabilityRefusal('CONTINUITY_CAPABILITY_LIMIT', 'resource-memory_bytes',
-                                        'No native memory remains in reservation')
-            return dict(memory_bytes=available, vertices=100000, triangles=100000)
+                                        'No native processing memory remains in reservation')
+            return available
         rig_root = (self.root / self.rig_path).parent
         manifest_sha256 = self._bound['sha256']
 
         def load_pinned_rig(retained=0):
-            limits = native_limits(retained)
+            limits = dict(memory_bytes=remaining_memory(retained), vertices=100000, triangles=100000)
             with native_input_check():
                 return load_rig(rig_root, limits=limits, expected_manifest_sha256=manifest_sha256)
 
@@ -157,7 +156,7 @@ class RigOwner(OwnerAdapter):
             # the native owner's actual exclusive OS lock is held throughout.
             self._disk_remaining = check['resources']['disk_bytes'] if check is not None else 64*1024*1024
             self._rig = rig
-            self._native_limits = native_limits
+            self._remaining_memory = remaining_memory
             try:
                 yield
                 with owner_reference_check():
@@ -169,7 +168,7 @@ class RigOwner(OwnerAdapter):
                 load_pinned_rig(retained)
             finally:
                 self._rig = None
-                self._native_limits = None
+                self._remaining_memory = None
 
     def execute(self, check): return self._execute()
 
@@ -185,7 +184,7 @@ class RigOwner(OwnerAdapter):
         from rig_geometry import analyze_geometry
         from rig_skeleton import evaluate_fk, neutral_pose
         from rig_skinning import evaluate_deformation
-        from rig_render import PreviewMemoryError, render_rig_preview
+        from rig_render import render_rig_preview
         from rig_models import rig_signature
         cap = self.capability
         import numpy as np
@@ -219,19 +218,17 @@ class RigOwner(OwnerAdapter):
         else:
             if not rig.skeleton:
                 raise ValueError('CONTINUITY_CAPABILITY_RIG: renderer needs actual rig data')
-            # The loaded rig stays live during the preview. Recheck the process
-            # peak after imports and keep the signed manifest limits intact.
-            limits = self._native_limits(rig.resource_usage['estimated_memory_bytes'])
-            try:
-                image = render_rig_preview(rig, width=64, height=64, camera='three-quarter',
-                                           memory_bytes=limits['memory_bytes'])
-            except PreviewMemoryError as exc:
-                raise CapabilityRefusal('CONTINUITY_CAPABILITY_LIMIT', 'resource-memory_bytes',
-                                        'Native preview exceeds the memory budget') from exc
+            # The loaded rig retains encoded images. LoadBudget reserves four
+            # RGBA buffers for decoding, which the renderer budgets separately.
+            usage = rig.resource_usage
+            retained = usage['estimated_memory_bytes'] - 4 * usage['texture_rgba_bytes']
+            memory_bytes = self._remaining_memory(retained)
+            image = render_rig_preview(rig, width=64, height=64, camera='three-quarter',
+                                       memory_bytes=memory_bytes)
             stream = io.BytesIO(); image.save(stream, format='PNG')
             evidence.append(self._emit(stream.getvalue(), 'png'))
             measurements.update(width=64, height=64, device='cpu', renderer='native-rig-z-buffer',
-                                texture_shading=image.info.get('texture_shading', 'base-color-only'), camera='three-quarter')
+                                texture_shading=image.info['texture_shading'], camera='three-quarter')
         artifact = dict(schema_version=VERSION, kind='continuity-native-capability-evidence',
                         capability=cap, source=self.bound, measurements=measurements)
         evidence.append(self._emit(canonical_bytes(artifact)))

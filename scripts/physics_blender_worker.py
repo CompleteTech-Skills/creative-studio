@@ -20,14 +20,17 @@ from mathutils import Matrix, Quaternion, Vector
 
 PROTOCOL = 1
 LAST_VALID_FRAME = None
+# Energy a gravity-only world may gain, as a share of the energy it released.
+ENERGY_GAIN_LIMIT = .03
 BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
                 (0., 1., 0., 0.), (0., 0., 0., 1.)))
 
 
 class NativeFailure(ValueError):
-    def __init__(self,code,message):
+    def __init__(self,code,message,*,body_ids=None):
         super().__init__(message)
         self.code=code
+        self.body_ids=body_ids
 
 
 def canonical(value):
@@ -170,6 +173,371 @@ def samples(scene, bodies, frames):
         result.append(dict(frame=frame, bodies=states))
         LAST_VALID_FRAME=frame
     return result
+
+
+def slab_faces(start, end, half):
+    """The (axis, side) faces by which a segment enters and leaves a centered box.
+
+    None means the segment never reaches the interior. An empty face list
+    means that end of the segment is strictly inside.
+    """
+    low, high, entry, leave = 0., 1., [], []
+    for axis in range(3):
+        delta = end[axis]-start[axis]
+        if delta == 0.:
+            if abs(start[axis]) >= half[axis]:
+                return None
+            continue
+        side = -1 if delta > 0 else 1
+        first = (side*half[axis]-start[axis])/delta
+        last = (-side*half[axis]-start[axis])/delta
+        if first > low:
+            low, entry = first, []
+        if last < high:
+            high, leave = last, []
+        if first == low:
+            entry.append((axis, side))
+        if last == high:
+            leave.append((axis, -side))
+    return (entry, leave) if low < high else None
+
+
+def slab_detour(start, end, half, inner, axis):
+    """Lower bound for travel around an edge between opposite faces."""
+    around = math.inf
+    for other in {0, 1, 2}-{axis}:
+        along = end[3-axis-other]-start[3-axis-other]
+        for edge in (half[other]+inner, -half[other]-inner):
+            path = (math.hypot(start[other]-edge, start[axis]) +
+                    math.hypot(end[other]-edge, end[axis]))
+            around = min(around, math.hypot(path, along))
+    return around
+
+
+def can_reach_slab_side(start, end, half, axis, travel):
+    """Test whether travel can reach a side plane perpendicular to the exit face."""
+    for other in {0, 1, 2}-{axis}:
+        if max(abs(start[other]), abs(end[other])) >= half[other]:
+            return True
+        remaining = 3-axis-other
+        for edge in (half[other], -half[other]):
+            # The shortest route via the side plane has this much normal
+            # travel and can take a straight line in the other dimensions.
+            across = abs(start[other]-edge)+abs(end[other]-edge)
+            if math.hypot(across, end[axis]-start[axis], end[remaining]-start[remaining]) <= travel:
+                return True
+    return False
+
+
+def trajectory_motion(world, tracks, half_extents, overlapping):
+    """Bound interval travel, including energy transferred by passive impacts."""
+    dt = world['fps']['denominator']/world['fps']['numerator']
+    mass = {b['id']: b['mass']['kilograms'] for b in world['bodies'] if b['mode'] == 'dynamic'}
+    radius = {name: math.hypot(*half) for name, half in half_extents.items()}
+    gravity = math.hypot(*world['gravity'])
+    intervals = len(next(iter(tracks.values())))-1
+    # Blender applies each wind field to all dynamic bodies on [start, end).
+    force = [0.0]*intervals
+    for field in world['forces']:
+        frames = field['frame_range']
+        magnitude = math.hypot(*field['vector'])*abs(field['strength'])
+        for k in range(int(frames['start']), min(intervals, int(frames['end']))):
+            force[k] += magnitude
+    acceleration = {name: [gravity+value/kg for value in force] for name, kg in mass.items()}
+    travel = {}
+    chords = {}
+    for name in mass:
+        track = tracks[name]
+        chords[name] = [math.dist(a, b) for a, b in zip(track, track[1:])]
+        # Contact groups must depend only on motion up to this interval.
+        travel[name] = [max(distance, chords[name][max(0, k-1)]) + acceleration[name][k]*dt*dt
+                        for k, distance in enumerate(chords[name])]
+
+    # From rest, sqrt(2 * total kinetic energy) grows at most at the
+    # mass-weighted norm of the accelerations. Passive contacts can redirect
+    # all that energy (including spin) into any single member of the group.
+    group = {name: name for name in mass}
+    started = {name: 0 for name in mass}
+    periods = []
+
+    def close_group(root, stop):
+        # A merger can transfer energy in its own interval, never earlier.
+        start = started.pop(root)
+        if start < stop:
+            periods.append((start, stop, [name for name in mass if group[name] == root]))
+
+    speed = {name: 0.0 for name in mass}
+    names = list(mass)
+    pairs = [(a, b) for i, a in enumerate(names) for b in names[i+1:]]
+    for k in range(intervals):
+        # Add this interval's acceleration once, even if several contacts
+        # merge groups below. Speed acquired from earlier forces persists.
+        rate = {}
+        for name, kg in mass.items():
+            root = group[name]
+            rate[root] = math.hypot(rate.get(root, 0), math.sqrt(kg)*acceleration[name][k])
+
+        # A newly reachable contact can extend the reach of another body
+        # in this same interval. Recheck until no more groups can join.
+        changed = True
+        while changed:
+            changed = False
+            for name, kg in mass.items():
+                root = group[name]
+                bound = (speed[root]+rate[root]*dt)*dt/math.sqrt(kg)
+                travel[name][k] = max(travel[name][k], bound)
+            for a, b in pairs:
+                left, right = group[a], group[b]
+                if left == right:
+                    continue
+                gap = math.dist(tracks[a][k], tracks[b][k])-radius[a]-radius[b]
+                if gap <= travel[a][k]+travel[b][k]:
+                    close_group(left, k)
+                    close_group(right, k)
+                    started[left] = k
+                    # Allow energy transfer at the start of the interval,
+                    # before the current forces act on the merged group.
+                    speed[left] = math.hypot(speed[left], speed.pop(right))
+                    rate[left] = math.hypot(rate[left], rate.pop(right))
+                    group = {name: left if value == right else value for name, value in group.items()}
+                    changed = True
+        for root, value in rate.items():
+            speed[root] += value*dt
+
+    for root in sorted(set(group.values())):
+        close_group(root, intervals)
+
+    # Match Blender's substeps_per_frame. With one step the observed
+    # segment is the entire path, so no detour estimate applies.
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']
+    if round(solver['substeps']*dt/step) == 1:
+        return dt, dict.fromkeys(mass), periods
+
+    # A fast departure can suggest a detour, unless the next interval
+    # itself supplies the push. Establish kinematic reach before looking
+    # ahead so later displacement cannot move the first push earlier.
+    uncertain = 0 if overlapping else first_possible_push(world, tracks, radius, travel)
+    for name, distances in chords.items():
+        for k, following in enumerate(distances[1:]):
+            if uncertain is not None and k+1 >= uncertain:
+                break
+            if not force[k+1]:
+                travel[name][k] = max(travel[name][k], following + acceleration[name][k]*dt*dt)
+        if uncertain is not None:
+            travel[name][uncertain:] = [math.inf]*(intervals-uncertain)
+    return dt, travel, periods
+
+
+def first_possible_push(world, tracks, radius, travel):
+    """First interval where a moving boundary could supply unknown energy."""
+    pushers = [b['id'] for b in world['bodies'] if b['mode'] == 'kinematic']
+    if not pushers:
+        return None
+    for k in range(len(tracks[pushers[0]])-1):
+        for pusher in pushers:
+            # Blender interpolates the kinematic frame transforms across
+            # Bullet substeps. Test the whole sweep against each body's reach.
+            start, end = tracks[pusher][k:k+2]
+            delta = tuple(b-a for a, b in zip(start, end))
+            squared = _dot(delta, delta)
+            if not squared:
+                continue
+            for name, bounds in travel.items():
+                offset = tuple(a-b for a, b in zip(tracks[name][k], start))
+                t = min(1., max(0., _dot(offset, delta)/squared))
+                distance = math.hypot(*(a-t*b for a, b in zip(offset, delta)))
+                if distance <= radius[name]+radius[pusher]+bounds[k]:
+                    return k
+    return None
+
+
+def box_crossing_frame(track, half, inner, travel):
+    """Return the first crossing interval, once the center is beyond an opposite face."""
+    entered, pending = [], []
+    pending_frame = None
+    from_inside = False
+    for k, (start, end) in enumerate(zip(track, track[1:])):
+        if pending:
+            if travel is None:
+                # A straight departure beyond the face exits immediately.
+                # Sliding along it to an edge instead ends the crossing.
+                pending = [(axis, side) for axis, side in pending
+                           if side*end[axis] != half[axis] or
+                           all(abs(end[i]) < half[i] for i in range(3) if i != axis)]
+            else:
+                pending = [(axis, side) for axis, side in pending
+                           if not can_reach_slab_side(start, end, half, axis, travel[k])]
+            if not pending:
+                entered = []
+            elif any(side*end[axis] > half[axis] for axis, side in pending):
+                return pending_frame
+
+        in_closed_box = all(abs(value) <= limit for value, limit in zip(end, half))
+        faces = slab_faces(start, end, half)
+        if faces is None:
+            # A center can stay on the exit face for more than one sample.
+            # Leaving along that face via a side ends the pending crossing.
+            if in_closed_box:
+                pending = [(axis, side) for axis, side in pending if side*end[axis] == half[axis]]
+            else:
+                entered, pending = [], []
+                from_inside = False
+            continue
+
+        entry, leave = faces
+        # Turning on a face is not an entry from outside, even when a
+        # possible side detour has invalidated the original approach.
+        if from_inside:
+            entry = []
+        from_inside = in_closed_box
+        # An interval through the interior cancels the previous pending exit,
+        # but the original entry still applies if the center only turned back.
+        pending = []
+        opposite = [(axis, side) for axis, side in leave if (axis, -side) in (entered or entry)]
+        if opposite and travel is not None:
+            if entered:
+                opposite = [(axis, side) for axis, side in opposite
+                            if not can_reach_slab_side(start, end, half, axis, travel[k])]
+            else:
+                opposite = [(axis, side) for axis, side in opposite
+                            if slab_detour(start, end, half, inner, axis) > travel[k]]
+            if not opposite:
+                entered = []
+                continue
+        if any(side*end[axis] > half[axis] for axis, side in opposite):
+            return k
+        if in_closed_box:
+            entered = entered or entry
+            pending = [(axis, side) for axis, side in opposite if side*end[axis] == half[axis]]
+            pending_frame = k
+        else:
+            entered = []
+    return None
+
+
+def static_box_crossing(bodies, half_extents, tracks, travel):
+    """First dynamic center that went through a static box to its opposite face.
+
+    Rolling off an edge or falling through a gap can also put two successive
+    samples on opposite sides, so a crossing between two samples counts only
+    when the body could not have gone around the box in that time.
+    """
+    found = None
+    slabs = [(b['id'], b['transform']['translation'], _axes(b['transform']['rotation']))
+             for b in bodies if b['mode'] == 'static' and b['colliders'][0]['shape']['type'] == 'box']
+    for body in bodies:
+        if body['mode'] != 'dynamic':
+            continue
+        inner = min(half_extents[body['id']])
+        for slab, origin, axes in slabs:
+            half = half_extents[slab]
+            relative = [tuple(a-b for a, b in zip(point, origin)) for point in tracks[body['id']]]
+            local = [tuple(_dot(point, axis) for axis in axes) for point in relative]
+            frame = box_crossing_frame(local, half, inner, travel[body['id']])
+            if frame is not None and (found is None or frame < found[0]):
+                found = (frame, 'Dynamic body '+body['id']+' passed through static box '+slab,
+                         'use a smaller solver step or thicker geometry', [body['id'], slab])
+    return found
+
+
+def initial_overlaps(bodies):
+    """Find admitted penetrations that could supply separation energy."""
+    overlapping = set()
+    for left, right in combinations(bodies, 2):
+        dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
+        if not dynamic:
+            continue
+        if overlap(left, right, float32_contact=True) > 0:
+            overlapping.update(dynamic)
+    return overlapping
+
+
+def energy_gain(world, tracks, dt, periods, overlapping):
+    """First unexplained energy gain in a world that only gravity drives.
+
+    Every body starts at rest, so bodies that never come near another group
+    keep a fixed energy budget. For any path between two samples, the average
+    kinetic plus potential energy per kilogram is at least
+    |chord/dt|^2/2 + mean end potential - (g*dt)^2/24, whatever it hit.
+    """
+    gravity = world['gravity']
+    pull = math.hypot(*gravity)
+    if not pull or world['forces'] or world['joints'] or any(body['mode'] == 'kinematic' for body in world['bodies']):
+        return None
+    mass = {body['id']: body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic'}
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    step_allowance = pull*step
+    half_gravity_interval = pull*dt/2
+    speed_scale = math.sqrt(1+ENERGY_GAIN_LIMIT)
+    speed_offset = half_gravity_interval*speed_scale
+
+    def chord_squared(start, end):
+        # Subtract the float32 endpoint uncertainty on each axis before
+        # squaring. It can only reduce that component of this body's motion.
+        return sum(max(0., abs(b-a)-2.**-22*max(1., abs(a), abs(b)))**2
+                   for a, b in zip(start, end))
+
+    found = None
+    for start, stop, members in periods:
+        if overlapping.intersection(members) or (found and start >= found[0]):
+            continue
+        total = sum(mass[name] for name in members)
+        weights = [(tracks[name], mass[name]/total) for name in members]
+        # The merged group inherits its members' drop history from rest.
+        # Only judge intervals during which this group could share energy.
+        potential = [-sum(share*sum(g*(a-b) for g, a, b in zip(gravity, track[k], track[0]))
+                          for track, share in weights) for k in range(stop+1)]
+        sampled_release = -min(potential[:start+1])
+        # Bound the potential error of both endpoints using the largest
+        # mass-weighted projection seen so far. Only coordinates along
+        # gravity can affect the work done by gravity.
+        def potential_error(k):
+            return 2.**-22*sum(share*sum(abs(g)*max(1., abs(v)) for g,v in zip(gravity, track[k]))
+                               for track, share in weights)
+
+        rounding = max(map(potential_error, range(start+1)))
+        for k in range(start, stop):
+            rounding = max(rounding, potential_error(k+1))
+            kinetic = sum(share*chord_squared(track[k], track[k+1]) for track, share in weights)/(2*dt*dt)
+            energy = max(potential[k+1], kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24)
+            sampled_release = max(sampled_release, -potential[k+1])
+            # If the trajectory stays within budget, its center-of-mass speed
+            # is at most speed_scale*sqrt(2*release) + speed_padding, obtained
+            # by adding the gain and solver allowances to the released energy.
+            # The deepest drop is within half an interval of a sampled pose.
+            # Solve release <= sampled_release + g*dt/2 * speed_bound for
+            # sqrt(2*release) to allow for a drop hidden between samples.
+            speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding)
+            speed = speed_offset+math.sqrt(speed_offset**2+2*(sampled_release+half_gravity_interval*speed_padding))
+            released = speed**2/2
+            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+rounding
+            if energy > tolerance:
+                if found is None or k < found[0]:
+                    found = (k, f'Bodies gained at least {energy:.3g} J/kg in a world with gravity only',
+                             'lower the restitution', members)
+                break
+    return found
+
+
+def check_trajectories(world, states, native):
+    """Refuse a completed bake whose samples cannot be a rigid-body motion."""
+    global LAST_VALID_FRAME
+    half_extents = {b['id']: tuple(size/2 for size in _dimensions(b)) for b in native}
+    tracks = {body['id']: [] for body in world['bodies']}
+    for sample in states:
+        for pose in sample['bodies']:
+            tracks[pose['id']].append(pose['translation'])
+    overlapping = initial_overlaps(native)
+    dt, travel, periods = trajectory_motion(world, tracks, half_extents, overlapping)
+    faults = [fault for fault in (static_box_crossing(native, half_extents, tracks, travel),
+                                  energy_gain(world, tracks, dt, periods, overlapping)) if fault is not None]
+    if faults:
+        frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
+        LAST_VALID_FRAME = frame
+        raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY', message+' between frames '+str(frame)+
+                            ' and '+str(frame+1)+'; '+advice+'.', body_ids=body_ids)
 
 
 def preview(root,scene,bodies, replay_framing=None):
@@ -318,7 +686,9 @@ def create(root, job):
     scene.frame_set(1)
     bpy.context.view_layer.update()
     starting_poses = sample_bodies(world['bodies'], initial=True)
-    failure = blender_initial_overlap(world, starting_poses, job['meshes'])
+    # The adapter packages physics_rigid's geometry helpers with this worker.
+    native = blender_collision_bodies(world, starting_poses, job['meshes'])
+    failure = initial_overlap_message(world, blender_bodies=native)
     if failure is not None:
         raise NativeFailure('PHYSICS_INITIAL_OVERLAP', failure)
     bpy.ops.wm.save_as_mainfile(filepath=str(root / 'scene.blend'))
@@ -327,6 +697,7 @@ def create(root, job):
     if outcome != {'FINISHED'} or not cache.is_baked:
         raise ValueError('Native rigid-body point cache bake did not complete.')
     values = samples(scene, world['bodies'], range(scene.frame_end))
+    check_trajectories(world, values, native)
     (root / 'states.json').write_bytes(canonical(dict(schema_version=1,
         kind='hatch-physics-samples', world_sha256=job['world_sha256'],
         frame_range=world['frame_range'], fps=world['fps'],
@@ -610,9 +981,12 @@ if __name__ == '__main__':
     except Exception as exc:
         root=Path(__file__).resolve().parent
         if root.name.startswith('hatch-physics-prepared-'):
-            emit(root,dict(ok=False,error=dict(code=getattr(exc,'code','PHYSICS_BACKEND_CRASH'),
+            error = dict(code=getattr(exc,'code','PHYSICS_BACKEND_CRASH'),
                 message=str(exc)[:2048],last_valid_frame=LAST_VALID_FRAME,
                 category=('invalid-input' if getattr(exc,'code',None) == 'PHYSICS_INITIAL_OVERLAP' else
                           'numerical-instability' if isinstance(exc,NativeFailure) else 'backend-crash'),
-                cache_valid=False,recoverable=False)))
+                cache_valid=False,recoverable=False)
+            if isinstance(exc,NativeFailure) and exc.body_ids is not None:
+                error['body_ids'] = exc.body_ids
+            emit(root,dict(ok=False,error=error))
         raise

@@ -1,10 +1,978 @@
+from copy import deepcopy
+import io
+import json
 from pathlib import Path
+import struct
 import tempfile
+import weakref
+import zlib
+import tracemalloc
 import unittest
+from unittest.mock import MagicMock, patch
 import numpy as np
+from PIL import Image
 from rig_test_helpers import fixture
+from test_rig_math import chain_skeleton
+from continuity_capabilities import Admission,Policy
+from continuity_capability_owners import RigOwner,pointer
+from continuity_contracts import VERSION
+from rig_animation import clip_from_poses
+from rig_contracts import DEFAULT_LIMITS
+from rig_gltf import export_geometry
+from rig_jobs import create_run,save_rig
+from rig_models import Geometry,Mesh,RigAsset,TextureImage,load_rig,validate_geometry
+import rig_render
 from rig_render import render_rig_preview,render_frame_sequence,render_pose_sheet
 from rig_errors import RigError,sha256
+from rig_skeleton import neutral_pose
+from rig_skinning import generate_skin_weights
+from scene3d_import import _preview
+
+RED,BLUE,GREEN,WHITE=(200,30,20,255),(20,60,220,255),(30,180,40,255),(255,255,255,255)
+CLEAR=(255,255,255,0)
+NEAREST=dict(magFilter=9728,wrapS=33071,wrapT=33071)
+
+
+def png(rows):
+    stream=io.BytesIO();Image.fromarray(np.asarray(rows)).save(stream,format='PNG');return stream.getvalue()
+
+
+def texture(*rows):return png(np.array(rows,dtype=np.uint8))
+
+
+def png_chunk(kind,data):
+    return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+
+
+def png16(color,rows,interlace=0,key=None):
+    """Two pixels on one row. Use Sub filtering or two Adam7 passes."""
+    header=struct.pack('>IIBBBBB',2,1,16,color,0,0,interlace)
+    a,b=np.asarray(rows,dtype='>u2').view(np.uint8)
+    raw=b'\0'+a.tobytes()+b'\0'+b.tobytes() if interlace else b'\1'+a.tobytes()+(b-a).tobytes()
+    transparency=png_chunk(b'tRNS',struct.pack('>HHH',*key)) if key else b''
+    return (b'\x89PNG\r\n\x1a\n'+png_chunk(b'IHDR',header)+transparency+
+            png_chunk(b'IDAT',zlib.compress(raw))+png_chunk(b'IEND',b''))
+
+
+def card_rig(*cards,sampler=NEAREST):
+    """Build facing two-meter cards from (z, encoded image or None, material) tuples."""
+    geometry=Geometry([],samplers=[sampler])
+    for i,(z,image,material) in enumerate(cards):
+        material=deepcopy(material)
+        if image is not None:
+            material.setdefault('pbrMetallicRoughness',{}).setdefault('baseColorTexture',{})['index']=len(geometry.textures)
+            mime='image/jpeg' if image.startswith(b'\xff\xd8') else 'image/png'
+            geometry.textures.append(dict(source=len(geometry.images),sampler=0))
+            geometry.images.append(TextureImage(f'image-{i}',mime,image))
+        geometry.materials.append(material)
+        geometry.meshes.append(Mesh(f'card-{i}',np.array([[-1,-1,z],[1,-1,z],[1,1,z],[-1,1,z]],dtype=float),np.array([[0,1,2],[0,2,3]]),
+                                    material=i,attributes={'TEXCOORD_0':np.array([[0,1],[1,1],[1,0],[0,0]],dtype=np.float32)}))
+    validate_geometry(geometry);skeleton=chain_skeleton(2)
+    return RigAsset(dict(skeleton=skeleton,limits=dict(DEFAULT_LIMITS)),geometry,generate_skin_weights(geometry,skeleton))
+
+
+def linear(value):
+    value=np.asarray(value,dtype=float)/255;return np.where(value<=.04045,value/12.92,((value+.055)/1.055)**2.4)
+
+
+def encoded(value):return np.where(value<=.0031308,value*12.92,1.055*value**(1/2.4)-.055)*255
+
+
+# A card facing +Z under the renderer's fixed light.
+LIGHT=.30+.70*3/np.sqrt(14)
+
+
+def lit(color):return encoded(linear(color[:3])*LIGHT)
+
+
+class RigTextureRenderTests(unittest.TestCase):
+    def render(self,rig,**options):return np.asarray(render_rig_preview(rig,width=128,height=128,**{'camera':'front','transparent':True,**options}))
+    # The front view maps the card to about 100 pixels centered at (64, 63).
+    def quadrants(self,image):return [image[y,x].astype(int) for y in (38,88) for x in (39,89)]
+    def assertColor(self,pixel,expected,tolerance=1):np.testing.assert_allclose(pixel[:len(expected)],expected,atol=tolerance)
+
+    def test_imported_masked_quad_has_cutouts_and_sampled_color(self):
+        with tempfile.TemporaryDirectory() as parent:
+            source=Path(parent)/'card.glb'
+            export_geometry(card_rig((0,texture([RED,CLEAR],[CLEAR,BLUE]),dict(alphaMode='MASK'))).geometry,source,provenance={'fixture':True})
+            rig=create_run(source,Path(parent)/'card',identifier='card');rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton);image=self.render(rig)
+        a,b,c,d=self.quadrants(image)
+        self.assertColor(a,[*lit(RED),255]);self.assertColor(d,[*lit(BLUE),255]);self.assertEqual((b[3],c[3]),(0,0))
+        self.assertEqual(set(np.unique(image[:,:,3])),{0,255})
+        self.assertFalse(np.any(np.all(image[:,:,:3]>=230,axis=2)))
+    def test_mask_uses_material_cutoff_and_reveals_the_card_behind(self):
+        faint=(*RED[:3],100);front=lambda cutoff:(.2,texture([faint]),dict(alphaMode='MASK',alphaCutoff=cutoff))
+        back=(0,texture([BLUE]),{})
+        for cards in ((front(.5),back),(back,front(.5))):self.assertColor(self.render(card_rig(*cards))[63,64],[*lit(BLUE),255])
+        self.assertColor(self.render(card_rig(front(.3),back))[63,64],[*lit(RED),255])
+
+    def test_nearest_mask_keeps_constant_uv_on_texel_boundary(self):
+        for axis,image in enumerate((texture([CLEAR,RED]),texture([CLEAR],[RED]))):
+            with self.subTest(axis=axis):
+                rig=card_rig((0,image,dict(alphaMode='MASK')))
+                rig.geometry.meshes[0].attributes['TEXCOORD_0'][:]=.5
+                self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==255))
+
+    def test_constant_uv_avoids_round_trip_through_triangle_area(self):
+        # The projected area at 77px rounds (3 * area) / area below 3.
+        rig=card_rig((0,texture([CLEAR]*3+[RED]*3),dict(alphaMode='MASK')))
+        rig.geometry.meshes[0].attributes['TEXCOORD_0'][:,0]=.5
+        image=render_rig_preview(rig,width=77,height=77,camera='front',transparent=True)
+        self.assertTrue(np.all(np.asarray(image)[10:66,10:66,3]==255))
+
+    def test_nearest_mask_boundary_is_straight_for_every_cyclic_order(self):
+        for axis,image in enumerate((texture([CLEAR,RED,RED,RED]),texture([CLEAR],[RED],[RED],[RED]))):
+            rig=card_rig((0,image,dict(alphaMode='MASK')))
+            mesh=rig.geometry.meshes[0]
+            for shift in range(3):
+                with self.subTest(axis=axis,shift=shift):
+                    mesh.triangles=np.roll(mesh.triangles,1,axis=1)
+                    alpha=np.asarray(render_rig_preview(rig,width=100,height=100,camera='front',
+                                                        transparent=True))[10:88,11:89,3]
+                    # 19.5 pixels into the 78-pixel card is exactly one quarter.
+                    lines=alpha.T if axis==0 else alpha
+                    self.assertTrue(np.all(lines[:19]==0))
+                    self.assertTrue(np.all(lines[19:]==255))
+
+    def test_nearest_mask_on_nonbinary_texel_boundary(self):
+        # The center of column 56 is 45.5 pixels into a 78-pixel card.
+        # Its exact texel coordinate is 45.5 * 12 / 78 = 7.
+        for axis in (0,1):
+            row=[CLEAR]*7+[RED]*5
+            image=texture(row) if axis==0 else texture(*[[pixel] for pixel in row])
+            rig=card_rig((0,image,dict(alphaMode='MASK')))
+            with self.subTest(axis=axis):
+                alpha=np.asarray(render_rig_preview(rig,width=100,height=100,camera='front',
+                                                    transparent=True))[10:88,11:89,3]
+                lines=alpha.T if axis==0 else alpha
+                self.assertTrue(np.all(lines[:45]==0))
+                self.assertTrue(np.all(lines[45:]==255))
+
+    def test_nearest_mask_resolves_split_strip_boundary_without_snapping_below(self):
+        # Split the square horizontally at world Y = -0.25. At 95x95 column 47
+        # lands on U = 0.5, where the two strip heights round differently.
+        positions=np.array([[-1.,-1.,0.],[1.,-1.,0.],[-1.,-.25,0.],[1.,-.25,0.],[-1.,1.,0.],[1.,1.,0.]])
+        triangles=np.array([[0,1,3],[0,3,2],[2,3,5],[2,5,4]])
+        uv=np.array([[0.,1.],[1.,1.],[0.,.625],[1.,.625],[0.,0.],[1.,0.]],dtype=np.float64)
+        rig=card_rig((0,texture([CLEAR,RED]),dict(alphaMode='MASK')))
+        mesh=rig.geometry.meshes[0]
+        mesh.positions=positions;mesh.triangles=triangles;mesh.attributes['TEXCOORD_0']=uv.copy()
+        rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+        for shift in range(3):
+            with self.subTest(case='exact-boundary',shift=shift):
+                alpha=np.asarray(render_rig_preview(rig,width=95,height=95,camera='front',transparent=True))[:,:,3]
+                rows=np.flatnonzero(alpha[:,48]==255)
+                self.assertGreater(len(rows),70)
+                self.assertTrue(np.all(alpha[rows,46]==0))
+                self.assertTrue(np.all(alpha[rows,47]==255))
+                mesh.triangles=np.roll(mesh.triangles,1,axis=1)
+        with self.subTest(case='genuinely-below-varying'):
+            mesh.attributes['TEXCOORD_0']=uv-[1e-12,0.]
+            alpha=np.asarray(render_rig_preview(rig,width=95,height=95,camera='front',transparent=True))[:,:,3]
+            rows=np.flatnonzero(alpha[:,48]==255)
+            self.assertTrue(np.all(alpha[rows,47]==0))
+        with self.subTest(case='genuinely-below-constant'):
+            mesh.attributes['TEXCOORD_0']=np.full_like(uv,np.nextafter(.5,0.))
+            alpha=np.asarray(render_rig_preview(rig,width=95,height=95,camera='front',transparent=True))[:,:,3]
+            self.assertFalse(np.any(alpha))
+        with self.subTest(case='vertical-split-v-boundary'):
+            # Split vertically at world X = -0.25 at height 150, where row 73's
+            # center (73.5 = 150 * 0.49) lands on V = 0.5.
+            v_rig=card_rig((0,texture([CLEAR],[RED]),dict(alphaMode='MASK')))
+            v_mesh=v_rig.geometry.meshes[0]
+            v_mesh.positions=np.array([[-1.,-1.,0.],[-.25,-1.,0.],[1.,-1.,0.],[-1.,1.,0.],[-.25,1.,0.],[1.,1.,0.]])
+            v_mesh.triangles=np.array([[0,1,4],[0,4,3],[1,2,5],[1,5,4]])
+            v_mesh.attributes['TEXCOORD_0']=np.array([[0.,1.],[.375,1.],[1.,1.],[0.,0.],[.375,0.],[1.,0.]])
+            v_rig.weights=generate_skin_weights(v_rig.geometry,v_rig.skeleton)
+            alpha=np.asarray(render_rig_preview(v_rig,width=150,height=150,camera='front',transparent=True))[:,:,3]
+            cols=np.flatnonzero(alpha[74]==255)
+            self.assertGreater(len(cols),110)
+            self.assertTrue(np.all(alpha[72,cols]==0))
+            self.assertTrue(np.all(alpha[73,cols]==255))
+            v_mesh.attributes['TEXCOORD_0']=v_mesh.attributes['TEXCOORD_0']-[0.,1e-12]
+            alpha=np.asarray(render_rig_preview(v_rig,width=150,height=150,camera='front',transparent=True))[:,:,3]
+            self.assertTrue(np.all(alpha[73,cols]==0))
+
+    def test_mask_varying_vertex_alpha_at_cutoff_near_clear_edge(self):
+        for reverse in (False,True):
+            alpha=np.array([0.,1.,1.,0.])
+            if reverse:alpha=1-alpha
+            for cutoff,expected in ((1/156,255),(1/156+1e-12,0)):
+                rig=card_rig((0,texture([RED]),dict(alphaMode='MASK',alphaCutoff=cutoff)))
+                mesh=rig.geometry.meshes[0]
+                mesh.attributes['COLOR_0']=np.column_stack([np.ones((4,3)),alpha])
+                for shift in range(3):
+                    mesh.triangles=np.roll(mesh.triangles,1,axis=1)
+                    with self.subTest(reverse=reverse,cutoff=cutoff,shift=shift):
+                        out=render_rig_preview(rig,width=100,height=100,camera='front',transparent=True)
+                        self.assertTrue(np.all(np.asarray(out)[10:88,88 if reverse else 11,3]==expected))
+
+    def test_mask_bilinear_ramp_at_cutoff(self):
+        # At 48.5 pixels into the card, the red texel has weight 1/78.
+        for cutoff,expected in ((1/78,255),(1/78+1e-12,0)):
+            rig=card_rig((0,texture([CLEAR,RED,CLEAR,CLEAR]),dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                         sampler=dict(magFilter=9729))
+            with self.subTest(cutoff=cutoff):
+                out=render_rig_preview(rig,width=100,height=100,camera='front',transparent=True)
+                self.assertTrue(np.all(np.asarray(out)[10:88,59,3]==expected))
+
+    def test_mask_bilinear_quarter_weight_matches_cutoff_across_both_triangles(self):
+        # The center of column 25 is 18.46 pixels into the 49.92-pixel
+        # card, so its texel coordinate is 17.75 and texel 18 has weight .25.
+        for dimensions in (1,2):
+            size=(1,48) if dimensions==1 else (48,48)
+            pixels=np.full((*size,4),CLEAR,dtype=np.uint8)
+            pixels[0 if dimensions==1 else 18,18]=RED
+            tie=.25**dimensions
+            for cutoff,expected in ((tie,255),(tie+1e-12,0)):
+                with self.subTest(dimensions=dimensions,cutoff=cutoff):
+                    rig=card_rig((0,png(pixels),dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                                 sampler=dict(minFilter=9729,magFilter=9729))
+                    if dimensions==2:
+                        uv=rig.geometry.meshes[0].attributes['TEXCOORD_0']
+                        uv[:,1]=uv[:,0]
+                    alpha=np.asarray(render_rig_preview(rig,width=64,height=64,camera='front',
+                                                        transparent=True))[:,:,3]
+                    rows=np.flatnonzero(alpha[:,26]==255)
+                    self.assertGreater(len(rows),45)
+                    np.testing.assert_array_equal(alpha[rows,25],expected)
+
+    def test_bilinear_mask_preserves_exact_halfway_weight_at_integral_texel_coordinate(self):
+        # Center column of a front-facing card at odd sizes lands at exact texel coordinate 16.
+        for size in (65,69,95,129):
+            mid=size//2
+            for reverse in (False,True):
+                row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
+                image=texture(row)
+                opaque_col=mid-1 if reverse else mid+1
+                for cutoff,expected in ((.5,255),(.5+1e-12,0)):
+                    with self.subTest(axis='u',size=size,reverse=reverse,cutoff=cutoff):
+                        rig=card_rig((0,image,dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                                     sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                        alpha=np.asarray(render_rig_preview(rig,width=size,height=size,camera='front',transparent=True))[:,:,3]
+                        rows=np.flatnonzero(alpha[:,opaque_col]==255)
+                        self.assertGreater(len(rows),size*7//10)
+                        self.assertTrue(np.all(alpha[rows,mid]==expected))
+        # Genuine varying UV offsets away from the tie must not be snapped to 0.5.
+        for size,reverse,shift in ((69,True,1e-12),(95,False,-1e-12)):
+            mid=size//2
+            row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
+            opaque_col=mid-1 if reverse else mid+1
+            with self.subTest(case='genuine-offset',size=size,reverse=reverse):
+                rig=card_rig((0,texture(row),dict(alphaMode='MASK',alphaCutoff=.5)),
+                             sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                mesh=rig.geometry.meshes[0]
+                mesh.attributes['TEXCOORD_0']=mesh.attributes['TEXCOORD_0'].astype(np.float64)+[shift,0.]
+                alpha=np.asarray(render_rig_preview(rig,width=size,height=size,camera='front',transparent=True))[:,:,3]
+                rows=np.flatnonzero(alpha[:,opaque_col]==255)
+                self.assertGreater(len(rows),size*7//10)
+                self.assertTrue(np.all(alpha[rows,mid]==0))
+        # Constant U coordinates remain exact and are not snapped across the tie.
+        for reverse,u_value,expected in ((False,.5,255),(True,.5,255),
+                                         (False,np.nextafter(.5,0.),0),(True,np.nextafter(.5,1.),0)):
+            row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
+            with self.subTest(case='constant-uv',reverse=reverse,u=u_value):
+                rig=card_rig((0,texture(row),dict(alphaMode='MASK',alphaCutoff=.5)),
+                             sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                mesh=rig.geometry.meshes[0]
+                mesh.attributes['TEXCOORD_0']=np.full((4,2),u_value,dtype=np.float64)
+                alpha=np.asarray(render_rig_preview(rig,width=69,height=69,camera='front',transparent=True))[:,:,3]
+                if expected:self.assertTrue(np.all(alpha[10:58,10:58]==255))
+                else:self.assertFalse(np.any(alpha))
+        # Row 73 of a 150x150 front-facing card (center 73.5 = 150 * 0.49) lands at V = 0.5 (texel 16).
+        for reverse in (False,True):
+            column=[[RED]]*16+[[CLEAR]]*16 if reverse else [[CLEAR]]*16+[[RED]]*16
+            image=texture(*column)
+            opaque_row=72 if reverse else 74
+            for cutoff,expected in ((.5,255),(.5+1e-12,0)):
+                with self.subTest(axis='v',reverse=reverse,cutoff=cutoff):
+                    rig=card_rig((0,image,dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                                 sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                    alpha=np.asarray(render_rig_preview(rig,width=150,height=150,camera='front',transparent=True))[:,:,3]
+                    cols=np.flatnonzero(alpha[opaque_row]==255)
+                    self.assertGreater(len(cols),110)
+                    self.assertTrue(np.all(alpha[73,cols]==expected))
+
+    def test_bilinear_mask_at_texel_center_preserves_stripe_and_real_offsets(self):
+        # Column 32 on a 50.7-pixel card maps to the center of texel 20.
+        stripe=[CLEAR]*20+[RED]+[CLEAR]*20
+        for axis,data in enumerate((texture(stripe),texture(*[[pixel] for pixel in stripe]))):
+            rig=card_rig((0,data,dict(alphaMode='MASK',alphaCutoff=1)),sampler=dict(magFilter=9729))
+            mesh=rig.geometry.meshes[0]
+            uv=mesh.attributes['TEXCOORD_0'].astype(float)
+            # Use the same projected horizontal ramp for U and V.
+            uv[:,axis]=uv[:,0]
+            for constant in (False,True):
+                for offset in (0.,-1e-12,1e-12):
+                    with self.subTest(axis=axis,constant=constant,offset=offset):
+                        coords=uv.copy()
+                        # A constant channel has zero interpolation error. Even
+                        # a single representable step off center must survive.
+                        coords[:,axis]=np.nextafter(.5,.5+offset) if constant else uv[:,axis]+offset
+                        mesh.attributes['TEXCOORD_0']=coords
+                        image=render_rig_preview(rig,width=65,height=65,camera='front',transparent=True)
+                        alpha=np.asarray(image)[7:57,31:34,3]
+                        expected=[255,255,255] if constant else [0,255,0]
+                        np.testing.assert_array_equal(alpha,np.broadcast_to(expected if offset==0 else 0,alpha.shape))
+
+    def test_mask_combines_texel_and_material_alpha_at_cutoff(self):
+        pbr=dict(baseColorFactor=[1,1,1,.75])
+        for cutoff,expected in ((.45,255),(.450000000000001,0)):
+            with self.subTest(cutoff=cutoff):
+                material=dict(alphaMode='MASK',alphaCutoff=cutoff,pbrMetallicRoughness=pbr)
+                rig=card_rig((0,texture([(*RED[:3],153)]),material))
+                self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==expected))
+
+    def test_mask_at_product_of_three_alpha_factors(self):
+        for cutoff,expected in ((.198,255),(.198000000000001,0)):
+            with self.subTest(cutoff=cutoff):
+                material=dict(alphaMode='MASK',alphaCutoff=cutoff,
+                              pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.85]))
+                rig=card_rig((0,texture([(*RED[:3],81)]),material))
+                rig.geometry.meshes[0].attributes['COLOR_0']=np.tile([1.,1.,1.,187/255],(4,1))
+                self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==expected))
+
+    def test_mask_preserves_sixteen_bit_alpha_and_transparency_key(self):
+        white=(65535,)*3
+        for interlace in (0,1):
+            for color,values,key in ((6,[(*white,65534),(*white,65535)],None),
+                                     (4,[(65535,65534),(65535,65535)],None),
+                                     (2,[(65534,65535,65535),white],(65534,65535,65535))):
+                with self.subTest(color=color,interlace=interlace):
+                    front=(.2,png16(color,values,interlace,key),dict(alphaMode='MASK',alphaCutoff=1))
+                    image=self.render(card_rig(front,(0,texture([BLUE]),{})))
+                    self.assertColor(image[63,39],lit(BLUE))
+                    self.assertColor(image[63,89],lit(WHITE))
+
+    def test_bilinear_mask_filters_sixteen_bit_alpha_before_cutoff(self):
+        image=png16(6,[(65535,0,0,65534),(65535,0,0,65535)])
+        rig=card_rig((0,image,dict(alphaMode='MASK',alphaCutoff=65534.5/65535)),sampler=dict(magFilter=9729))
+        np.testing.assert_array_equal(self.render(rig)[63,63:65,3],[0,255])
+
+    def test_mask_rounding_preserves_coverage_limits(self):
+        for texel,cutoff in ((CLEAR,5e-324),(RED,1.0000000000000002)):
+            with self.subTest(cutoff=cutoff):
+                rig=card_rig((0,texture([texel]),dict(alphaMode='MASK',alphaCutoff=cutoff)))
+                self.assertFalse(np.any(self.render(rig)[:,:,3]))
+
+    def test_mask_keeps_bilinear_alpha_equal_to_cutoff(self):
+        material=dict(alphaMode='MASK',alphaCutoff=200/255)
+        for image in (texture([(*RED[:3],200)]),
+                      texture([(*RED[:3],200),(*BLUE[:3],200)],[(*GREEN[:3],200),(*WHITE[:3],200)])):
+            with self.subTest(image_bytes=len(image)):
+                rig=card_rig((0,image,material),sampler=dict(magFilter=9729))
+                self.assertTrue(np.all(self.render(rig)[30:96,31:97,3]==255))
+
+    def test_mask_keeps_constant_vertex_alpha_equal_to_cutoff(self):
+        rig=card_rig((0,texture([RED]),dict(alphaMode='MASK',alphaCutoff=.75)))
+        rig.geometry.meshes[0].attributes['COLOR_0']=np.tile([1.,1.,1.,.75],(4,1))
+        self.assertTrue(np.all(self.render(rig)[30:96,31:97,3]==255))
+
+    def test_zero_vertex_alpha_reveals_the_card_behind(self):
+        for mode in ('MASK','BLEND'):
+            for front_index in (0,1):
+                with self.subTest(mode=mode,front_index=front_index):
+                    cards=[(0,texture([BLUE]),{})]
+                    cards.insert(front_index,(.2,texture([WHITE]),dict(alphaMode=mode)))
+                    rig=card_rig(*cards)
+                    rig.geometry.meshes[front_index].attributes['COLOR_0']=np.tile([1.,1.,1.,0.],(4,1))
+                    self.assertColor(self.render(rig)[63,64],[*lit(BLUE),255])
+
+    def test_vertex_rgba_interpolates_in_linear_light_and_multiplies_texture_and_factor(self):
+        texel=(*GREEN[:3],200)
+        factor=np.array([.5,1.,.75,.75])
+        left=np.array([1.,.25,0.,0.]);right=np.array([0.,.75,.5,1.])
+        for mode in ('OPAQUE','MASK','BLEND'):
+            with self.subTest(mode=mode):
+                material=dict(alphaMode=mode,alphaCutoff=.35,pbrMetallicRoughness=dict(baseColorFactor=factor.tolist()))
+                rig=card_rig((0,texture([texel]),material))
+                rig.geometry.meshes[0].attributes['COLOR_0']=np.array([left,right,right,left],dtype=np.float32)
+                image=self.render(rig)
+                for x in (39,89):
+                    u=.5+(x+.5-64)/(128*.78)
+                    color=(1-u)*left+u*right
+                    rgb=encoded(linear(texel[:3])*factor[:3]*color[:3]*LIGHT)
+                    alpha=texel[3]*factor[3]*color[3]
+                    if mode=='MASK' and alpha<255*.35:self.assertColor(image[63,x],[0,0,0,0],tolerance=0)
+                    else:self.assertColor(image[63,x],[*rgb,alpha if mode=='BLEND' else 255])
+
+    def test_blend_composites_far_to_near_once_per_pixel_for_any_mesh_order(self):
+        cards=[(0,texture([BLUE]),{}),(.1,texture([(*GREEN[:3],128)]),dict(alphaMode='BLEND')),(.2,texture([(*RED[:3],64)]),dict(alphaMode='BLEND'))]
+        expected=linear(BLUE[:3])
+        for color,alpha in ((GREEN,128/255),(RED,64/255)):expected=linear(color[:3])*alpha+expected*(1-alpha)
+        for order in ((0,1,2),(2,1,0),(1,2,0)):
+            image=self.render(card_rig(*(cards[i] for i in order)))
+            # Covers the diagonal shared by both triangles of every card.
+            self.assertColor(image[30:96,31:97].reshape(-1,4),np.broadcast_to([*encoded(expected*LIGHT),255],(66*66,4)),tolerance=2)
+    def test_blend_orders_every_pixel_by_depth_not_by_triangle_or_mesh_center(self):
+        # In this view the far card's center is nearer to the camera than the near card's center.
+        near=(.1,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'));far=(0,texture([(*BLUE[:3],128)]),dict(alphaMode='BLEND'))
+        images=[]
+        for cards,index in (((near,far),1),((far,near),0)):
+            rig=card_rig(*cards);rig.geometry.meshes[index].positions[:,0]=[.4,1,1,.4]
+            images.append(self.render(rig,camera='three-quarter'))
+        np.testing.assert_array_equal(*images)
+        self.assertGreater(np.count_nonzero(images[0][:,:,3]>150),500)
+        overlap=images[0][images[0][:,:,3]>150].astype(int);self.assertTrue(np.all(overlap[:,0]>overlap[:,2]))
+    def test_blend_keeps_surfaces_separated_by_a_tiny_gap(self):
+        overlay=lambda color:(1e-5,texture([(*color[:3],128)]),dict(alphaMode='BLEND'))
+        for mode in ('OPAQUE','BLEND'):
+            rig=card_rig((0,texture([BLUE]),dict(alphaMode=mode)),overlay(RED))
+            expected=linear(RED[:3])*128/255+linear(BLUE[:3])*127/255
+            with self.subTest(mode=mode):self.assertColor(self.render(rig)[63,64],[*encoded(expected*LIGHT),255],tolerance=2)
+    def test_blend_depth_matches_opaque_depth_away_from_view_origin(self):
+        bounds=[[-1,-1,0],[1,1,200]]
+        back=(0.0000005,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'))
+        front=(0.000001,texture([BLUE]),{})
+        self.assertColor(self.render(card_rig(back,front),bounds=bounds)[63,64],[*lit(BLUE),255])
+        self.assertColor(self.render(card_rig(front,(0.0000015,*back[1:])),bounds=bounds)[63,64],
+                         [*encoded((linear(RED[:3])*128+linear(BLUE[:3])*127)/255*LIGHT),255])
+
+    def test_blend_distinguishes_adjacent_constant_depths(self):
+        bounds=[[-1,-1,-2],[1,1,2]]
+        for base in (None,texture([BLUE])):
+            with self.subTest(textured_base=base is not None):
+                front=(float(np.nextafter(1.,2.)),texture([RED]),dict(alphaMode='BLEND'))
+                rig=card_rig((1.,base,{}),front)
+                image=self.render(rig,bounds=bounds)
+                self.assertTrue(np.all(image[14:112,15:113,2]<50))
+                self.assertTrue(np.all(image[14:112,15:113,0]>150))
+
+    def test_blend_alpha_that_underflows_in_storage_leaves_no_color(self):
+        faint=(0,texture([BLUE]),dict(alphaMode='BLEND',pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1e-50])))
+        near=(.1,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'))
+        with np.errstate(invalid='raise',divide='raise'):
+            self.assertFalse(np.any(self.render(card_rig(faint))))
+            np.testing.assert_array_equal(self.render(card_rig(faint,near)),self.render(card_rig(near)))
+
+    def test_blend_fragment_budget_fails_explicitly(self):
+        image=texture([(*RED[:3],128)])
+        rig=card_rig(*[(i*.01,image,dict(alphaMode='BLEND')) for i in range(16)])
+        rig.manifest['limits']['memory_bytes']=10*1024**2
+        with self.assertRaisesRegex(RigError,'Overlapping transparent surfaces') as caught:self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_blend_raster_workspace_counts_cached_textures_and_retained_fragments(self):
+        image=png(np.tile(np.array([*RED[:3],128],dtype=np.uint8),(256,256,1)))
+        rig=card_rig((0,image,dict(alphaMode='BLEND')))
+        # The first triangle fits alongside the live buffers and decoded texture.
+        # Its retained fragments leave too little room to shade the next triangle.
+        rig.manifest['limits']['memory_bytes']=4_050_000+128*128*12+4*144+256*256*4
+        with patch.object(rig_render,'_shade_textured',wraps=rig_render._shade_textured) as shade:
+            with self.assertRaisesRegex(RigError,'Triangle rasterization') as caught:
+                self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+        shade.assert_called_once()
+
+    def test_blend_workspace_is_admitted_after_fragment_collection(self):
+        red=texture([(*RED[:3],128)])
+        rig=card_rig((0,red,dict(alphaMode='BLEND')),(.1,red,dict(alphaMode='BLEND')))
+        # Tessellate the broad card so that its triangle workspace fits at 64 MiB.
+        broad=rig.geometry.meshes[0]
+        broad.positions=np.array([(x,y,0.) for y in np.linspace(-1,1,9) for x in (-1.,1.)])
+        broad.triangles=np.array([(a,b,c) for i in range(0,16,2) for a,b,c in ((i,i+1,i+3),(i,i+3,i+2))])
+        broad.attributes['TEXCOORD_0']=(broad.positions[:,:2]*[1,-1]+1)/2
+        rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+        rig.geometry.meshes[1].positions[:,:2]*=.1
+        options=dict(width=832,height=832,camera='front',transparent=True)
+        rig.manifest['limits']['memory_bytes']=64*1024**2
+        collect=rig_render._blend_fragments
+        completed=[]
+        def record_collection(*args):
+            result=collect(*args)
+            completed.append(True)
+            return result
+        with patch.object(rig_render,'_blend_fragments',record_collection), \
+                patch.object(rig_render,'_composite_layers',wraps=rig_render._composite_layers) as composite:
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,**options)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            # The triangles fit the collection limit. The pixel workspace does not.
+            self.assertEqual(completed,[True])
+            composite.assert_not_called()
+        rig.manifest['limits']['memory_bytes']=256*1024**2
+        self.assertColor(np.asarray(render_rig_preview(rig,**options))[407,416],[*lit(RED),192])
+
+    def test_invisible_blend_triangles_store_no_fragments(self):
+        collect=rig_render._blend_fragments;stored=[]
+        def record(*args):
+            result=collect(*args)
+            stored.append(result[0])
+            return result
+        with patch.object(rig_render,'_blend_fragments',record):
+            image=self.render(card_rig((0,texture([CLEAR]),dict(alphaMode='BLEND'))))
+            self.render(card_rig((0,texture([(*RED[:3],1)]),dict(alphaMode='BLEND'))))
+        self.assertFalse(np.any(image));self.assertEqual(len(stored[0]),0);self.assertEqual(len(stored[1]),2)
+    def test_blend_work_follows_fragments_not_pixels_times_deepest_overlap(self):
+        class Counted(np.ndarray):
+            visited=0
+            def __array_ufunc__(self,ufunc,method,*inputs,**options):
+                Counted.visited+=sum(i.size for i in inputs if isinstance(i,Counted))
+                return getattr(ufunc,method)(*(np.asarray(i) if isinstance(i,Counted) else i for i in inputs),**options)
+        # One pixel is 500 layers deep, one three, and 4,000 have a single layer.
+        layers=np.ones(4002,dtype=np.int64);layers[7]=500;layers[2000]=3;start=np.cumsum(layers)-layers
+        color=np.random.default_rng(5).random((layers.sum(),4)).astype(np.float32);before=np.full((len(layers),3),.25)
+        linear_rgb=before.copy();total=np.ones(len(layers))
+        rig_render._composite_layers(linear_rgb,total,color,start,layers.view(Counted))
+        for pixel in (0,7,2000,4001):
+            expected=before[pixel]
+            for *rgb,alpha in color[start[pixel]:start[pixel]+layers[pixel]].astype(float):expected=np.array(rgb)*alpha+expected*(1-alpha)
+            np.testing.assert_allclose(linear_rgb[pixel],expected,atol=1e-6)
+        np.testing.assert_allclose(total,1);self.assertLess(Counted.visited,10*len(layers))
+    def test_blend_keeps_straight_alpha_on_a_transparent_background(self):
+        rig=card_rig((0,texture([(*RED[:3],128),CLEAR]),dict(alphaMode='BLEND')));a,b,_,_=self.quadrants(self.render(rig))
+        self.assertColor(a,[*lit(RED),128]);self.assertEqual(b[3],0)
+        self.assertTrue(np.all(self.render(rig,transparent=False)[:,:,3]==255))
+    def test_opaque_texture_ignores_alpha_and_applies_the_base_color_factor(self):
+        rig=card_rig((0,texture([(*WHITE[:3],0)]),dict(pbrMetallicRoughness=dict(baseColorFactor=[.5,.25,1,.5]))))
+        self.assertColor(self.render(rig)[63,64],[*encoded(np.array([.5,.25,1])*LIGHT),255])
+    def test_sampler_wrap_and_filter_modes(self):
+        rows=[RED,BLUE];uv=np.array([[1,1],[3,1],[3,0],[1,0]],dtype=np.float32)
+        for wrap,expected in ((33071,(BLUE,BLUE,BLUE,BLUE)),(10497,(RED,BLUE,RED,BLUE)),(33648,(BLUE,RED,RED,BLUE))):
+            rig=card_rig((0,texture(rows),{}),sampler=dict(magFilter=9728,wrapS=wrap,wrapT=wrap));rig.geometry.meshes[0].attributes['TEXCOORD_0']=uv
+            image=self.render(rig)
+            for x,color in zip((26,51,76,101),expected):
+                with self.subTest(wrap=wrap,x=x):self.assertColor(image[63,x],lit(color))
+        rig=card_rig((0,texture(rows),{}),sampler=dict(wrapS=33071));middle=self.render(rig)[63,64]
+        self.assertColor(middle,encoded((linear(RED[:3])+linear(BLUE[:3]))/2*LIGHT),tolerance=3)
+    def test_minification_filter_is_used_when_the_texture_shrinks(self):
+        rng=np.random.default_rng(3);pixels=np.where(rng.random((512,512,1))<.5,RED,BLUE).astype(np.uint8)
+        distinct=lambda sampler:len(np.unique(self.render(card_rig((0,png(pixels),{}),sampler=sampler))[20:100,20:100].reshape(-1,4),axis=0))
+        self.assertEqual(distinct(dict(minFilter=9728,magFilter=9729)),2);self.assertEqual(distinct(dict(minFilter=9984,magFilter=9729)),2)
+        self.assertGreater(distinct(dict(minFilter=9729,magFilter=9728)),50)
+    def test_texture_transform_matches_the_published_quadrant_example(self):
+        # KHR_texture_transform's example: only the lower-left quadrant, rotated clockwise by 90 degrees.
+        transform=dict(offset=[0,1],rotation=np.pi/2,scale=[.5,.5])
+        rows=[[WHITE]*4]*2+[[RED,GREEN,WHITE,WHITE],[BLUE,(90,90,90,255),WHITE,WHITE]]
+        rig=card_rig((0,texture(*rows),dict(pbrMetallicRoughness=dict(baseColorTexture=dict(extensions=dict(KHR_texture_transform=transform))))))
+        for pixel,color in zip(self.quadrants(self.render(rig)),(BLUE,RED,(90,90,90),GREEN)):self.assertColor(pixel,lit(color))
+    def test_second_texture_coordinate_set_is_selected(self):
+        rig=card_rig((0,texture([RED,BLUE]),{}));mesh=rig.geometry.meshes[0];mesh.attributes['TEXCOORD_1']=mesh.attributes['TEXCOORD_0'][:,::-1]*[0,1]+[.75,0]
+        rig.geometry.materials[0]['pbrMetallicRoughness']['baseColorTexture']['texCoord']=1
+        for pixel in self.quadrants(self.render(rig)):self.assertColor(pixel,lit(BLUE))
+    def test_packed_grayscale_transparency_reveals_background(self):
+        for depth,key in ((1,1),(2,3),(4,9)):
+            header=struct.pack('>IIBBBBB',2,1,depth,0,0,0,0)
+            # One unfiltered row with black and the keyed gray, packed high bits first.
+            raw=bytes([0,key << (8-2*depth)])
+            image=(b'\x89PNG\r\n\x1a\n'+png_chunk(b'IHDR',header)+
+                   png_chunk(b'tRNS',struct.pack('>H',key))+
+                   png_chunk(b'IDAT',zlib.compress(raw))+png_chunk(b'IEND',b''))
+            for mode in ('MASK','BLEND'):
+                with self.subTest(depth=depth,mode=mode):
+                    front=(.2,image,dict(alphaMode=mode))
+                    pixels=self.render(card_rig(front,(0,texture([BLUE]),{})))
+                    self.assertColor(pixels[63,39],[0,0,0,255])
+                    self.assertColor(pixels[63,89],[*lit(BLUE),255])
+
+    def test_sixteen_bit_grayscale_is_scaled(self):
+        rig=card_rig((0,png(np.full((2,2),0x8000,dtype=np.uint16)),{}));self.assertColor(self.render(rig)[63,64],lit((128,128,128)))
+    def test_sixteen_bit_grayscale_conversion_stays_within_admitted_workspace(self):
+        gray=np.full((1024,1024),0x8012,dtype=np.uint16)
+        gray[0,1]=0x8013
+        stream=io.BytesIO()
+        Image.fromarray(gray).save(stream,format='PNG',transparency=0x8012)
+        rig=card_rig((0,stream.getvalue(),{}))
+        rig.manifest['limits']['memory_bytes']=32*gray.size
+        tracemalloc.start()
+        try:
+            surfaces=rig_render._load_surfaces(rig)
+            _,peak=tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # NumPy allocations and Pillow's byte export fit even with 4 bytes/pixel
+        # reserved separately for Pillow's native raster.
+        self.assertLess(peak,12*gray.size)
+        np.testing.assert_array_equal(surfaces[0].pixels[0,:2],[[128,128,128,0],[128,128,128,255]])
+
+    def test_sixteen_bit_workspace_and_frame_cache_are_admitted_before_decode(self):
+        image=png16(6,[(0,0,0,65534),(0,0,0,65535)])
+        rig=card_rig((0,image,{}))
+        rig.clips={'walk':{'duration':1.}}
+        with tempfile.TemporaryDirectory() as root,patch.object(Image,'open') as decode:
+            rig.manifest['limits']['memory_bytes']=2*2*32
+            with self.assertRaises(RigError) as caught:rig_render._load_surfaces(rig)
+            self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+            rig.manifest['limits']['memory_bytes']=64**2*12+4*rig_render._PREVIEW_BYTES_PER_VERTEX+2*8-1
+            output=Path(root)/'frames'
+            with self.assertRaises(RigError) as caught:
+                render_frame_sequence(rig,output,clip='walk',fps=1,width=64,height=64)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            self.assertFalse(output.exists())
+            decode.assert_not_called()
+
+    def test_png_preview_skips_compressed_metadata_within_caller_budget(self):
+        # Each set of small chunks would retain 12 MiB of text in Pillow.
+        compressed=zlib.compress(b'a'*(512*1024))
+        stream=io.BytesIO()
+        palette=Image.new('P',(2,1))
+        palette.putpalette([*RED[:3],*BLUE[:3]])
+        palette.putpixel((1,0),1)
+        palette.save(stream,format='PNG',transparency=0)
+        original=stream.getvalue()
+        limit=8*1024**2
+        for kind,header,split in ((b'zTXt',b'\0\0',33),(b'iTXt',b'\0\1\0\0\0',-12)):
+            with self.subTest(kind=kind):
+                metadata=b''.join(png_chunk(kind,str(i).encode()+header+compressed) for i in range(24))
+                data=original[:split]+metadata+original[split:]
+                rig=card_rig((0,data,dict(alphaMode='MASK')))
+                tracemalloc.start()
+                try:
+                    image=self.render(rig,memory_bytes=limit)
+                    _,peak=tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak,limit)
+                self.assertEqual(rig.geometry.images[0].data,data)
+                self.assertEqual(image[63,39,3],0)
+                self.assertColor(image[63,89],[*lit(BLUE),255])
+
+    def test_jpeg_preview_admits_metadata_before_opening(self):
+        stream=io.BytesIO()
+        Image.new('RGB',(8,8),RED[:3]).save(stream,format='JPEG')
+        original=stream.getvalue()
+        small=original[:2]+b'\xff\xfe\0\x06note'+original[2:]
+        baseline=self.render(card_rig((0,original,{})),memory_bytes=8*1024**2)
+        np.testing.assert_array_equal(self.render(card_rig((0,small,{})),memory_bytes=8*1024**2),baseline)
+        self.assertEqual(baseline[63,64,3],255)
+
+        # Large payloads can appear on either side of the frame header,
+        # and empty comments still add an object to Pillow's applist.
+        for name,marker,offset,payload_size,segments,size,limit,retained in (
+                ('large comments',b'\xff\xfe',2,60*1024,192,128,8192,0),
+                ('APP after SOF',b'\xff\xe3',original.index(b'\xff\xda'),60*1024,192,128,8192,0),
+                ('empty comments',b'\xff\xfe',2,0,3000,64,1280,0),
+                ('retained frame',b'\xff\xfe',2,60*1024,9,64,8192,6144)):
+            with self.subTest(case=name):
+                segment=marker+struct.pack('>H',payload_size+2)+b'x'*payload_size
+                data=original[:offset]+segment*segments+original[offset:]
+                rig=card_rig((0,data,{}))
+                with patch.object(Image,'open',wraps=Image.open) as opener:
+                    with self.assertRaises(RigError) as caught:
+                        render_rig_preview(rig,width=size,height=size,camera='front',transparent=True,
+                                           memory_bytes=limit*1024,retained_frame_bytes=retained*1024)
+                    self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+                    opener.assert_not_called()
+
+    def test_native_texture_decode_diagnostics(self):
+        good=texture([RED])
+        # Pillow can display a PNG despite a bad IDAT checksum.
+        damaged=bytearray(good)
+        damaged[-13]^=1
+        jpeg=io.BytesIO()
+        Image.new('RGB',(8,8)).save(jpeg,format='JPEG')
+        # Valid CRC, but the profile ends before its compression method.
+        profile=png_chunk(b'iCCP',b'n\0')
+        for index,data in enumerate((bytes(damaged),good[:33],jpeg.getvalue()[:-8],
+                     good[:33]+profile+good[33:],good[:-12]+profile+good[-12:])):
+            with self.subTest(case=index):
+                rig=card_rig((0,data,{}))
+                with self.assertRaises(RigError) as caught:self.render(rig)
+                self.assertEqual(caught.exception.report['code'],'RIG_TEXTURE_DECODE')
+
+    def test_native_texture_requires_a_static_image(self):
+        stream=io.BytesIO()
+        Image.new('RGBA',(2,2),RED).save(stream,format='PNG',save_all=True,
+                                         append_images=[Image.new('RGBA',(2,2),BLUE)])
+        rig=card_rig((0,stream.getvalue(),{}))
+        with self.assertRaises(RigError) as caught:self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_TEXTURE_FORMAT')
+
+    def test_texture_allocation_failure_is_a_memory_refusal(self):
+        rig=card_rig((0,texture([RED]),{}))
+        with patch.object(Image.Image,'convert',side_effect=MemoryError),self.assertRaises(RigError) as caught:
+            self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_normal_workspace_admitted_before_deformation(self):
+        rig=card_rig((0,texture([RED]),dict(alphaMode='BLEND')))
+        mesh=rig.geometry.meshes[0]
+        mesh.triangles=np.tile(mesh.triangles,(5000,1))
+        # Just the two N x 3 float64 edge arrays would exceed this cap.
+        with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,width=64,height=64,memory_bytes=400000)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def _triangle_rig(self,vertices,joints):
+        triangles=np.arange(vertices,dtype=np.int32).reshape(-1,3)
+        positions=np.tile(np.array([[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]), (len(triangles),1))
+        uv=np.tile(np.array([[0.,1.],[1.,1.],[.5,0.]],dtype=np.float32), (len(triangles),1))
+        rig=card_rig((0,texture([RED]),{}))
+        mesh=rig.geometry.meshes[0]
+        mesh.positions=positions;mesh.triangles=triangles;mesh.attributes['TEXCOORD_0']=uv
+        rig.manifest['skeleton']=chain_skeleton(joints)
+        rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+        return rig
+
+    def test_skinning_palette_workspace_admitted_before_deformation(self):
+        # 8,190 vertices in 2,730 separate triangles with 4 influences fit one
+        # skinning chunk, where two 4x4 float64 palettes coexist (~2.6 MiB).
+        rig=self._triangle_rig(8190,2)
+        self.assertEqual(rig.weights['card-0'].indices.shape,(8190,4))
+        with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,width=64,height=64,memory_bytes=2*1024**2)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+        image=render_rig_preview(rig,width=64,height=64,camera='front',transparent=True,memory_bytes=3*1024**2)
+        self.assertEqual(image.info['texture_shading'],'base-color-texture')
+
+    def test_single_influence_palette_overlap_between_chunks(self):
+        # Even one influence needs two full palettes at the second chunk gather.
+        rig=self._triangle_rig(16386,1)
+        skin=rig.weights['card-0']
+        skin.indices=skin.indices[:,:1].copy()
+        skin.weights=skin.weights[:,:1].copy()
+        with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,width=64,height=64,memory_bytes=5*1024**2//2)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+        image=render_rig_preview(rig,width=64,height=64,camera='front',memory_bytes=4*1024**2)
+        self.assertEqual(image.info['texture_shading'],'base-color-texture')
+
+    def test_untextured_factor_alpha_writes_alpha_and_depth_without_blending(self):
+        front=(.2,None,dict(alphaMode='BLEND',pbrMetallicRoughness=dict(baseColorFactor=[1.,1.,1.,.5])))
+        back=(0,texture([BLUE]),{})
+        image=render_rig_preview(card_rig(front,back),width=128,height=128,camera='front',transparent=True)
+        pixel=np.asarray(image)[63,64]
+        self.assertColor(pixel,[*lit(WHITE),128])
+        self.assertEqual(image.info['texture_shading'],'base-color-only')
+
+    def test_texture_budget_fails_before_decoding(self):
+        rig=card_rig((0,texture([RED]),{}),(.1,texture([BLUE]),{}))
+        rig.manifest['limits']['memory_bytes']=60
+        with patch.object(Image,'open') as opener,self.assertRaises(RigError) as caught:
+            self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+        opener.assert_not_called()
+
+    def test_opened_texture_size_must_match_admission_before_loading(self):
+        rig=card_rig((0,texture([RED,BLUE]),{}))
+        for size in ((4097,4097),(50,50),(1,2)):
+            with self.subTest(size=size):
+                opened=MagicMock(size=size,mode='RGBA')
+                opened.__enter__.return_value=opened
+                opened.convert.side_effect=AssertionError('Texture conversion ran before dimension checks.')
+                with patch.object(Image,'open',return_value=opened),self.assertRaises(RigError) as caught:
+                    self.render(rig)
+                self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+                opened.load.assert_not_called()
+                opened.convert.assert_not_called()
+
+    def test_pillow_size_refusal_uses_texture_budget_diagnostic(self):
+        rig=card_rig((0,texture([RED]),{}))
+        for error in (Image.DecompressionBombWarning,Image.DecompressionBombError):
+            with self.subTest(error=error.__name__):
+                with patch.object(Image,'open',side_effect=error),self.assertRaises(RigError) as caught:
+                    self.render(rig)
+                self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+
+    def test_pose_sheet_checks_cell_before_decoding_or_allocating(self):
+        rig=card_rig((0,texture([RED]),{}))
+        rig.clips={'walk':{}}
+        for cell in (63,2049,128.5):
+            with self.subTest(cell=cell),patch.object(Image,'new') as new,patch.object(Image,'open') as decode:
+                with self.assertRaises(RigError) as caught:render_pose_sheet(rig,'unused',cell=cell)
+                self.assertEqual(caught.exception.report['code'],'RIG_RENDER_SIZE')
+                new.assert_not_called()
+                decode.assert_not_called()
+
+    def test_frame_dimensions_checked_before_decoding_or_creating_output(self):
+        rig=card_rig((0,texture([RED]),{}))
+        rig.clips={'walk':{'duration':1.}}
+        with tempfile.TemporaryDirectory() as root,patch.object(Image,'open') as decode:
+            output=Path(root)/'frames'
+            with self.assertRaises(RigError) as caught:
+                render_frame_sequence(rig,output,clip='walk',width=63)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_SIZE')
+            self.assertFalse(output.exists())
+            decode.assert_not_called()
+
+    def test_pose_sheet_admits_unique_cache_and_cell_before_allocation(self):
+        image=png16(6,[(0,0,0,65534),(0,0,0,65535)])
+        rig=card_rig((0,image,{}),(.1,image,{}))
+        rig.geometry.textures[1]['source']=0
+        rig.clips={'walk':{}}
+        cell=64
+        required=(3*cell*(cell+126)*4+cell**2*12+8*rig_render._PREVIEW_BYTES_PER_VERTEX+2*8)
+        with patch.object(Image,'new',side_effect=AssertionError('allocated')) as new:
+            rig.manifest['limits']['memory_bytes']=required-1
+            with self.assertRaises(RigError) as caught:render_pose_sheet(rig,'unused',cell=cell)
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            new.assert_not_called()
+            rig.manifest['limits']['memory_bytes']=required
+            with self.assertRaisesRegex(AssertionError,'allocated'):render_pose_sheet(rig,'unused',cell=cell)
+
+    def test_shading_metadata_names_what_ran(self):
+        with tempfile.TemporaryDirectory() as parent:
+            rig=fixture(parent);sheet=Path(parent)/'sheet.png'
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-only')
+            geometry=rig.geometry;geometry.images=[TextureImage('red','image/png',texture([RED]))];geometry.textures=[dict(source=0)]
+            geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0))))
+            # An unassigned textured material is never sampled.
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-only')
+            mesh=geometry.meshes[0];mesh.material=len(geometry.materials)-1;mesh.attributes['TEXCOORD_0']=np.zeros((len(mesh.positions),2))
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-texture')
+            frames=render_frame_sequence(rig,Path(parent)/'frames',clip='bend',fps=2,width=64,height=64)
+            pixels=np.asarray(Image.open(Path(parent)/'frames'/frames['frames'][0]['path']));visible=pixels[pixels[:,:,3]>0]
+            self.assertTrue(np.all(visible[:,0]>visible[:,2]+20))
+
+    def test_pose_sheet_combines_sampling_across_visible_and_occluded_cells(self):
+        rig=card_rig((.2,None,{}),(0,texture([RED]),{}))
+        rig.manifest['id']='cards'
+        front=rig.geometry.meshes[0]
+        front.positions[:,:2]*=1.5
+        front.morphs['move']={'POSITION':np.tile([5.,0,0],(len(front.positions),1))}
+        hidden=neutral_pose(rig.skeleton)
+        shown=deepcopy(hidden)
+        shown['morphs']={front.id:{'move':1.}}
+        rig.clips['hidden']=clip_from_poses(rig,'hidden',[0.,1.],[hidden,hidden])
+        with tempfile.TemporaryDirectory() as parent:
+            sheet=Path(parent)/'cards.png'
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-only')
+            exposed=clip_from_poses(rig,'exposed',[0.,1.],[hidden,shown])
+            rig.clips={'exposed':exposed,**rig.clips}
+            self.assertEqual(render_pose_sheet(rig,sheet,cell=64)['texture_shading'],'base-color-texture')
+
+    def test_native_receipts_report_occluded_and_sampled_textures(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            geometry=card_rig((.2,None,{}),(0,texture([RED]),{})).geometry
+            geometry.meshes[0].positions[:,:2]*=1.5
+            source=root/'cards.glb'
+            export_geometry(geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'cards',identifier='cards')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            for expected in ('base-color-only','base-color-texture'):
+                save_rig(rig,operation='test-cards')
+                with self.subTest(shading=expected,receipt='Scene3D'):
+                    self.assertEqual(_preview(rig,root/'scene.png')['textures'],expected)
+                with self.subTest(shading=expected,receipt='continuity'):
+                    owner=RigOwner(root,'cards/rig.json','evidence','visual-reference')
+                    receipt=next(entry for entry in owner.snapshot()['evidence'] if entry['path'].endswith('.json'))
+                    evidence=json.loads((root/receipt['path']).read_text(encoding='utf-8'))
+                    self.assertEqual(evidence['measurements']['texture_shading'],expected)
+                rig.geometry.meshes[0].positions[:,0]+=5
+
+    def check_render_refusal(self,root,name,retained,remaining_mib,code,gate='resource-memory_bytes',
+                             pixel_limit=None):
+        project=root/'project.json'
+        project.write_bytes(b'{}')
+        baseline=64*1024**2
+        with patch('continuity_capabilities._peak_memory_bytes',return_value=baseline):
+            owner=RigOwner(root,name+'/rig.json','evidence','visual-reference')
+            policy=Policy(asset_rights=True,allowed_owners=frozenset(['hatch-rig']))
+            runner=Admission(root,policy=policy,owners=[owner])
+            reservation=baseline+retained+(32+remaining_mib)*1024**2
+            check=dict(id='check',capability='visual-reference',schema_version=VERSION,
+                       inputs=[owner.bound],input_types=['hatch-3d-rig'],output_types=['native-inspection'],
+                       resources=dict(memory_bytes=reservation,disk_bytes=8*1024**2,cpu_seconds=30,
+                                      gpu_bytes=0,concurrency=1),required_fields=[],allow_fallback=True,
+                       gpu_required=False,needs_visual_approval=False)
+            request=dict(schema_version=VERSION,kind='continuity-capability-request',request_id='render',
+                         project_revision=pointer(root,project,kind='project-revision'),checks=[check])
+            with patch.object(rig_render,'_TEXTURE_PIXEL_LIMIT',pixel_limit or rig_render._TEXTURE_PIXEL_LIMIT):
+                result=runner.run(request)['checks'][0]
+        self.assertEqual(result['outcome'],'failed',result)
+        self.assertIn(code,result['error'])
+        self.assertEqual(result['unsatisfied_gates'],[gate])
+
+    def test_continuity_probe_caps_blend_buffers_after_admitting_load(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            geometry=card_rig((0,texture([(*RED[:3],128)]),dict(alphaMode='BLEND'))).geometry
+            mesh=geometry.meshes[0]
+            mesh.triangles=np.tile(mesh.triangles,(128,1))
+            source=root/'cards.glb'
+            export_geometry(geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'cards',identifier='cards')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            save_rig(rig,operation='test-blend-reservation')
+            retained=load_rig(root/'cards').resource_usage['estimated_memory_bytes']-16  # One texel
+            # A busy process can still load this small rig but has only 4 MiB
+            # left to render once the retained rig and evidence workspace are charged.
+            peak=(512-32-4)*1024**2-retained
+            collect=rig_render._blend_fragments
+            completed=[]
+
+            def record_collection(*args):
+                result=collect(*args)
+                completed.append(True)
+                return result
+
+            with patch('continuity_capabilities._peak_memory_bytes',return_value=peak), \
+                    patch.object(rig_render,'_blend_fragments',side_effect=record_collection) as fragments:
+                with self.assertRaisesRegex(RigError,'Overlapping transparent surfaces') as caught:
+                    RigOwner(root,'cards/rig.json','evidence','visual-reference')
+            self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+            fragments.assert_called_once()
+            self.assertEqual(completed,[])
+            self.assertEqual(list((root/'evidence').iterdir()),[])
+            self.check_render_refusal(root,'cards',retained,4,'RIG_RENDER_BUDGET')
+
+    def test_continuity_probe_counts_texture_decoding_once(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            cards=[]
+            for i,color in enumerate((RED,GREEN,BLUE)):
+                stream=io.BytesIO()
+                Image.new('RGBA',(2048,2048),color).save(stream,format='PNG')
+                cards.append((i*.1,stream.getvalue(),{}))
+            source=root/'cards.glb'
+            export_geometry(card_rig(*cards).geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'cards',identifier='cards')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            save_rig(rig,operation='test-texture-reservation')
+            # The three images need 192 MiB of decode workspace. Both native
+            # loads fit, and the renderer has over 384 MiB before decoding.
+            with patch('continuity_capabilities._peak_memory_bytes',return_value=60*1024**2), \
+                    patch.object(rig_render,'_decode_rgba',wraps=rig_render._decode_rgba) as decode:
+                owner=RigOwner(root,'cards/rig.json','evidence','visual-reference')
+            self.assertEqual(decode.call_count,3)
+            self.assertEqual(owner.snapshot()['status'],'available')
+
+    def test_continuity_probe_caps_textures_before_decoding(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root=Path(parent).resolve()
+            (root/'evidence').mkdir()
+            image=png(np.tile(np.array(RED,dtype=np.uint8),(512,512,1)))
+            geometry=card_rig((0,image,{})).geometry
+            source=root/'card.glb'
+            export_geometry(geometry,source,provenance={'fixture':True})
+            rig=create_run(source,root/'card',identifier='card')
+            rig.manifest['skeleton']=chain_skeleton(2)
+            rig.weights=generate_skin_weights(rig.geometry,rig.skeleton)
+            save_rig(rig,operation='test-texture-reservation')
+            retained=load_rig(root/'card').resource_usage['estimated_memory_bytes']-4*1024**2
+            # Native load fits. The 4 MiB decoding estimate exceeds half of the
+            # remaining 6 MiB render budget.
+            peak=(512-32-6)*1024**2-retained
+            with patch('continuity_capabilities._peak_memory_bytes',return_value=peak), \
+                    patch.object(rig_render,'_decode_rgba',wraps=rig_render._decode_rgba) as decode:
+                with self.assertRaisesRegex(RigError,'Decoded textures exceed') as caught:
+                    RigOwner(root,'card/rig.json','evidence','visual-reference')
+            self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+            decode.assert_not_called()
+            self.assertEqual(list((root/'evidence').iterdir()),[])
+            with self.subTest(limit='memory'):
+                self.check_render_refusal(root,'card',retained,6,'RIG_LIMIT_TEXTURE')
+            with self.subTest(limit='pixels'):
+                self.check_render_refusal(root,'card',retained,16,'RIG_LIMIT_TEXTURE','resource-admission',1)
+
+    def test_discarded_texture_samples_still_count_as_sampling(self):
+        for mode in ('MASK','BLEND'):
+            with self.subTest(mode=mode):
+                rig=card_rig((0,texture([CLEAR]),dict(alphaMode=mode)))
+                image=render_rig_preview(rig,width=64,height=64,camera='front',transparent=True)
+                self.assertEqual(image.info['texture_shading'],'base-color-texture')
+                self.assertIsNone(image.getbbox())
 
 
 class RigRenderTests(unittest.TestCase):
@@ -20,839 +988,122 @@ class RigRenderTests(unittest.TestCase):
         self.assertTrue(report['fixture']);self.assertTrue(report['transparent']);self.assertEqual(report['review_status'],'pending')
         for frame in report['frames']:self.assertEqual(sha256(root/frame['path']),frame['sha256'])
         self.assertTrue((root/'animation.webp').is_file())
-    def test_webp_timeout_keeps_completed_frames_only(self):
-        from PIL import Image
-        from unittest.mock import patch
-        root=Path(self.temp.name)/'frames'
-        save=Image.Image.save
-        with patch('rig_render.clock.monotonic',return_value=0) as now:
-            def slow_save(image,path,**kwargs):
-                save(image,path,**kwargs)
-                if Path(path).suffix=='.webp':
-                    now.return_value=self.rig.manifest['limits']['timeout_seconds']
-            with patch.object(Image.Image,'save',slow_save),self.assertRaises(RigError) as error:
-                render_frame_sequence(self.rig,root,clip='bend',fps=1,width=64,height=64)
-        self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
-        self.assertEqual(list(root.iterdir()),[root/'frame-0000.png'])
-
-    def test_saved_damaged_textures_fail_before_publication(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_jobs import save_rig
-        from rig_models import TextureImage, load_rig
-
-        def encoded(mode, fmt):
-            stream = BytesIO()
-            Image.new(mode, (2, 2)).save(stream, format=fmt)
-            return stream.getvalue()
-
-        png16 = bytearray(encoded('I;16', 'PNG'))
-        png16[-13] ^= 1  # Last IDAT CRC byte, immediately before IEND.
-        for name, mime, data in (
-                ('crc', 'image/png', bytes(png16)),
-                ('header', 'image/png', encoded('RGBA', 'PNG')[:33]),
-                ('entropy', 'image/jpeg', encoded('RGB', 'JPEG')[:-2]),
-                ('trailing', 'image/jpeg', encoded('RGB', 'JPEG') + b'extra')):
-            with self.subTest(name=name):
-                geometry = self.rig.geometry
-                geometry.images = [TextureImage(name, mime, data)]
-                geometry.textures = [dict(source=0)]
-                geometry.meshes[0].attributes['TEXCOORD_0'] = np.zeros((4, 2))
-                geometry.materials[0]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
-                save_rig(self.rig, operation='test-texture')
-                rig = load_rig(self.rig.root)
-                target = Path(self.temp.name)/(name + '.png')
-                with self.assertRaises(RigError) as error:
-                    render_rig_preview(rig, target, width=64, height=64)
-                self.assertEqual(error.exception.report['code'], 'RIG_TEXTURE_DECODE')
-                self.assertFalse(target.exists())
-
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
 
-    def test_saved_jpeg_previews_with_integral_float_source_limit(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_jobs import save_rig
-        from rig_models import TextureImage, load_rig
+    def test_frame_sequence_deadline_includes_texture_decoding(self):
+        original_decode=rig_render._decode_rgba
+        for case,colors,step,expected_decodes in (
+            ('between-images',(RED,GREEN,BLUE),.6,2),
+            ('after-last-image',(RED,),2.,1),
+        ):
+            with self.subTest(case=case):
+                rig=card_rig(*[(i*.1,texture([color]),{}) for i,color in enumerate(colors)])
+                rig.manifest.update(id='cards',source=self.rig.manifest['source'])
+                rig.manifest['limits']['timeout_seconds']=1
+                pose=neutral_pose(rig.skeleton)
+                rig.clips['static']=clip_from_poses(rig,'static',[0.,1.],[pose,pose])
+                now=[0.]
+                def slow_decode(data,size):
+                    result=original_decode(data,size)
+                    now[0]+=step
+                    return result
+                output=Path(self.temp.name)/f'timeout-{case}'
+                with patch.object(rig_render.clock,'monotonic',side_effect=lambda:now[0]), \
+                        patch.object(rig_render,'_decode_rgba',side_effect=slow_decode) as decode, \
+                        patch.object(rig_render,'_frame_bounds',side_effect=AssertionError('bounds ran after timeout')):
+                    with self.assertRaises(RigError) as caught:
+                        render_frame_sequence(rig,output,clip='static',fps=1,width=64,height=64,camera='front')
+                self.assertEqual(caught.exception.report['code'],'RIG_RENDER_TIMEOUT')
+                self.assertEqual(decode.call_count,expected_decodes)
+                self.assertFalse(output.exists())
 
-        encoded = BytesIO()
-        Image.new('RGB', (2, 2), (255, 0, 0)).save(encoded, format='JPEG')
-        geometry = self.rig.geometry
-        geometry.images = [TextureImage('red', 'image/jpeg', encoded.getvalue())]
-        geometry.textures = [dict(source=0)]
-        geometry.meshes[0].attributes['TEXCOORD_0'] = np.zeros((4, 2))
-        geometry.materials[0]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
-        self.rig.manifest['limits']['source_bytes'] = 268435456.0
-        save_rig(self.rig, operation='test-texture')
-        rig = load_rig(self.rig.root)
+    def test_frame_sequence_releases_bounds_positions_before_next_deformation(self):
+        class TrackedArray(np.ndarray):
+            pass
+        original=rig_render.evaluate_deformation
+        for fps in (1,2):
+            with self.subTest(fps=fps):
+                pending=[];calls=0
+                def tracked(rig,pose=None,*,normals=False):
+                    nonlocal calls
+                    calls+=1
+                    self.assertTrue(all(ref() is None for ref in pending),
+                                    'Previous bounds positions remained alive during next deformation.')
+                    pending.clear()
+                    result=original(rig,pose,normals=normals)
+                    if not normals:
+                        for record in result.values():
+                            positions=record['positions'].view(TrackedArray)
+                            record['positions']=positions
+                            pending.append(weakref.ref(positions))
+                    return result
+                with patch.object(rig_render,'evaluate_deformation',side_effect=tracked):
+                    report=render_frame_sequence(self.rig,Path(self.temp.name)/f'release-{fps}',
+                                                 clip='bend',fps=fps,width=64,height=64)
+                self.assertEqual(calls,2*len(report['frames']))
 
-        image = render_rig_preview(rig, width=64, height=64, camera='front', transparent=True)
-        self.assertEqual(image.info['texture_shading'], 'base-color-texture')
-        self.assertIs(type(rig.manifest['limits']['source_bytes']), float)
-        pixels = np.asarray(image)
-        drawn = pixels[pixels[:, :, 3] > 0]
-        self.assertGreater(len(drawn), 0)
-        self.assertTrue(np.all(drawn[:, 0] > drawn[:, 1]))
-
-    def test_saved_jpeg_with_many_header_comments_is_sampled(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_jobs import save_rig
-        from rig_load_limits import JPEG_IMAGE_SEGMENTS
-        from rig_models import TextureImage, load_rig
-
-        encoded = BytesIO()
-        Image.new('RGB', (2, 2), 'red').save(encoded, format='JPEG')
-        data = encoded.getvalue()
-        comments = b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 1)
-        geometry = self.rig.geometry
-        geometry.images = [TextureImage('red', 'image/jpeg', data[:2] + comments + data[2:])]
-        geometry.textures = [dict(source=0)]
-        mesh = geometry.meshes[0]
-        mesh.attributes['TEXCOORD_0'] = np.zeros((len(mesh.positions), 2))
-        geometry.materials[mesh.material]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
-        save_rig(self.rig, operation='test-texture')
-        rig = load_rig(self.rig.root)
-
-        image = render_rig_preview(rig, width=64, height=64, camera='front', transparent=True)
-        self.assertEqual(image.info['texture_shading'], 'base-color-texture')
-        red, green, blue, alpha = image.getpixel((32, 32))
-        self.assertGreater(red, max(green, blue))
-        self.assertEqual(alpha, 255)
-
-
-class TexturePreviewTests(unittest.TestCase):
-    def setUp(self):
-        from types import SimpleNamespace
-        from rig_models import Geometry, Mesh, TextureImage
-        from PIL import Image
-        from io import BytesIO
-        from unittest.mock import patch
-        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.Mesh = Mesh
-        self.positions = np.array([[-1.,-1.,0.],[1.,-1.,0.],[1.,1.,0.],[-1.,1.,0.]])
-        self.uv = np.array([[0.,1.],[1.,1.],[1.,0.],[0.,0.]])
-        self.triangles = np.array([[0,1,2],[0,2,3]])
-        pixels = Image.new('RGBA',(2,1)); pixels.putdata([(255,0,0,255),(0,255,0,0)])
-        data = BytesIO(); pixels.save(data,format='PNG')
-        self.geometry = Geometry([], [], [TextureImage('colors','image/png',data.getvalue())],
-                                 [dict(source=0,sampler=0)], [dict(wrapS=33071,wrapT=33071)])
-        self.rig = SimpleNamespace(geometry=self.geometry, skeleton={}, clips={'neutral':{'duration':1}}, manifest={'id':'test','limits':{'source_bytes':1000000,'memory_bytes':10000000}})
-        def deformation(rig,pose,normals=True):
-            return {m.id:dict(positions=m.positions,normals=np.tile([0.,0.,1.],(len(m.positions),1))) for m in rig.geometry.meshes}
-        for target, value in [('rig_render.evaluate_deformation',deformation),('rig_render.neutral_pose',lambda _: {}),
-                              ('rig_render.evaluate_animation',lambda *a,**k: {'pose':{}})]:
-            p=patch(target,value);p.start();self.addCleanup(p.stop)
-    def card(self,name,z,material):
-        points=self.positions.copy();points[:,2]=z
-        return self.Mesh(name,points,self.triangles,material,{'TEXCOORD_0':self.uv})
-    def render(self):
-        return np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=True))
-    def test_interpolated_mask_edge_is_straight_across_both_triangles(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        front=self.card('front',1,0)
-        self.geometry.meshes=[front,self.card('back',0,1)]
-        for size,half_width,rows in ((125,1.,slice(12,110)),(257,float(np.float32(.01)),slice(26,226))):
-            front.positions[:,0]=self.positions[:,0]*half_width
-            middle=size//2
-            for offset,mode in ((0,33071),(1,10497),(-2,33648)):
-                with self.subTest(size=size,offset=offset):
-                    self.geometry.samplers=[dict(wrapS=mode)]
-                    self.uv[:,0]=np.array([0,1,1,0])+offset
-                    image=np.asarray(render_rig_preview(self.rig,width=size,height=size,camera='front',transparent=True))
-                    self.assertTrue(np.all(image[:,middle,0]==0))
-                    self.assertTrue(np.all(image[rows,middle,2]>200))
-                    self.assertTrue(np.all(image[rows,middle-1,0]>200))
-
-    def test_trapezoid_mask_edge_survives_viewport_scaling(self):
-        # At scale 99.45, scaling .75 and .25 separately breaks their 3:1 ratio.
-        # U (or V) = x + .25 puts the entire center column on texel 1.
-        for axis,(width,height) in enumerate(((4,1),(1,4))):
-            pixels=np.zeros((height,width,4),dtype=np.uint8)
-            pixels[0,0]=[255,0,0,255]
-            raster=b''.join(b'\0'+row.tobytes() for row in pixels)
-            self.set_png(6,raster,width,height,depth=8)
-            self.geometry.materials[0]['alphaMode']='MASK'
-            self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
-            front=self.geometry.meshes[0]
-            self.geometry.meshes.append(self.card('back',0,1))
-            front.positions[:,0]=[-.25,.75,.25,-.25]
-            self.uv.fill(0)
-            self.uv[:,axis]=front.positions[:,0]+.25
-            for triangles in (self.triangles,np.array([[0,1,3],[1,2,3]])):
-                with self.subTest(axis=axis,triangles=triangles.tolist()):
-                    front.triangles=triangles
-                    image=np.asarray(render_rig_preview(self.rig,width=255,height=255,camera='front',transparent=True))
-                    self.assertTrue(np.all(image[25:224,127,2]>200))
-                    self.assertTrue(np.all(image[25:224,126,0]>200))
-
-    def test_mask_edge_survives_view_center_subtraction(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        front=self.card('front',1,0)
-        back=self.card('back',0,1)
-        back.positions[:,0]+=.5
-        # U=x. Subtracting the view center .5 in float loses the small
-        # negative X at the left edge, but its UV still affects interpolation.
-        front.positions[:,0]=[-2.**-55,1,1,-2.**-55]
-        self.uv[:,0]=front.positions[:,0]
-        self.geometry.meshes=[front,back]
-        image=np.asarray(render_rig_preview(self.rig,width=125,height=125,camera='front',transparent=True))
-        self.assertTrue(np.all(image[12:110,62,2]>200))
-        self.assertTrue(np.all(image[12:110,61,0]>200))
-
-    def test_diagonal_mask_boundary_survives_gradient_cancellation(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_models import TextureImage
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        points=np.array([[-.75,.7578125,1],[-.75,.7421875,1],[.75,-.7578125,1]])
-        uv=np.zeros((3,2))
-        front=self.Mesh('front',points,np.array([[0,1,2]]),0,{'TEXCOORD_0':uv})
-        self.geometry.meshes=[front,self.card('back',0,1)]
-        # Along y=x-2 the first vertex has weight 1/2 from the inclusive
-        # left edge through the last pixel before the opposite edge.
-        x=np.arange(41,100)
-        for axis,shape in enumerate(((2,1),(1,2))):
-            pixels=Image.new('RGBA',shape)
-            pixels.putdata([(255,0,0,255),(0,255,0,0)])
-            data=BytesIO()
-            pixels.save(data,format='PNG')
-            self.geometry.images=[TextureImage('colors','image/png',data.getvalue())]
-            # Expected channels just below, on and just above each boundary.
-            red,blue=0,2
-            for mode,end,channels in ((33071,1.,(red,blue,blue)),
-                                      (10497,2.,(blue,red,red)),
-                                      (33648,-1.,(blue,blue,red))):
-                self.geometry.samplers=[dict(wrapS=mode,wrapT=mode)]
-                for delta,channel in zip((-2.**-54,0.,2.**-54),channels):
-                    with self.subTest(axis=axis,mode=mode,delta=delta):
-                        uv.fill(0)
-                        uv[:,axis]=[delta,end,end]
-                        image=np.asarray(render_rig_preview(self.rig,width=200,height=200,camera='front',
-                                                            bounds=[[-1]*3,[1]*3],transparent=True))
-                        line=image[x-2,x]
-                        wrong=(line[:,channel]<=200) | (line[:,2-channel]!=0)
-                        self.assertEqual(x[wrong].tolist(),[])
-
-    def test_constant_uv_repeat_keeps_mask_surface_uniform(self):
-        self.geometry.samplers=[{}]
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK')]
-        card=self.card('card',0,0)
-        card.attributes['TEXCOORD_0']=np.tile([1.,0.],(4,1))
-        self.geometry.meshes=[card]
-        image=self.render()
-        self.assertTrue(np.all(image[13, 12:88, 3]==255))
-        self.assertGreater(image[13,87,0],200)
-        card.attributes['TEXCOORD_0'][:,0]=np.nextafter(1.,0.)
-        self.assertTrue(np.all(self.render()[:,:,3]==0))
-
-    def test_blend_over_untextured_opaque_ignores_factor_alpha(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,0]))]
-        front=self.card('front',1,0);back=self.card('back',0,1)
-        for meshes in ([front,back],[back,front]):
-            self.geometry.meshes=meshes
-            pixel=self.render()[49,30]
-            self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
-
-    def test_blend_just_in_front_of_opaque_at_close_depth(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        front=self.card('front',.30000001,0);back=self.card('back',.3,1)
-        for meshes in ([front,back],[back,front]):
-            self.geometry.meshes=meshes
-            image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=True,
-                                                bounds=[[-1,-1,-1],[1,1,1]]))
-            pixel=image[49,30]
-            self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
-
-    def test_close_depth_is_independent_of_transparent_mesh(self):
-        self.geometry.materials = [
-            dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0))),
-            dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])),
-            dict(alphaMode='BLEND', pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,0]))]
-        red = self.card('red', 0, 0)
-        red.positions[:,0] = red.positions[:,2] = [-.25,.75,.75,-.25]
-        red.attributes['TEXCOORD_0'] = np.zeros_like(self.uv)
-        blue = self.card('blue', -2.**-55, 1)
-        clear = self.card('clear', 1, 2)
-        for mode in ('MASK', 'OPAQUE'):
-            self.geometry.materials[0]['alphaMode'] = mode
-            for cards in ([red, blue], [blue, red]):
-                for blend in (False, True):
-                    with self.subTest(mode=mode, first=cards[0].id, blend=blend):
-                        self.geometry.meshes = cards + ([clear] if blend else [])
-                        frame = render_rig_preview(self.rig, width=107, height=107,
-                            camera='front', bounds=[[-1]*3, [1]*3])
-                        r, g, b, a = frame.getpixel((53, 21))
-                        self.assertGreater(r, 200)
-                        self.assertEqual((g,b,a), (0,0,255))
-
-    def test_depth_cancellation_at_pixel_center(self):
-        # At column 79, x = 29.5/39 is exactly 5/39 across the narrow
-        # card. Its depth is zero, even though the plane terms are large.
-        narrow=self.card('z',[-5/64,34/64,34/64,-5/64],0)
-        narrow.positions[:,0]=np.array([198287,198298,198298,198287])/262144
-        for mode in ('OPAQUE','BLEND'):
-            self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
-                                     dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,.5]),alphaMode=mode)]
-            for gap in (1e-12,0.,-1e-12):
-                flat=self.card('a',gap,1)
-                for meshes in ([narrow,flat],[flat,narrow]):
-                    with self.subTest(mode=mode,gap=gap,first=meshes[0].id):
-                        self.geometry.meshes=meshes
-                        image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',
-                                                           transparent=True,bounds=[[-1,-1,-1],[1,1,1]]))
-                        column=image[10:88,79]
-                        if mode=='OPAQUE':
-                            self.assertTrue(np.all((column[:,0]>0)==(gap<0)))
-                            self.assertTrue(np.all(column[:,3]==255))
-                        else:
-                            # Both layers survive peeling. Flat wins ties by mesh ID.
-                            self.assertTrue(np.all((column[:,0]>column[:,2])==(gap<0)))
-                            self.assertTrue(np.all(column[:,3]==191))
-
-    def test_blend_against_opaque_slope_with_sub_ulp_depth_gap(self):
-        # The slope's depth at column 79 differs from .3125 by less than
-        # half an ulp. Rounding each depth once would still lose the gap.
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        flat=self.card('flat',.3125,0)
-        for direction in (0.,1.):
-            right=np.nextafter(54/64,direction)
-            slope=self.card('slope',[15/64,right,right,15/64],1)
-            slope.positions[:,0]=np.array([198287,198298,198298,198287])/262144
-            self.geometry.meshes=[flat,slope]
-            with self.subTest(direction=direction):
-                image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',
-                                                     transparent=True,bounds=[[-1,-1,-1],[1,1,1]]))
-                self.assertTrue(np.all((image[10:88,79,0]>0)==(direction==0.)))
-
-    def test_fractional_mask_cutoff(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_models import TextureImage
-        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
-        for alpha,factor,cutoff,visible in ((200,.6375,.5,0),(200,.6374999999999999,.5,2),
-                                           (85,.1881,.0627,0),(255,.49999999999999994,.5,2),
-                                           (0,0,0,0),(255,0,.1,2)):
-            with self.subTest(alpha=alpha,factor=factor,cutoff=cutoff):
-                data=BytesIO()
-                Image.new('RGBA',(1,1),(255,0,0,alpha)).save(data,format='PNG')
-                self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
-                pbr=dict(baseColorFactor=[1,1,1,factor],baseColorTexture=dict(index=0))
-                self.geometry.materials=[dict(pbrMetallicRoughness=pbr,alphaMode='MASK',alphaCutoff=cutoff),
-                                         dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-                pixel=self.render()[49,30]
-                self.assertGreater(pixel[visible],200)
-                self.assertEqual(pixel[2-visible],0)
-                self.assertEqual(pixel[3],255)
-
-    def test_descending_unsigned_uvs_match_float(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        card=self.card('card',0,0)
-        self.geometry.meshes=[card]
-        self.uv[:,0]=1-self.uv[:,0]
-        expected=self.render()
-        self.assertGreater(expected[60,70,0],200)
-        card.attributes['TEXCOORD_0']=self.uv.astype(np.uint8)
-        np.testing.assert_array_equal(self.render(),expected)
-
-    def test_mirrored_mask_preserves_64_bit_integer_uvs(self):
-        self.geometry.samplers = [dict(wrapS=33648)]
-        self.geometry.materials = [
-            dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)), alphaMode='MASK'),
-            dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        front = self.card('front', 1, 0)
-        self.geometry.meshes = [front, self.card('back', 0, 1)]
-        for dtype, even in ((np.uint64, 2**53), (np.int64, -2**53)):
-            odd = even + (1 if even > 0 else -1)
-            for right in (odd, even):
-                with self.subTest(dtype=dtype, right=right):
-                    uv = np.zeros((4, 2), dtype=dtype)
-                    uv[:,0] = [odd, right, right, odd]
-                    front.attributes['TEXCOORD_0'] = uv
-                    # Odd integers mirror to the hole. An adjacent even
-                    # endpoint brings the opaque texel back halfway across.
-                    card = self.render()[10:88, 11:89]
-                    split = 78 if right == odd else 39
-                    self.assertTrue(np.all(card[:,:split,2] > 200))
-                    if right == even:
-                        self.assertTrue(np.all(card[:,split:,0] > 200))
-
-    def test_extreme_finite_uvs_clamp_and_repeat(self):
-        self.geometry.materials = [dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        self.geometry.meshes = [self.card('card', 0, 0)]
-        # Descending U overflows the plane offset. Ascending U has a
-        # finite offset but overflows when the step is multiplied by x.
-        for left, right in ((1e308, 0.), (0., 1e308)):
-            self.uv[:,0] = [left, right, right, left]
-            for mode in (33071, 10497):
-                with self.subTest(left=left, mode=mode), np.errstate(over='raise', invalid='raise'):
-                    self.geometry.samplers = [dict(wrapS=mode)]
-                    card = self.render()[10:88, 11:89]
-                    # Pixel centers span the 78 columns at odd multiples
-                    # of 1/156. All clamped samples are beyond the right edge.
-                    green = np.array([
-                        mode == 33071 or (int(left)*(156-i) + int(right)*i) % 156 >= 78
-                        for i in range(1, 156, 2)])
-                    self.assertTrue(np.all(card[:,green,1] > 200))
-                    self.assertTrue(np.all(card[:,~green,0] > 200))
-
-    def set_png(self,color,raster,width=2,height=1,interlace=0,*,depth=16,key=None):
-        import struct,zlib
-        from rig_models import TextureImage
-        def chunk(kind,data):
-            return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
-        header=struct.pack('>IIBBBBB',width,height,depth,color,0,0,interlace)
-        transparency=b'' if key is None else chunk(b'tRNS',struct.pack('>H',key))
-        data=(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+transparency+chunk(b'IDAT',zlib.compress(raster))
-              +chunk(b'IEND',b''))
-        self.geometry.images=[TextureImage('hi','image/png',data)]
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        self.geometry.meshes=[self.card('front',1,0)]
-
-    def test_grayscale_png_mask_reveals_backing_only_at_transparency_key(self):
-        # Each row contains the keyed sample followed by a different gray.
-        for depth,key,row in ((1,1,b'\x80'),(2,3,b'\xd0'),(2,1,b'\x70'),
-                              (4,15,b'\xf5'),(4,5,b'\x5f'),(8,85,b'\x55\xff')):
-            with self.subTest(depth=depth,key=key):
-                self.set_png(0,b'\0'+row,depth=depth,key=key)
-                self.geometry.materials[0]['alphaMode']='MASK'
-                self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
-                self.geometry.meshes.append(self.card('back',0,1))
-                hole,solid=self.render()[49,[30,70]]
-                self.assertEqual(hole.tolist(),[0,0,238,255])
-                self.assertEqual(len(set(solid[:3])),1)
-                self.assertEqual(solid[3],255)
-
-    def test_lookdev_grayscale_png_key_matches_expanded_texel(self):
-        from lookdev_textures import decode_texture
-        for depth,row in ((2,b'\x70'),(4,b'\x1f')):
-            with self.subTest(depth=depth):
-                self.set_png(0,b'\0'+row,depth=depth,key=1)
-                texture=decode_texture(self.geometry.images[0].data,role='base-color',encoding='srgb')
-                self.assertEqual(texture.pixels[0,:,3].tolist(),[0,1])
-
-    def test_png16_grayscale_and_blend(self):
-        self.set_png(0,b'\0'+np.array([32768,65535],'>u2').tobytes())
-        gray=self.render()[49,30]
-        self.assertTrue(115<gray[0]<125)
-        self.assertEqual(len(set(gray[:3])),1)
-        self.set_png(4,b'\0'+np.array([65535,255,65535,65280],'>u2').tobytes())
-        self.geometry.materials[0]['alphaMode']='BLEND'
-        self.assertEqual(self.render()[49,[30,70],3].tolist(),[1,254])
-
-    def test_png16_mask_preserves_low_bit(self):
-        red=np.array([[65535,0,0,65534],[65535,0,0,65535]],'>u2')
-        for interlace in (0,1):
-            with self.subTest(interlace=interlace):
-                # Adam7 puts these two pixels in separate passes.
-                self.set_png(6,b'\0'+red[0].tobytes()+bytes(interlace)+red[1].tobytes(),interlace=interlace)
-                self.geometry.materials[0].update(alphaMode='MASK',alphaCutoff=1)
-                self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
-                self.geometry.meshes.append(self.card('back',0,1))
-                image=self.render()
-                self.assertGreater(image[49,30,2],200)
-                self.assertGreater(image[49,70,0],200)
-
-    def test_texture_budget_is_independent_of_mesh_order(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_models import TextureImage
-        self.set_png(0,(b'\0'+b'\xff\xff'*1024)*1024,1024,1024)
-        data=BytesIO()
-        Image.new('RGBA',(2048,2048),(0,0,255,255)).save(data,format='PNG')
-        self.geometry.images.insert(0,TextureImage('blue','image/png',data.getvalue()))
-        self.geometry.textures=[dict(source=i) for i in range(2)]
-        self.geometry.materials=[dict(alphaMode='BLEND',pbrMetallicRoughness=dict(
-            baseColorTexture=dict(index=i),baseColorFactor=[1,1,1,.5])) for i in range(2)]
-        self.rig.manifest['limits']['memory_bytes']=184*1024**2
-        front=self.card('front',1,0);back=self.card('back',0,1)
-        frames=[]
-        for meshes in ([back,front],[front,back]):
-            self.geometry.meshes=meshes
-            frame=render_rig_preview(self.rig,width=256,height=256,camera='front',_allow_texture_fallback=True)
-            self.assertEqual(frame.info['texture_shading'],'base-color-texture')
-            self.assertNotIn('texture_fallback',frame.info)
-            frames.append(np.asarray(frame))
-        np.testing.assert_array_equal(*frames)
-
-    def test_png16_decoder_workspace_counts_toward_budget(self):
-        self.set_png(6,bytes(64*(1+64*8)),64,64)
-        self.rig.manifest['limits']['memory_bytes']=800000
-        with self.assertRaises(RigError) as error:
-            self.render()
-        self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
-
-    def test_compressed_png_text_counts_against_preview_allowance(self):
-        from io import BytesIO
-        from unittest.mock import patch
-        from PIL import Image, PngImagePlugin
-        from rig_models import TextureImage
-        from rig_render import PreviewMemoryError
-
-        self.geometry.materials = [dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        self.geometry.meshes = [self.card('card', 0, 0)]
-        self.rig.manifest['limits']['memory_bytes'] = 256*1024**2
-        original = self.geometry.images[0]
-        expected = self.render()
-        for international in (False, True):
-            with self.subTest(international=international):
-                metadata = PngImagePlugin.PngInfo()
-                note = 'a'*(768*1024)
-                for index in range(24):
-                    if international:
-                        metadata.add_itxt(f'note{index}', note + '🙂', lang='en', tkey='Note', zip=True)
-                    else:
-                        metadata.add_text(f'note{index}', note, zip=True)
-                encoded = BytesIO()
-                with Image.open(BytesIO(original.data)) as image:
-                    image.save(encoded, format='PNG', pnginfo=metadata)
-                data = encoded.getvalue()
-                self.assertLess(len(data), 64*1024)
-                self.geometry.images = [TextureImage('colors', 'image/png', data)]
-
-                with patch('PIL.Image.open', side_effect=AssertionError('texture opened before admission')):
-                    with self.assertRaises(PreviewMemoryError) as error:
-                        render_rig_preview(self.rig, width=100, height=100, memory_bytes=16*1024**2)
-                    self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_TEXTURE')
-                    fallback = render_rig_preview(self.rig, width=100, height=100, memory_bytes=16*1024**2,
-                                                  _allow_texture_fallback=True)
-                    self.assertEqual(fallback.info['texture_fallback'], 'memory-budget')
-                    self.assertEqual(fallback.info['texture_shading'], 'base-color-only')
-
-                np.testing.assert_array_equal(self.render(), expected)
-
-    def test_opposite_diagonals(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')
-                                 for color in ([1,0,0,.5],[0,0,1,.5])]
-        depths=np.array([-.5,0,.5,0])
-        a=self.card('a',depths,0)
-        for gap in (0,1e-12):
-            b=self.card('b',depths+gap,1)
-            b.triangles=np.array([[0,1,3],[1,2,3]])
-            for meshes in ([a,b],[b,a]):
-                with self.subTest(gap=gap,first=meshes[0].id):
-                    self.geometry.meshes=meshes
-                    image=self.render()
-                    pixels=image[image[:,:,3]>0]
-                    self.assertTrue(np.all(pixels[:,3]==191))
-                    self.assertTrue(np.all(pixels==pixels[0]))
-                    self.assertEqual(pixels[0,0]>pixels[0,2],gap==0)
-
-    def test_encoding_timeout(self):
-        self.assert_encoding_timeout(lambda target: render_rig_preview(self.rig,target,width=64,height=64,deadline=1))
-
-    def test_pose_sheet_encoding_timeout_preserves_destination(self):
-        self.rig.manifest['limits']['timeout_seconds']=1
-        self.assert_encoding_timeout(lambda target: render_pose_sheet(self.rig,target,cell=64))
-
-    def assert_encoding_timeout(self,render):
-        from PIL import Image
-        from unittest.mock import patch
-        self.geometry.materials=[{}]
-        self.geometry.meshes=[self.card('card',0,0)]
-        root=Path(self.temp.name)
-        target=root/'preview.png'
-        target.write_bytes(b'original')
-        save=Image.Image.save
-        with patch('rig_render.clock.monotonic',return_value=0) as now:
-            def slow_save(image,path,**kwargs):
-                save(image,path,**kwargs)
-                now.return_value=1
-            with patch.object(Image.Image,'save',slow_save), patch('rig_render.rig_signature',return_value='signature'), \
-                    self.assertRaises(RigError) as error:
-                render(target)
-        self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
-        self.assertEqual(target.read_bytes(),b'original')
-        self.assertEqual(list(root.iterdir()),[target])
-
-    def test_coincident_blends_keep_uniform_order(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')
-                                 for color in ([1,0,0,.5],[0,0,1,.5])]
-        for depths in (.5,[-.3,.2,.7,.2]):
-            a=self.card('a',depths,0)
-            b=self.card('b',depths,1)
-            a.triangles=np.array([[0,1,2]])
-            b.triangles=np.array([[1,2,0]])
-            for meshes in ([a,b],[b,a]):
-                with self.subTest(depths=depths,first=meshes[0].id):
-                    self.geometry.meshes=meshes
-                    image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',
-                                                        transparent=True,bounds=[[-1]*3,[1]*3]))
-                    pixel=image[55,55]
-                    self.assertGreater(pixel[0],pixel[2])
-                    self.assertGreater(pixel[2],0)
-                    self.assertEqual(pixel[3],191)
-                    self.assertTrue(np.all(image[image[:,:,3]>0]==pixel))
-
-    def test_mask_texture_holes_and_cutoff_equality(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1],baseColorTexture=dict(index=0)),alphaMode='MASK',alphaCutoff=1),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
-        image=self.render()
-        self.assertGreater(image[49,30,0],200);self.assertEqual(image[49,30,2],0)
-        self.assertGreater(image[49,70,2],200);self.assertEqual(image[49,70,0],0)
-        self.assertEqual(image[49,30,3],255)
-    def test_two_opaque_texels_and_single_decode_for_shared_image(self):
-        from PIL import Image
-        from io import BytesIO
-        from unittest.mock import patch
-        from rig_models import TextureImage
-        image=Image.new('RGBA',(2,1));image.putdata([(255,0,0,255),(0,255,0,255)])
-        data=BytesIO();image.save(data,format='PNG')
-        self.geometry.images=[TextureImage('colors','image/png',data.getvalue())]
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[.5,1,1,1],baseColorTexture=dict(index=0)))]
-        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,0)]
-        from rig_import import _verify_png_raster
-        from lookdev_textures import texture_rgba8
-        with patch('rig_import._verify_png_raster', wraps=_verify_png_raster) as verify, \
-                patch('lookdev_textures.texture_rgba8', wraps=texture_rgba8) as decoder:
-            pixels=self.render()
-            verify.assert_called_once()
-            decoder.assert_called_once()
-        self.assertTrue(160<pixels[49,30,0]<190);self.assertEqual(pixels[49,30,1],0)
-        self.assertGreater(pixels[49,70,1],200);self.assertEqual(pixels[49,70,0],0)
-
-    def test_jpeg_header_work_is_shared_within_each_preview(self):
-        from io import BytesIO
-        from PIL import Image
-        from unittest.mock import patch
-        from rig_load_limits import JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS, _native_frame_offset
-        from rig_models import TextureImage
-
-        # Each probe fits the per-image cap. Only the last hits the frame's
-        # aggregate cap, even after allowing for the other JPEG headers.
-        comment_count = 3 * JPEG_IMAGE_SEGMENTS // 4
-        comments = b'\xff\xfe\x00\x02' * comment_count
-        image_count = JPEG_LOAD_SEGMENTS // comment_count + 1
-        self.geometry.images = []
-        self.geometry.textures = []
-        self.geometry.materials = []
-        self.geometry.meshes = []
-        for index in range(image_count):
-            name = f'card-{index}'
-            encoded = BytesIO()
-            Image.new('RGB', (2 + index, 2), 'red').save(encoded, format='JPEG')
-            data = encoded.getvalue()
-            self.geometry.images.append(TextureImage(name, 'image/jpeg', data[:2] + comments + data[2:]))
-            self.geometry.textures.append(dict(source=index))
-            self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=index))))
-            self.geometry.meshes.append(self.card(name, index, index))
-
-        with patch('rig_load_limits._native_frame_offset', wraps=_native_frame_offset) as fallback:
-            for _ in range(2):
-                self.render()
-                fallback.assert_called_once()
-                self.assertIs(fallback.call_args.args[0], self.geometry.images[-1].data)
-                fallback.reset_mock()
-
-    def test_blend_composites_in_linear_light(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_models import TextureImage
-        data=BytesIO()
-        Image.new('RGBA',(1,1),(255,255,255,255)).save(data,format='PNG')
-        self.geometry.images=[TextureImage('white','image/png',data.getvalue())]
-        self.geometry.textures=[dict(source=0)]
-        intensity=.30+.70*3/np.sqrt(14)
-        def encode(linear):
-            return np.where(linear<=.0031308,12.92*linear,1.055*linear**(1/2.4)-.055)*255
-        for textured in (False,True):
-            with self.subTest(textured=textured):
-                pbr=dict(baseColorFactor=[1,1,1,.5])
-                if textured:pbr['baseColorTexture']=dict(index=0)
-                self.geometry.materials=[dict(pbrMetallicRoughness=pbr,alphaMode='BLEND'),
-                                         dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,0,1]))]
-                front=self.card('front',1,0);back=self.card('back',0,1)
-                for meshes in ([front,back],[back,front]):
-                    self.geometry.meshes=meshes
-                    pixel=self.render()[49,30]
-                    np.testing.assert_allclose(pixel[:3],encode(intensity*.5),atol=1)
-                    self.assertEqual(pixel[3],255)
-                # The gradient is specified in sRGB and must be decoded before mixing.
-                self.geometry.meshes=[front]
-                image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=False))
-                bg=np.array([17,26,39])+np.array([15,22,24])*49/99
-                bg=bg.astype(np.uint8)/255
-                linear_bg=np.where(bg<=.04045,bg/12.92,((bg+.055)/1.055)**2.4)
-                np.testing.assert_allclose(image[49,30,:3],encode(.5*intensity+.5*linear_bg),atol=1)
-                self.assertEqual(image[49,30,3],255)
-
-    def test_textured_blend_over_opaque_in_both_orders(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
-        front=self.card('front',1,0);back=self.card('back',0,1)
-        self.geometry.meshes=[front,back];first=self.render()
-        self.geometry.meshes=[back,front];second=self.render()
-        np.testing.assert_array_equal(first,second)
-        np.testing.assert_allclose(first[49,30,:3],[175,0,175],atol=1)
-        self.assertEqual(first[49,30,3],255)
-        self.assertEqual(first[49,70,0],0);self.assertGreater(first[49,70,2],200)
-    def test_blend_depth_order_and_transparent_background(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,.5]),alphaMode='BLEND')]
-        front=self.card('front',1,0);back=self.card('back',0,1)
-        self.geometry.meshes=[front,back]; first=self.render()
-        self.geometry.meshes=[back,front]; second=self.render()
-        np.testing.assert_array_equal(first,second)
-        pixel=first[45,45]
-        np.testing.assert_allclose(pixel[:3],[199,0,145],atol=1)
-        self.assertEqual(pixel[3],191)
-
-    def test_pose_sheet_shares_deadline_across_cells(self):
-        from lookdev_textures import texture_rgba8
-        from unittest.mock import patch
-        self.rig.clips['second']={'duration':1}
-        self.rig.manifest['limits']['timeout_seconds']=1
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='BLEND')]
-        self.geometry.meshes=[self.card('front',0,0)]
-        target=Path(self.temp.name)/'sheet.png'
-        with patch('rig_render.clock.monotonic',return_value=0) as now:
-            def animate(*args):
-                now.return_value+=.7
-                return {'pose':{}}
-            with patch('rig_render.evaluate_animation',animate), patch('lookdev_textures.texture_rgba8',wraps=texture_rgba8) as decode, \
-                    patch('rig_render.rig_signature',return_value='signature'), self.assertRaises(RigError) as error:
-                render_pose_sheet(self.rig,target,cell=64)
-        self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
-        self.assertEqual(decode.call_count,1)
-        self.assertFalse(target.exists())
-
-    def test_pose_sheet_checks_memory_before_allocation(self):
-        from unittest.mock import patch
-        self.geometry.materials=[{}]
-        self.geometry.meshes=[self.card('front',0,0)]
-        self.rig.manifest['limits']['memory_bytes']=140000
-        with patch('rig_render.Image.new',side_effect=AssertionError('sheet allocated')), self.assertRaises(RigError) as error:
-            render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
-        self.assertEqual(error.exception.report['code'],'RIG_RENDER_BUDGET')
-
-    def test_pose_sheet_reserves_rgb_storage_during_texture_decode(self):
-        from io import BytesIO
-        from PIL import Image
-        from rig_models import TextureImage
-        from unittest.mock import patch
-        data=BytesIO()
-        Image.new('RGBA',(128,128),'red').save(data,format='PNG')
-        self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        self.geometry.meshes=[self.card('front',0,0)]
-        # 128 KiB frame + 512 KiB verification fit alone. The 192x190 RGB sheet
-        # needs another 142.5 KiB in Pillow's four-byte pixel storage.
-        with self.assertRaises(RigError) as refused:
-            render_rig_preview(self.rig,width=64,height=64,memory_bytes=512*1024)
-        self.assertEqual(refused.exception.report['code'],'RIG_LIMIT_TEXTURE')
-        self.rig.manifest['limits']['memory_bytes']=768*1024
-        frame=render_rig_preview(self.rig,width=64,height=64)
-        self.assertEqual(frame.info['texture_shading'],'base-color-texture')
-        frame.close()
-        target=Path(self.temp.name)/'sheet.png'
-        with patch('rig_render.rig_signature',return_value='signature'), self.assertRaises(RigError) as error:
-            render_pose_sheet(self.rig,target,cell=64)
-        self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
-        self.assertFalse(target.exists())
-
-    def test_pose_sheet_closes_each_cell_before_rendering_another(self):
-        from PIL import Image
-        from unittest.mock import patch
-        self.rig.clips['second']={'duration':1}
-        pictures=[]
-        def render(*args,**kwargs):
-            if pictures:
-                with self.assertRaises(ValueError):
-                    pictures[-1].getpixel((0,0))
-            pictures.append(Image.new('RGBA',(64,64),'red'))
-            return pictures[-1]
-        with patch('rig_render.render_rig_preview',render), patch('rig_render.rig_signature',return_value='signature'):
-            render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
-        self.assertEqual(len(pictures),2)
-        with self.assertRaises(ValueError):
-            pictures[-1].getpixel((0,0))
-
-    def test_pose_sheet_reports_textured_and_untextured(self):
-        from unittest.mock import patch
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        self.geometry.meshes=[self.card('front',0,0)]
-        with patch('rig_render.rig_signature',return_value='signature'):
-            report=render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
-            self.assertEqual(report['texture_shading'],'base-color-texture')
-            self.geometry.materials[0]={}
-            report=render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
-            self.assertEqual(report['texture_shading'],'base-color-only')
-
-    def test_tilted_blend_quad_has_no_diagonal_seam(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND')]
-        card=self.card('card',0,0);card.positions[:,2]=[-1,1,1,-1]
-        self.geometry.meshes=[card]
-        image=self.render()
-        self.assertTrue(np.all(image[15:83,16:84,3]==128))
-
-    def test_equal_depth_blends_keep_both_layers_in_either_order(self):
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
-                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,.5]),alphaMode='BLEND')]
-        a=self.card('a',0,0);b=self.card('b',0,1)
-        self.geometry.meshes=[a,b];first=self.render()
-        self.geometry.meshes=[b,a];second=self.render()
-        np.testing.assert_array_equal(first,second)
-        self.assertEqual(first[49,40,3],191)
-        self.assertGreater(first[49,40,0],0);self.assertGreater(first[49,40,2],0)
-
-    def test_tight_memory_budget_tiles_textured_opaque_and_blend(self):
-        for mode,frame_bytes in (('OPAQUE',64*64*32),('MASK',64*64*32),('BLEND',64*64*256)):
+    def test_frame_triangle_budget_fails_before_raster_allocations(self):
+        for mode in ('BLEND','MASK','OPAQUE'):
             with self.subTest(mode=mode):
-                self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode=mode)]
-                self.geometry.meshes=[self.card('card',0,0)]
-                self.rig.manifest['limits']['memory_bytes']=10000000
-                expected=np.asarray(render_rig_preview(self.rig,width=64,height=64,camera='front',transparent=True))
-                self.rig.manifest['limits']['memory_bytes']=frame_bytes+50000
-                actual=np.asarray(render_rig_preview(self.rig,width=64,height=64,camera='front',transparent=True))
-                np.testing.assert_array_equal(actual,expected)
-                self.rig.manifest['limits']['memory_bytes']=frame_bytes
-                with self.assertRaises(RigError) as error:
-                    render_rig_preview(self.rig,width=64,height=64,camera='front')
-                self.assertEqual(error.exception.report['code'],'RIG_RENDER_BUDGET')
+                image=texture([(*RED[:3],128)])
+                material=dict(alphaMode=mode)
+                rig=card_rig((0,image,material),(.1,image,material))
+                rig.manifest.update(id='cards',source=self.rig.manifest['source'])
+                rig.manifest['limits']['memory_bytes']=64*1024**2
+                pose=neutral_pose(rig.skeleton)
+                rig.clips['static']=clip_from_poses(rig,'static',[0.,1.],[pose,pose])
+                with patch.object(rig_render.np,'mgrid') as grid:
+                    grid.__getitem__.side_effect=AssertionError('Raster grid was allocated before budget admission.')
+                    with self.assertRaisesRegex(RigError,'Triangle rasterization') as caught:
+                        render_frame_sequence(rig,Path(self.temp.name)/str(mode),clip='static',fps=1,
+                                              width=2048,height=2048,camera='front')
+                self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+                grid.__getitem__.assert_not_called()
 
-    def test_deadline_expires_during_preview_and_sequence(self):
-        from unittest.mock import patch
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND')]
-        self.geometry.meshes=[self.card('card',0,0)]
-        self.rig.manifest['limits'].update(timeout_seconds=1,fps=10)
-        self.rig.manifest['source']={'sha256':'a'*64,'fixture':True}
-        def ticks():
-            for i in range(10000):yield i*.1
-        for sequence in (False,True):
-            with self.subTest(sequence=sequence), patch('rig_render.clock.monotonic',side_effect=ticks()), patch('rig_render.rig_signature',return_value='signature'):
-                with self.assertRaises(RigError) as error:
-                    if sequence:
-                        render_frame_sequence(self.rig,Path(self.temp.name)/'timed',clip='neutral',fps=1,width=64,height=64)
-                    else:render_rig_preview(self.rig,width=64,height=64)
-                self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
+    def test_flat_vertex_encoding_stays_within_caller_budget(self):
+        rig=card_rig((0,None,{}))
+        mesh=rig.geometry.meshes[0]
+        copies=112500
+        mesh.positions=np.tile(mesh.positions,(copies,1))
+        mesh.triangles=np.arange(len(mesh.positions),dtype=np.int32).reshape(-1,3)
+        skin=rig.weights[mesh.id]
+        skin.indices=np.tile(skin.indices,(copies,1))
+        skin.weights=np.tile(skin.weights,(copies,1))
+        limit=64*1024**2
+        # Stop at the first triangle to measure the vertex pass in isolation.
+        class RasterStarted(Exception):pass
+        with patch.object(rig_render,'_draw_flat',side_effect=RasterStarted):
+            tracemalloc.start()
+            try:
+                with self.assertRaises(RasterStarted):
+                    render_rig_preview(rig,width=64,height=64,memory_bytes=limit)
+                _,peak=tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak,limit)
 
-    def test_texture_shading_reaches_scene_and_continuity_reports(self):
-        from unittest.mock import patch
-        from continuity_capability_owners import RigOwner
-        from scene3d_import import _preview
-        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
-        self.geometry.meshes=[self.card('card',0,0)]
-        self.rig.manifest['limits']['memory_bytes']=30000000
-        self.rig.skeleton={'bones':[]};self.rig.weights={'card':object()}
-        self.rig.manifest.update(skeleton={'bones':[]},source={'sha256':'a'*64,'fixture':True})
-        def deformation(rig,pose=None,normals=True):
-            return {m.id:dict(positions=m.positions,normals=np.tile([0.,0.,1.],(len(m.positions),1))) for m in rig.geometry.meshes}
-        owner=object.__new__(RigOwner);owner._rig=self.rig;owner._capability='visual-reference';owner._bound={}
-        self.rig.resource_usage={'estimated_memory_bytes':0}
-        owner._native_limits=lambda retained: dict(memory_bytes=30000000-retained)
-        with patch('rig_skinning.evaluate_deformation',deformation), patch('rig_models.rig_signature',return_value='signature'), patch.object(RigOwner,'_emit',return_value={}):
-            with self.subTest(consumer='scene'):
-                report=_preview(self.rig,Path(self.temp.name)/'scene.png')
-                self.assertEqual(report['textures'],'base-color-texture')
-            with self.subTest(consumer='continuity'):
-                result=owner._execute()
-                self.assertEqual(result['measurements']['texture_shading'],'base-color-texture')
+    def test_flat_preview_tiles_match_full_triangle_rasterization(self):
+        rig=card_rig((0,None,{}))
+        # At 512px a whole triangle exceeds 21 MiB with the live buffers.
+        # The 64px case has space for only 32 pixels, less than a whole row.
+        for size,limit in ((512,21*1024**2),(64,64*64*8+4*144+32*128)):
+            with self.subTest(size=size):
+                options=dict(width=size,height=size,camera='front',transparent=True)
+                rig.manifest['limits']['memory_bytes']=DEFAULT_LIMITS['memory_bytes']
+                expected=render_rig_preview(rig,**options).tobytes()
+                rig.manifest['limits']['memory_bytes']=limit
+                pixel_limit=(limit-size*size*8-4*144)//128
+                mgrid=np.mgrid
+
+                def checked_grid(window):
+                    rows,columns=window
+                    pixels=(rows.stop-rows.start)*(columns.stop-columns.start)
+                    self.assertLessEqual(pixels,pixel_limit)
+                    return mgrid[window]
+
+                with patch.object(rig_render.np,'mgrid') as grid:
+                    grid.__getitem__.side_effect=checked_grid
+                    actual=render_rig_preview(rig,**options)
+                self.assertEqual(actual.tobytes(),expected)

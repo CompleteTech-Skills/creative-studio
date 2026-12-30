@@ -80,6 +80,8 @@ def select_worker(workers, width, height, samples, has_transmission_or_gi, *,
     if not candidates:
         if strict:
             return Selection(None, f'No available {strict.upper()} worker; add or free one for the strict device request.')
+        if allow_cross_device:
+            return Selection(None, 'No available authorized CPU or GPU worker. Add or free one.')
         return Selection(None, f'No available authorized {preferred_device.upper()} worker; add or free one, or explicitly permit cross-device routing.')
 
     heavy = has_transmission_or_gi and (max(width, height) >= 1024 or samples >= 64)

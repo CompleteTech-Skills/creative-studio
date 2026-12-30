@@ -37,7 +37,10 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Add shadows, rim light and glow to transparent art. | Works | `vfx2d_compositor.py` | [Compositing](../references/vfx2d-compositor.md) |
 | Squash, stretch and bend a sprite with area correction and ground-contact measurements. | Works | `vfx2d_squash.py` | [Squash and stretch](../references/vfx2d-squash.md) |
 | Build 16- or 47-tile atlases and 2:1 isometric packs, check seams and write Tiled and Godot metadata. | Works | `sprite2d_isotiles.py` | [Tiles](../references/sprite2d-isotiles.md) |
-| Describe cubic Bézier puppets on SVG group bones, Lottie profiles and nine-slice packs. No binding, morphing, drawing or export. | Contract only | `vector_rig2d.py validate --file FILE` | [Vector rigs](../references/vector-rig2d-contracts.md) |
+| Describe cubic Bézier puppets on SVG group bones, Lottie profiles and nine-slice packs. No path morphing or Lottie export. | Contract only | `vector_rig2d.py validate --file FILE` | [Vector rigs](../references/vector-rig2d-contracts.md) |
+| Bind supported SVG artwork and evaluate cubic outlines at an explicit bone pose. | Works | `vector_rig2d_bind.bind_svg` and `evaluate_outlines` | [SVG binding](../references/vector-rig2d-contracts.md#binding-svg-artwork) |
+| Bake a vector puppet at multiple resolutions (rest pose only). | Works | `vector_rig2d.py bake-multidpi --rig RIG.json --scales 1,2,4 --destination DIR` | [Multi-DPI baking](../references/vector-rig2d-contracts.md#rest-pose-multi-dpi-baking) |
+| Pack a PNG or SVG frame with fixed corners and detected or explicit margins. | Works | `vector_rig2d.py pack-nineslice --input FRAME.png --destination NEW_DIR` | [Nine-slice packing](../references/vector-rig2d-contracts.md#packing-a-nine-slice-frame) |
 | Validate bone and shape key tracks for a 2D vector puppet. | Contract only | `vector_clip2d.py validate --file CLIP.json [--rig RIG.json]` | [Vector puppet clips](../references/vector-clip2d-contracts.md) |
 
 ## Decomposition
@@ -87,12 +90,15 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Build Blender shaders and evaluate animated material and light parameters. | Works | `lookdev_blender`, `lookdev_tracks` | [Shaders](../references/lookdev-blender.md), [parameters](../references/lookdev-contracts.md) |
 | Process textures and UVs and generate seeded hair-card maps. | Works | `lookdev_textures`, `groom_textures.py` | [Texture operations](../references/lookdev-textures.md) |
 | Size and power studio lights from subject bounds. | Works | `lookdev_gaffer_presets` | [Lights](../references/lookdev-gaffer.md) |
+| Rotate scene-linear equirectangular HDR images and adjust their exposure in memory. | Works | `lookdev_hdri_gen.transform` | [HDRI yaw and exposure](../references/lookdev-hdri.md#python) |
 | Apply style recipes and grade colors with 3D lookup tables. | Works | `lookdev_styles`, `lookdev_cube_lut` | [Styles](../references/lookdev-styles.md), [LUTs](../references/lookdev-cube-lut.md) |
 | Compute perspective and orthographic projections and translate optics to Blender. | Works | `camera3d_math`, `camera3d_blender` | [Optics](../references/camera3d-optics.md) |
 | Describe camera paths and constraints. | Contract only | `camera3d_contracts` | [Cameras](../references/camera3d-contracts.md) |
+| Validate Camera3D stereo rigs, cubemaps, VR180 and 360 panoramas without rendering. | Contract only | `camera3d_stereo.py validate --file FILE` | [Stereo and 360 panorama contracts](../references/camera3d-stereo-contracts.md) |
 | Describe cinematic effect stacks, immutable references and allowed operations without executing effects. | Contract only | `cinematics3d_contracts.py --validate FILE` | [Effects](../references/cinematics3d-contracts.md) |
 | Validate Render3D requests and freeze rig or Scene3D dependencies with project, scene, shot and camera IDs. | Works | `render3d.py snapshot-rig`, `snapshot-scene` | [Snapshots](../references/render3d-contracts.md) |
 | Independently verify supplied PNG or EXR outputs. | Works | `render3d_verify` | [Verification](../references/render3d-verification.md) |
+| Compare supplied RGBA arrays across explicitly tagged CPU and GPU devices with RMSE, SSIM and silhouette admission thresholds; synthetic comparisons do not prove real GPU rendering. | Works | `render3d_determinism` | [Verification](../references/render3d-verification.md) |
 | Edit a complete 3D scene interactively. | Planned | None | [Scene scope](../references/scene3d-service.md) |
 | Author a full animation timeline. | Planned | None | [Animation scope](../references/3d-animation-contracts.md) |
 | Render a production cinematic from a 3D scene through final silent delivery. | Planned | None | [Render scope](../references/render3d-contracts.md) |
@@ -138,6 +144,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | --- | --- | --- | --- |
 | Check flat pattern panels, seams, tacks and cloth materials; mesh bounded simple panels through a Python API. Internal cutouts, darts and tacks are not meshed; no sewing or draping. | Works | `cloth_pattern.py validate --file FILE`, `cloth_pattern_mesh.mesh_pattern` (Python API) | [Patterns](../references/cloth-pattern-contracts.md) |
 | Check lettering on lines or curves, beveled letters and engraved, raised or cut-out signs. No glyphs, meshes or plates produced. | Contract only | `typography.py validate --file FILE` | [Typography](../references/typography-contracts.md) |
+| Validate surface materials, a box-shaped room and its impulse response. Predict decay time. No reverb is generated and silent video stays silent. | Contract only | `acoustic.py validate --file FILE` | [Room acoustics](../references/acoustic-contracts.md) |
 | Import type 0 and type 1 Standard MIDI files as sequence records with conversion notices. | Works | `midi_smf.read_smf(path)` | [MIDI import](../references/midi-contracts.md#from-and-to-a-midi-file) |
 | Check linked sequences, synth patches and score arrangements. No audio synthesis. | Contract only | `midi_seq.py validate --file FILE` | [Music](../references/midi-contracts.md) |
 | Validate 3D editor projects, sessions and runtime state. | Contract only | `editor3d_contracts.py`, `editor3d_adapters.py` | [3D conventions](../references/3d-foundations.md), [editor design](scene-editor/architecture.md) |

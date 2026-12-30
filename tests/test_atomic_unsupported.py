@@ -117,7 +117,7 @@ class UnsupportedRenameTests(unittest.TestCase):
             source.write_bytes(b'payload')
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                for error in (errno.EINVAL, errno.EOPNOTSUPP):
+                for error in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
                     for relative in (False, True):
                         with self.subTest(error=error, relative=relative):
                             library = mock.Mock(renameat2=FailedOperation(error))
@@ -129,11 +129,13 @@ class UnsupportedRenameTests(unittest.TestCase):
                                         atomic._rename_no_replace(source, root / 'destination')
                             self.assertEqual(caught.exception.errno, errno.ENOTSUP)
                             message = caught.exception.strerror
+                            self.assertIn("This drive can't publish without the risk of replacing something", message)
+                            self.assertIn('choose a folder on another drive', message)
                             if error == errno.EINVAL:
-                                self.assertIn('system or drive may lack support', message)
-                                self.assertIn('another drive only if', message)
+                                self.assertIn('if your system supports', message)
+                            elif error == errno.ENOSYS:
+                                self.assertIn('unavailable on this system', message)
                             else:
-                                self.assertIn('choose a folder on another drive', message)
                                 self.assertNotIn('system', message)
                             self.assertEqual(source.read_bytes(), b'payload')
                             self.assertFalse((root / 'destination').exists())
@@ -173,13 +175,10 @@ class UnsupportedRenameTests(unittest.TestCase):
         if os.name == 'nt':
             return
         from types import SimpleNamespace
-        for platform, library in (
-                ('linux', SimpleNamespace()),
-                ('darwin', SimpleNamespace()),
-                ('linux', SimpleNamespace(renameat2=FailedOperation(errno.ENOSYS)))):
-            with self.subTest(platform=platform, library=library):
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform=platform):
                 with mock.patch.object(atomic.sys, 'platform', platform), \
-                     mock.patch.object(atomic.ctypes, 'CDLL', return_value=library):
+                     mock.patch.object(atomic.ctypes, 'CDLL', return_value=SimpleNamespace()):
                     with self.assertRaises(OSError) as caught:
                         atomic._rename_no_replace('source', 'destination')
                 self.assertEqual(caught.exception.errno, errno.ENOTSUP)

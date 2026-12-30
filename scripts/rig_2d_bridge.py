@@ -19,7 +19,7 @@ from PIL import Image
 from asset_contracts import MAX_SOURCE_PIXELS, MAX_SOURCE_BYTES, hash_object
 from atomic_publish import _rename_no_replace, _validate_publication_path
 from profile_spec import validate_profile
-from rig_errors import MAX_JSON_BYTES, RigError, atomic_json, decode_json, job_lock, normalize_root, open_payload, require, sha256
+from rig_errors import MAX_JSON_BYTES, atomic_json, decode_json, job_lock, normalize_root, open_payload, require, sha256
 from rig_models import load_rig, rig_signature
 
 MAX_TRIANGLE_SAMPLES=1_000_000
@@ -27,7 +27,7 @@ MAX_VERTEX_SAMPLES=2_000_000
 
 RENDERER = {
     'name': 'native-cpu-triangle-z-buffer',
-    'materials': 'linear baseColorFactor with nearest embedded base-color texture sampling on TEXCOORD_0 when supported, converted to sRGB',
+    'materials': 'baseColorFactor with optional baseColorTexture (OPAQUE, MASK or BLEND), sampled on TEXCOORD_0 or a selected TEXCOORD_n with nearest or bilinear filtering, shaded in linear light and converted to sRGB',
     'lighting': 'fixed ambient 0.30 plus diffuse 0.70 from normalized [-1,2,3]',
     'transparent': True,
     'review_status': 'pending',
@@ -95,8 +95,7 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                   camera='three-quarter', width=256, height=256, start_time='0'):
     """Render source PNGs only; this never approves or packages 2D artwork."""
     from rig_animation import evaluate_animation
-    from rig_render import render_rig_preview
-    from rig_skinning import evaluate_deformation
+    from rig_render import _frame_bounds, _prepare_surfaces, render_rig_preview
 
     rig=load_rig(rig_root)
     signature=rig_signature(rig.manifest)
@@ -122,29 +121,28 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
     _validate_publication_path(destination)
     require(not destination.exists() and not destination.is_symlink(), 'RIG_BRIDGE_EXISTS',
             'Use a new bridge destination; existing artifacts are preserved.')
+    deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
+    def check_deadline(message='Bridge rendering exceeded its deadline.'):
+        require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT',message)
+    surfaces=_prepare_surfaces(rig,width,height,check_deadline=check_deadline)
+    check_deadline()
     destination.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.rig-2d-',dir=destination.parent) as temporary:
         stage=Path(temporary)/'bridge';stage.mkdir()
         lower=np.full(3,np.inf);upper=np.full(3,-np.inf)
-        deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
         for time,_ in samples:
-            require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge evaluation exceeded its deadline.')
+            check_deadline('Bridge evaluation exceeded its deadline.')
             pose=evaluate_animation(rig,clip,float(time))['pose']
-            for value in evaluate_deformation(rig,pose).values():
-                lower=np.minimum(lower,value['positions'].min(axis=0));upper=np.maximum(upper,value['positions'].max(axis=0))
+            lower,upper=_frame_bounds(rig,pose,lower,upper)
         bounds=[lower.tolist(),upper.tolist()];frames=[]
         for index,(time,duration) in enumerate(samples):
-            require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
+            check_deadline()
             name=f'frame-{index:04d}.png';path=stage/name
-            try:
-                render_rig_preview(rig,path,clip=clip,time=float(time),width=width,height=height,
-                                   camera=camera,transparent=True,bounds=bounds,deadline=deadline)
-            except RigError as exc:
-                if exc.report['code']!='RIG_RENDER_TIMEOUT':
-                    raise
-                raise RigError('RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.') from exc
-            require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
+            render_rig_preview(rig,path,clip=clip,time=float(time),width=width,height=height,
+                               camera=camera,transparent=True,bounds=bounds,surfaces=surfaces)
+            check_deadline()
             frames.append(dict(path=name,sha256=sha256(path),time=[time.numerator,time.denominator],duration_ms=duration))
+        del surfaces
         atomic_json(stage/'profile.json',definition)
         atomic_json(stage/'rig.json',rig.manifest)
         atomic_json(stage/'clip.json',rig.clips[clip])
@@ -152,12 +150,14 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                         files=[frame['path'] for frame in frames],fixture=rig.manifest['source']['fixture'],
                         origin='Derived native 3D frames; source rig '+signature+'; visual review required.')
         atomic_json(stage/'source.json',descriptor)
+        renderer=_renderer()
+        check_deadline()
         result=dict(schema_version=1,kind='hatch-rig-2d-bridge',job=job,clip=clip,
                     rig_sha256=signature,source_sha256=rig.manifest['source']['sha256'],
                     clip_sha256=sha256(stage/'clip.json'),rig_file_sha256=sha256(stage/'rig.json'),
                     profile_sha256=profile_hash,profile_file_sha256=sha256(stage/'profile.json'),
                     descriptor_sha256=sha256(stage/'source.json'),fixture=rig.manifest['source']['fixture'],
-                    camera=camera,width=width,height=height,bounds=bounds,frames=frames,renderer=_renderer(),
+                    camera=camera,width=width,height=height,bounds=bounds,frames=frames,renderer=renderer,
                     coordinate_system=rig.manifest['coordinate_system'],time_unit='second-rational/duration-millisecond',
                     visual_review='pending')
         atomic_json(stage/'bridge.json',result)
@@ -165,7 +165,6 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                 _capture(profile.parent,profile.name,MAX_JSON_BYTES)[1]==profile_hash,
                 'RIG_BRIDGE_STALE', 'Rig or profile changed while rendering; staged output was discarded.')
         digest=sha256(stage/'bridge.json')
-        require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
         _rename_no_replace(stage,destination)
     return dict(path=str(destination),sha256=digest,manifest=result)
 

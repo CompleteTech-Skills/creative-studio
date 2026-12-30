@@ -6,11 +6,10 @@ import argparse
 import importlib.util
 import json
 import os
-from pathlib import Path
-import stat
 import sys
 
-from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload
+from rig_errors import MAX_JSON_BYTES, RigError, open_payload
+from _vector2d_shared import decode_document
 from vector_clip2d_contracts import (CLIP, EASING_MODES, LIMITS, PROPERTIES, VERSION, file_references,
                                      validate_against_rig, validate_contract)
 
@@ -24,32 +23,15 @@ def capabilities():
 
 
 def _read(path, option):
-    reason = f'Give {option} the path of a regular file, not a folder or a symbolic link.'
-    try:
-        # Check the original spelling before Path drops trailing separators or a final dot.
-        info = os.lstat(path)
-        path = Path(path)
-        folder = Path(os.path.realpath(path.parent, strict=True))
-        if stat.S_ISREG(info.st_mode) and folder.is_dir():
-            with open_payload(folder, path.name) as (stream, _):
-                return stream.read(MAX_JSON_BYTES + 1)
-    except (OSError, RuntimeError, ValueError) as exc:  # RigError is a ValueError.
-        failure = exc if isinstance(exc, OSError) else exc.__cause__
-        if isinstance(failure, OSError) and failure.strerror:
-            reason = f'{option}: {failure.strerror}'
-    # The messages caught above can repeat a local path, so they are not passed on.
-    raise RigError('VECTOR_CLIP2D_FILE', 'Cannot read the document. ' + reason, stage='vector-clip2d')
+    from _vector2d_shared import read_bytes
+    return read_bytes(path, stage='vector-clip2d', code='VECTOR_CLIP2D_FILE', option=option,
+                      max_bytes=MAX_JSON_BYTES, os_module=os, open_payload_fn=open_payload)
 
 
 def _decode(path, option):
-    # decode_json rejects anything over the shared limit, duplicate keys and numbers that are not finite.
-    payload = _read(path, option)
-    try:
-        return decode_json(payload)
-    except RigError as exc:
-        code = exc.report['code']
-        message = 'A JSON object repeats a key.' if code == 'RIG_JSON_DUPLICATE' else exc.report['message']
-        raise RigError(code, f'{option}: {message}', stage='vector-clip2d') from exc
+    return decode_document(path, stage='vector-clip2d', file_code='VECTOR_CLIP2D_FILE',
+                           option=option, redact_duplicate=True, max_bytes=MAX_JSON_BYTES,
+                           os_module=os, open_payload_fn=open_payload)
 
 
 def validate_file(path, rig=None):

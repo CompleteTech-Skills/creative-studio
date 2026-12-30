@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import weakref
 
 import numpy as np
 from PIL import Image
@@ -169,6 +170,93 @@ class Rig2DBridgeTests(unittest.TestCase):
         self.assertEqual(restored_job['import_receipt']['rig_2d_bridge'],job['import_receipt']['rig_2d_bridge'])
         with Image.open(restored/restored_job['output_path']) as image:
             np.testing.assert_array_equal(np.asarray(image),np.concatenate(frames,axis=1))
+
+    def test_textured_bridge_preserves_materials_in_import_receipt(self):
+        from test_rig_render import card_rig, texture
+        card=card_rig((0,texture([(255,0,0,128)]),dict(alphaMode='BLEND')))
+        with patch('rig_test_helpers.test_geometry',return_value=card.geometry):
+            self.rig=fixture(self.home,name='textured')
+        result=self.render('textured-base',job='base')
+        info=result['manifest']
+        with Image.open(Path(result['path'])/info['frames'][0]['path']) as image:
+            self.assertTrue(np.any(np.asarray(image)[:,:,3]==128))
+        self.assertIn('baseColorTexture',info['renderer']['materials'])
+        bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],
+                             note='Synthetic textured card for lineage testing.')
+        job=hatch.job_for(hatch.manifest(self.run),'base')
+        self.assertEqual(job['import_receipt']['rig_2d_bridge']['manifest']['renderer'],info['renderer'])
+
+    def test_textured_multi_frame_bridge_decodes_textures_once(self):
+        import rig_render
+        from test_rig_render import card_rig, texture
+        card=card_rig((0,texture([(255,0,0,128)]),dict(alphaMode='BLEND')))
+        with patch('rig_test_helpers.test_geometry',return_value=card.geometry):
+            self.rig=fixture(self.home,name='textured')
+        with patch.object(rig_render,'_decode_rgba',wraps=rig_render._decode_rgba) as decode:
+            result=self.render('textured-jump',job='jump')
+        self.assertEqual(decode.call_count,1)
+        info=result['manifest']
+        self.assertEqual(len(info['frames']),3)
+        for frame in info['frames']:
+            with Image.open(Path(result['path'])/frame['path']) as image:
+                self.assertTrue(np.any(np.asarray(image)[:,:,3]==128))
+        bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+
+    def test_textured_bridge_deadline_includes_texture_decoding(self):
+        import rig_render
+        from test_rig_render import BLUE, GREEN, RED, card_rig, texture
+        original_decode=rig_render._decode_rgba
+        for case,colors,step,expected_decodes in (
+            ('between-images',(RED,GREEN,BLUE),.6,2),
+            ('after-last-image',(RED,),2.,1),
+        ):
+            with self.subTest(case=case):
+                card=card_rig(*[(i*.1,texture([color]),{}) for i,color in enumerate(colors)])
+                with patch('rig_test_helpers.test_geometry',return_value=card.geometry):
+                    self.rig=fixture(self.home,name=f'timeout-{case}')
+                self.rig.manifest['limits']['timeout_seconds']=1
+                hatch.atomic(self.rig.root/'rig.json',self.rig.manifest)
+                now=[0.]
+                def slow_decode(data,size):
+                    result=original_decode(data,size)
+                    now[0]+=step
+                    return result
+                output=self.home/f'bridge-timeout-{case}'
+                with patch.object(bridge.clock,'monotonic',side_effect=lambda:now[0]), \
+                        patch.object(rig_render,'_decode_rgba',side_effect=slow_decode) as decode, \
+                        patch.object(rig_render,'_frame_bounds',side_effect=AssertionError('bounds ran after timeout')):
+                    with self.assertRaises(RigError) as caught:
+                        bridge.render_bridge(self.rig.root,output,profile=self.profile,job='base',clip='bend',
+                                             expected_rig_sha256=rig_signature(self.rig.manifest),width=64,height=64)
+                self.assertEqual(caught.exception.report['code'],'RIG_BRIDGE_TIMEOUT')
+                self.assertEqual(decode.call_count,expected_decodes)
+                self.assertFalse(output.exists())
+                self.assertFalse(list(self.home.glob('.rig-2d-*')))
+
+    def test_bridge_releases_bounds_positions_before_next_deformation(self):
+        import rig_render
+        import rig_skinning
+        class TrackedArray(np.ndarray):
+            pass
+        original=rig_skinning.evaluate_deformation
+        pending=[];calls=0
+        def tracked(rig,pose=None,*,normals=False):
+            nonlocal calls
+            calls+=1
+            self.assertTrue(all(ref() is None for ref in pending),
+                            'Previous bounds positions remained alive during next deformation.')
+            pending.clear()
+            result=original(rig,pose,normals=normals)
+            if not normals:
+                for record in result.values():
+                    positions=record['positions'].view(TrackedArray)
+                    record['positions']=positions
+                    pending.append(weakref.ref(positions))
+            return result
+        with patch.object(rig_skinning,'evaluate_deformation',side_effect=tracked), \
+                patch.object(rig_render,'evaluate_deformation',side_effect=tracked):
+            result=self.render('bounds-release',job='jump')
+        self.assertEqual(calls,2*len(result['manifest']['frames']))
 
     def test_state_import_requires_existing_base_review(self):
         result=self.render('unreviewed-state');before=(self.run/'imagegen-jobs.json').read_bytes()
