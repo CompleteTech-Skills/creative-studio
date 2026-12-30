@@ -23,6 +23,7 @@ class KerfNestingTests(unittest.TestCase):
             [{'id': 'plate', 'outer': rect(0, 0, 10, 8),
               'holes': [rect(2, 2, 4, 3)]}],
             20, 20, kerf=0.4)
+        self.assertAlmostEqual(result['material_utilization_pct'], 17.0)
         placement = result['placements'][0]
         ox1, oy1, ox2, oy2 = bounds(placement['polygon'])
         hx1, hy1, hx2, hy2 = bounds(placement['holes'][0])

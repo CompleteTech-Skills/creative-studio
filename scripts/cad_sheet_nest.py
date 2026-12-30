@@ -405,8 +405,11 @@ def nest_kerf(parts, sheet_width, sheet_height, kerf, rotations=(0,), margin=0):
     ``holes`` (a list of nominal interior rings). Outer cut centerlines move
     outward and hole centerlines inward by half the nonnegative kerf. Holes
     receive the exact same rotation and translation as their outer ring and
-    are returned in each placement's ``holes`` field. Use :func:`nest` for
-    polygons that have already been compensated.
+    are returned in each placement's ``holes`` field. The returned
+    ``material_utilization_pct`` measures nominal solid area (outer area minus
+    hole areas) divided by the full area of the sheets used; kerf allowance is
+    not counted as material. Use :func:`nest` for polygons that have already
+    been compensated.
     """
     try:
         kerf = _geometry_float(kerf)
@@ -417,6 +420,7 @@ def nest_kerf(parts, sheet_width, sheet_height, kerf, rotations=(0,), margin=0):
         raise ValueError('kerf must be finite and nonnegative')
 
     prepared, hole_map = [], {}
+    nominal_solid_area = Fraction()
     for part in raw_parts:
         try:
             ident = part['id']
@@ -425,6 +429,7 @@ def nest_kerf(parts, sheet_width, sheet_height, kerf, rotations=(0,), margin=0):
             outer = _validated_nominal_ring(part['outer'], ident, 'outer ring')
             holes = [_validated_nominal_ring(ring, ident, f'hole {index}')
                      for index, ring in enumerate(part.get('holes', []))]
+            nominal_solid_area += _area(outer) - sum((_area(hole) for hole in holes), Fraction())
             for index, hole in enumerate(holes):
                 if not _rings_disjoint(outer, hole) or not all(_point_in_ring(p, outer) for p in hole):
                     raise ValueError(f'part {ident}: hole {index} is not strictly contained in the outer ring')
@@ -465,6 +470,10 @@ def nest_kerf(parts, sheet_width, sheet_height, kerf, rotations=(0,), margin=0):
             raise ValueError('part must contain id and outer') from exc
 
     result = nest(prepared, sheet_width, sheet_height, rotations=rotations, margin=margin)
+    sheet_area = (Fraction(_geometry_float(sheet_width)) *
+                  Fraction(_geometry_float(sheet_height)) * result['sheets_used'])
+    result['material_utilization_pct'] = (
+        float(nominal_solid_area / sheet_area * 100) if sheet_area else 0.0)
     for placement in result['placements']:
         c, s = _rotation(placement['rotation'])
         dx, dy = placement['translation']
