@@ -62,7 +62,15 @@ class PointCloudAcceptanceTests(unittest.TestCase):
         aligned = clean @ recovered[:3, :3].T + recovered[:3, 3]
         expected = clean @ rotation.T + translation
         rms = np.sqrt(np.mean(np.sum((aligned - expected) ** 2, axis=1)))
-        self.assertLess(rms, .002)
+        start_aligned = clean @ start[:3, :3].T + start[:3, 3]
+        start_rms = np.sqrt(np.mean(np.sum((start_aligned - expected) ** 2, axis=1)))
+        self.assertLess(start_rms, .002)  # Prove the initial pose would pass the old bound.
+        self.assertGreater(start_rms, .0005)  # Prove it fails the repaired bound.
+        self.assertLess(rms, start_rms * .25)
+        self.assertLess(rms, .0005)
+        recovered_angle = np.arctan2(recovered[1, 0], recovered[0, 0])
+        self.assertAlmostEqual(recovered_angle, angle, delta=np.deg2rad(.1))
+        np.testing.assert_allclose(recovered[:3, 3], translation, atol=.0009, rtol=0)
         self.assertAlmostEqual(result.inlier_ratio,
                                int(.95 * len(contaminated)) / len(contaminated))
 
