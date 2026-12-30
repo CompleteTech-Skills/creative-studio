@@ -91,6 +91,7 @@ Some tests stay off until a switch is set to `1`:
 | `HATCH_SILENT_MEDIA_TEST` | `tests/test_silent_video.py` and native `tests/optional/test_silent_video*native.py`; [silent video job](.github/workflows/silent-video.yml) | FFmpeg and ffprobe |
 | `HATCH_SILENT_BLENDER_TEST` | `tests/optional/test_silent_video_blender_adapter.py`; [rig Blender job](.github/workflows/rig-3d.yml) | `HATCH_BLENDER` |
 | `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [filesystem job](.github/workflows/filesystem-publication.yml) | Windows |
+| `HATCH_STORYBOARD_PRINT_TEST` | Chromium PDF page-count check for the storyboard sheet in `tests/test_storyboard_sheet.py` | Playwright Chromium |
 
 In a POSIX shell, put a switch before the command, as in
 `HATCH_RIG_INTEROP_TEST=1 python scripts/test_rig_gate.py interoperability`. In
