@@ -71,6 +71,31 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             midi_smf.write_smf(seq, 0)
 
+    def test_type_one_rejects_overlapping_notes_across_tracks(self):
+        for tick, duration in ((10, 20), (5, 10), (0, 20), (10, 10)):
+            with self.subTest(tick=tick, duration=duration):
+                seq = fixture()
+                lead, bass = seq['tracks']
+                lead.update(notes=lead['notes'][:1], controls=[], programs=[])
+                lead['notes'][0]['duration_ticks'] = 20
+                bass['notes'][0].update(tick=tick, duration_ticks=duration, pitch=60)
+                # Separate tracks are valid in a sequence, even for identical notes.
+                midi_smf._sequence_for_output(seq)
+                with self.assertRaisesRegex(ValueError, 'overlapping notes'):
+                    midi_smf.write_smf(seq, 1)
+                bass['notes'][0]['channel'] = 1
+                result = self.read(midi_smf.write_smf(seq, 1))
+                self.assertEqual([t['notes'] for t in result['tracks']],
+                                 [lead['notes'], bass['notes']])
+
+    def test_type_one_reuses_pitch_in_earlier_track_after_release(self):
+        seq = fixture()
+        lead, bass = seq['tracks']
+        bass['notes'][0].update(tick=37, pitch=60)
+        seq['tracks'].reverse()
+        result = self.read(midi_smf.write_smf(seq))
+        self.assertEqual([t['notes'] for t in result['tracks']], [bass['notes'], lead['notes']])
+
     def test_type_one_requires_ordered_events_in_one_track(self):
         def event(kind, value):
             if kind == 'control':

@@ -430,23 +430,23 @@ def write_smf(sequence, fmt=1):
     """Return deterministic SMF bytes for a sequence, in format 0 or 1.
 
     Format 0 merges tracks and retains only the first track name. The caller
-    chooses where to save the returned bytes. Format 1 refuses same-channel
+    chooses where to save the returned bytes. Both formats reject overlapping
+    notes on the same channel and pitch. Format 1 also refuses same-channel
     events whose required order would depend on how a player merges tracks.
     """
     from midi_contracts import key_sharps, tempo_microseconds
     _sequence_for_output(sequence)
     if type(fmt) is not int or fmt not in (0, 1):
         _fail('Unsupported MIDI format.')
-    # A single type 0 stream cannot pair overlapping copies of a pitch/channel.
-    if fmt == 0:
-        sounding = {}
-        notes = sorted((n for track in sequence['tracks'] for n in track['notes']),
-                       key=lambda n: (n['tick'], n['channel'], n['pitch']))
-        for note in notes:
-            key = note['channel'], note['pitch']
-            if sounding.get(key, 0) > note['tick']:
-                _fail('Cannot merge overlapping notes on the same channel and pitch.')
-            sounding[key] = note['tick'] + note['duration_ticks']
+    # Even in format 1, a note-off on a shared MIDI output has no track ID.
+    sounding = {}
+    notes = sorted((n for track in sequence['tracks'] for n in track['notes']),
+                   key=lambda n: n['tick'])
+    for note in notes:
+        key = note['channel'], note['pitch']
+        if sounding.get(key, 0) > note['tick']:
+            _fail('Cannot export overlapping notes on the same channel and pitch across tracks.')
+        sounding[key] = note['tick'] + note['duration_ticks']
     maps = []
     for item in sequence['tempo_events']:
         micros = tempo_microseconds(item['bpm'])
@@ -514,7 +514,7 @@ def quantize_starts(sequence, division, swing=0):
 
     division is 4, 8, 16 or 32. Swing 0..1 delays odd grid lines by up to
     half a step. Nearest-grid and fractional-tick ties round later. Collisions
-    of the same channel and pitch are separated by one tick, trimming earlier
+    of the same channel and pitch within a track are separated by one tick, trimming earlier
     notes as needed; if there is no room, the operation is refused.
     """
     from fractions import Fraction

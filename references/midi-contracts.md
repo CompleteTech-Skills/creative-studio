@@ -145,7 +145,8 @@ A piece lasts at most 3600 seconds.
   tick at which another one ends. It ends no later than `length_ticks`.
 - Within a track, notes are in the order of tick, then channel, then pitch. The same pitch on the same
   channel cannot start again while it is still held, because a MIDI file could not say which of the
-  two a note-off ends. Two tracks may do so.
+  two a note-off ends. A sequence can hold such overlaps on separate tracks, but
+  `write_smf` refuses them in both formats.
 - **At one tick,** first notes end, then controllers and programs change in the order of the tracks
   and lists, and then notes start. Bank select belongs before its program, so controllers come first.
 - **Not applied:** controllers and programs are kept for other programs. A renderer of version 1
@@ -189,17 +190,20 @@ conductor track. Players can merge simultaneous events from different tracks in 
 order. For that reason, if several tracks use one channel at the same tick, format 1
 accepts only a group of note starts or a group of note ends on that channel. Keep
 ordered events such as bank select and program change together on one track.
-Format 0 merges tracks, retaining only the first track name; it refuses
-same-channel, same-pitch overlaps across tracks. Track IDs, beat-grid links, extensions,
+Format 0 merges tracks and retains only the first track name. Both formats refuse
+overlapping notes of the same pitch on the same channel across tracks. When a player
+sends tracks to a shared MIDI output, a note-off cannot identify the track that
+started the note. Track IDs, beat-grid links, extensions,
 and sequence identity have no SMF representation. Both formats enforce the 8 MiB,
 50000 encoded-event and four-byte delta limits. Names that the reader would trim are
 refused. No audio is produced. `midi_seq.py` remains a record-validation CLI.
 
 `quantize_starts(sequence, division, swing=0)` is separate and returns a copy. Division
 is 4, 8, 16 or 32; swing ranges from 0 to 1 and delays each odd grid line by up to half
-one grid step. Nearest-grid ties and fractional-tick ties go later. For repeated notes
-on the same channel and pitch, starts are separated by at least one tick and earlier
-notes are shortened if needed; a collision without room before the end is refused.
+one grid step. Nearest-grid ties and fractional-tick ties go later. Within each track,
+repeated notes on the same channel and pitch start at least one tick apart. Earlier
+notes are shortened if needed. A collision without room before the end is refused.
+Quantization can create overlaps between tracks that `write_smf` will refuse.
 Other events and the sequence length are unchanged.
 
 
