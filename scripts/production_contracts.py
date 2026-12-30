@@ -348,16 +348,18 @@ def safe_path(root, relative, *, must_exist=True):
 
 
 def read_json(path):
-    path = Path(path)
-    if path.stat().st_size > MAX_MANIFEST_BYTES:
+    return _decode_manifest(_manifest_bytes(path), str(path))
+
+
+def _manifest_bytes(path):
+    with Path(path).open('rb') as stream:
+        payload = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(payload) > MAX_MANIFEST_BYTES:
         raise ValueError('manifest exceeds 16 MiB: ' + str(path))
-    try:
-        return _decode_manifest(path.read_text(encoding='utf-8'), str(path))
-    except UnicodeError as exc:
-        raise ValueError('invalid UTF-8 JSON manifest: ' + str(path)) from exc
+    return payload
 
 
-def _decode_manifest(text, label):
+def _decode_manifest(payload, label):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -368,7 +370,7 @@ def _decode_manifest(text, label):
     def invalid(value):
         raise ValueError('non-finite JSON number: ' + value)
     try:
-        value = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid)
+        value = json.loads(payload.decode('utf-8'), object_pairs_hook=pairs, parse_constant=invalid)
         _structural(value, {}, label)
         return value
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -814,6 +816,7 @@ def _walk_refs(value, label='source'):
 def load_project(path, verify_hashes=True, *, allow_missing_assets=False, manifest_only=False):
     """Load portable manifests; diagnostic mode records stale/missing leaf assets.
 
+    The bundle includes the SHA-256 of the project manifest bytes it parsed.
     Structural errors, unsafe paths and conflicting hash declarations always fail.
     Referenced cast, clip and scene manifests are required even in diagnostic mode.
     Use manifest_only when the caller explicitly identifies the manifest file.
@@ -857,12 +860,10 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
             payload = stream.read(MAX_MANIFEST_BYTES + 1)
             if len(payload) != info.st_size:
                 raise ValueError('manifest size changed while reading: ' + label)
-        if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
+        digest = hashlib.sha256(payload).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
             _fail(label, 'manifest hash differs from the verified snapshot bytes')
-        try:
-            return _decode_manifest(payload.decode('utf-8'), label)
-        except UnicodeError as exc:
-            raise ValueError('invalid UTF-8 JSON manifest: ' + label) from exc
+        return _decode_manifest(payload, label), digest
 
     def bounded_hash(stream, size, label):
         if size > MAX_SOURCE_BYTES:
@@ -899,7 +900,8 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
     read_project = read_manifest
     if manifest_label is not None:
         read_project = path_free_errors(manifest_label + ' cannot be read')(read_manifest)
-    project = validate_structure(read_project(project_path, expected_project_sha256, label=manifest_label), 'project')
+    project, project_digest = read_project(project_path, expected_project_sha256, label=manifest_label)
+    validate_structure(project, 'project')
     inventory, stale, missing, expected_hashes = {}, [], [], {}
     limits = project['limits']
 
@@ -951,7 +953,8 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
     def load_reference(record, label):
         def read_reference():
             target = inspect(record, label, True)
-            return read_manifest(target, record['sha256'] if open_file is not None else None)
+            value, _ = read_manifest(target, record['sha256'] if verify_hashes else None)
+            return value
 
         if manifest_label is not None:
             return path_free_errors(record['path'] + ' cannot be read')(read_reference)()
@@ -1001,7 +1004,8 @@ def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=
         for link in scene['continuity']:
             if link['from_shot'] not in shots or link['to_shot'] not in shots:
                 _fail('project', 'continuity references a missing shot')
-    bundle = {'root': root, 'project': project, 'cast': cast, 'characters': characters, 'props': props,
+    bundle = {'root': root, 'project': project, 'project_sha256': project_digest,
+        'cast': cast, 'characters': characters, 'props': props,
         'clips': clips, 'scenes': scenes, 'shots': shots,
               'paths': {'project': name, 'cast': project['cast']['path'], 'clips': clip_paths, 'scenes': scene_paths},
         'inventory': inventory, 'stale': stale, 'missing': missing,

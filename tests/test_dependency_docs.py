@@ -68,6 +68,15 @@ class DependencyDocumentTests(unittest.TestCase):
                     target = (Path(document).parent / path) if path else Path(document)
                     self.assertIn(anchor, anchors((ROOT / target).read_text(encoding='utf-8')))
 
+    def test_spine_export_links_to_its_guide_from_decomposition(self):
+        table = section('docs/capabilities.md', '## Decomposition')
+        rows = [row for row in table.splitlines() if '`export_spine_json.py`' in row]
+        self.assertEqual(len(rows), 1)
+        guide = '../references/character-decomposition.md'
+        anchor = 'export-to-spine-compatible-json'
+        self.assertIn((guide, anchor), ANCHOR.findall(rows[0]))
+        self.assertIn(anchor, anchors(read(Path('docs') / guide)))
+
     def test_named_environments_exist_and_stay_separate(self):
         named = set(re.findall(r'requirements[\w-]*\.txt', self.matrix + self.gates))
         self.assertLessEqual({'requirements-delivery.txt', 'requirements-rig.txt',
