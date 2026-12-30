@@ -73,6 +73,14 @@ jobs:
           mkdir physics-evidence/rigid-bodies physics-evidence/rigid-replay
           python -B -m unittest discover -s tests -p test_rig_physics_rigid.py -v 2>&1 | tee physics-evidence/rigid-body-tests.log
           python -B -m unittest discover -s tests -p test_rig_physics_rigid_replay.py -v 2>&1 | tee physics-evidence/rigid-replay-tests.log
+      - name: Actual liquid bake, cache decoding and reopened geometry
+        env:
+          HATCH_LIQUID_EVIDENCE: physics-evidence/liquid
+        run: |
+          python -B -m unittest discover -s tests -p 'test_rig_physics_liquid*.py' -v 2>&1 | tee physics-evidence/liquid-tests.log
+          for case in pouring baseline viscous stationary moving uncontained; do
+            python -B scripts/physics_liquid.py verify "physics-evidence/liquid/$case" > /dev/null
+          done
       - name: Actual numerical particles and native collision acceptance
         run: |
           python -B -m unittest discover -s tests -p test_rig_physics_particles.py -v 2>&1 | tee physics-evidence/particle-tests.log
