@@ -109,7 +109,7 @@ def plan(recipe):
         prop_triangles=sum(len(mesh.triangles) for mesh in prop_meshes)
         require(base_triangles+total*prop_triangles<=200000,'Aggregate triangle budget exceeded.')
         positions=[] if total==0 else scatter(terrain,total,spacing=p.get('spacing',1.3),seed=recipe['seed'],clearance=clearance,
-                        max_slope=p.get('scatter_slope',30),exclusions=p.get('exclusions',()))
+                        max_slope=p.get('scatter_slope',30),exclusions=p.get('exclusions',()),footprint=custom)
         for i,position in enumerate(positions):
             if custom:
                 mesh=prop_meshes[0]

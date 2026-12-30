@@ -752,7 +752,7 @@ class TerrainTests(unittest.TestCase):
         terrain=StubTerrain()
         with patch('scene3d_terrain.random.Random',return_value=StubRandom()):
             with self.assertRaisesRegex(RigError,'Impossible placement'):
-                scatter(terrain,1,seed=1,max_slope=25,retries=1,clearance=.4)
+                scatter(terrain,1,seed=1,max_slope=25,retries=1,clearance=.4,footprint=True)
         self.assertIn((.4,.4),terrain.samples)
 
     def test_seed_slope_and_triangle_sampling(self):
@@ -834,6 +834,16 @@ class EnvironmentTests(unittest.TestCase):
         by_id={item['id']:item for item in props}
         self.assertEqual(by_id['test-trunk-0']['mesh'],primitive('cylinder',radius=.12,height=1.2,segments=8))
         self.assertEqual(by_id['test-crown-0']['mesh'],primitive('cone',radius=.65,height=1.6,segments=8))
+
+    def test_default_tree_positions_stay_stable_on_sloped_terrain(self):
+        objects=plan(recipe('terrain',width=8,depth=8,elevation=2,scatter_count=4))
+        trunks=[item for item in objects if item['id'].startswith('test-trunk-')]
+        self.assertEqual([item['position'] for item in trunks],[
+            [1.01126096936702,.3590334857903502,-2.8646768793274635],
+            [.24040942885481753,1.0467963761006633,-.8998842566856768],
+            [-2.881968662050053,1.2066436768784903,-2.742222810596104],
+            [-.5057214327451565,.510443181812065,2.1899092353026552],
+        ])
 
     def test_scatter_budget_failures_do_not_publish_partial_projects(self):
         with tempfile.TemporaryDirectory() as temporary:
