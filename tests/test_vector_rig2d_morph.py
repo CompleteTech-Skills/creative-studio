@@ -60,7 +60,7 @@ class ShapeKeyInterpolationTests(unittest.TestCase):
         rig, source = rig_with_key()
         target = rig['shape_keys'][0]['targets'][0]['outline']
         # The built-in cubic smoothstep easing is nonlinear away from its midpoint.
-        eased = interpolate_shape_key(rig, 'smile', 0.25, easing='cubic-bezier')
+        eased = interpolate_shape_key(rig, 'smile', 0.25, easing='cubic')
         linear = interpolate_shape_key(rig, 'smile', 0.25)
         self.assertNotEqual(eased['paths'][0]['outline'], linear['paths'][0]['outline'])
         # Applying the existing bone pose after morphing keeps both the curve and its handles.
@@ -71,6 +71,11 @@ class ShapeKeyInterpolationTests(unittest.TestCase):
         self.assertTrue(all(math.isfinite(component) for vertex in output
                             for field in ('point', 'handle_in', 'handle_out') for component in vertex[field]))
         self.assertNotEqual(output, evaluate_outlines(rig, pose)[rig['paths'][0]['id']][0]['vertices'])
+
+    def test_handle_defined_cubic_bezier_easing_is_rejected(self):
+        rig, _ = rig_with_key()
+        with self.assertRaisesRegex(RigError, "Easing must be 'linear' or 'cubic'"):
+            interpolate_shape_key(rig, 'smile', .25, easing='cubic-bezier')
 
     def test_smooth_vertex_keeps_opposite_collinear_tangents(self):
         rig, _ = rig_with_key()

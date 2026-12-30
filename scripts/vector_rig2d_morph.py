@@ -33,7 +33,7 @@ def _align_smooth(vertex):
 def _ease(weight, easing):
     if easing == 'linear':
         return weight
-    if easing in ('cubic', 'cubic-bezier'):
+    if easing == 'cubic':
         # Symmetric cubic ease-in-out with zero velocity at either endpoint.
         return weight * weight * (3 - 2 * weight)
     _fail("Easing must be 'linear' or 'cubic'.")
@@ -42,7 +42,8 @@ def _ease(weight, easing):
 def interpolate_shape_key(rig, shape_key_id, weight, easing='linear'):
     """Return an independent rig copy with a single shape key applied.
 
-    Weight is in [0, 1]. Cubic easing uses the symmetric smoothstep curve.
+    Weight is in [0, 1]. ``cubic`` means symmetric smoothstep, not the
+    clip's handle-defined ``cubic-bezier`` easing.
     Unequal vertex counts are left to the subdivision job. The output keeps
     original path IDs, paint, and bone data for ``evaluate_outlines``.
     """
