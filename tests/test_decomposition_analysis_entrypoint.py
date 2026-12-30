@@ -102,7 +102,7 @@ class DecompositionAnalysisEntrypointTests(unittest.TestCase):
     def test_failed_local_worker_keeps_manual_run_and_reports_job_status(self):
         run = self.home / 'worker-failed'
         module = self.home / 'sitecustomize.py'
-        module.write_text("""import subprocess\nclass _FailedWorker:\n    returncode = 1\n    def poll(self):\n        return self.returncode\n    def kill(self):\n        pass\n    def wait(self):\n        return self.returncode\ndef _failed_worker(*args, **kwargs):\n    return _FailedWorker()\nsubprocess.Popen = _failed_worker\n""", encoding='utf-8')
+        module.write_text("""import os\nimport subprocess\nimport sys\nsys.path.insert(0, os.path.join(os.getcwd(), 'scripts'))\nimport decomposition_analysis\ndecomposition_analysis._model = lambda: {\n    'provider': 'test', 'name': 'fixed-test-model', 'version': '1',\n    'files': [{'name': 'face.xml', 'sha256': '0' * 64}],\n    'identity_evidence': 'Fixed test model; no detector is loaded.'}\nclass _FailedWorker:\n    returncode = 1\n    def poll(self):\n        return self.returncode\n    def kill(self):\n        pass\n    def wait(self):\n        return self.returncode\ndef _failed_worker(*args, **kwargs):\n    return _FailedWorker()\nsubprocess.Popen = _failed_worker\n""", encoding='utf-8')
         result = self.execute(run, '--analysis-backend', 'opencv-haar', '--enable-analysis',
                               env={'PYTHONPATH': str(self.home)})
         self.assertEqual(result['review']['status'], 'pending')

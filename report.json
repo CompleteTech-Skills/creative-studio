@@ -1,0 +1,11 @@
+{
+  "points": [
+    {
+      "i": 0,
+      "point": "The failed local worker entrypoint test depended on OpenCV, which the 2D compatibility environment does not install.",
+      "done": "Stubbed decomposition_analysis._model in the child process's sitecustomize with a fixed test model. The test_failed_local_worker_keeps_manual_run_and_reports_job_status test now passes without OpenCV, and the related analysis test group passes."
+    }
+  ],
+  "tests": "In repo/, installed requirements-delivery.txt in an isolated Python 3.12 environment. python -m unittest discover -s tests -p 'test_decomposition_analysis_entrypoint.py' passed (5 tests). python -m unittest discover -s tests -p 'test_decomposition_analysis*.py' passed (52 tests). Initial python3 -m venv setup could not run because ensurepip is unavailable; created the environment with uv instead. No other test failures or unrun tests in the affected group.",
+  "left": []
+}
