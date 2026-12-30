@@ -68,6 +68,31 @@ class RigFacsTests(unittest.TestCase):
         ])
         self.assertEqual(report['unused_targets'], [])
 
+    def test_wink_catalog_controls_map_to_bilateral_blink_channels(self):
+        self.rig.manifest['facial']['expressions'] = {}
+        self.rig.geometry.meshes[0].morphs.pop('blink')
+        self.add_morph(self.rig, 'strip', 'winkLeft')
+        self.add_morph(self.rig, 'strip', 'winkRight')
+
+        report = inspect_facial_coverage(self.rig)
+
+        self.assertEqual(report['mapped'], [
+            {'channel': 'eyeBlinkLeft', 'target': 'strip::winkLeft', 'range': [0.0, 1.0]},
+            {'channel': 'eyeBlinkRight', 'target': 'strip::winkRight', 'range': [0.0, 1.0]},
+        ])
+        self.assertEqual(report['unused_targets'], [])
+
+    def test_authored_brow_raise_label_maps_its_target(self):
+        self.add_morph(self.rig, 'strip', 'custom-brow')
+        self.rig.manifest['facial']['expressions'] = {
+            'brow-raise': {'morphs': {'strip::custom-brow': 1.0}}
+        }
+
+        report = inspect_facial_coverage(self.rig)
+
+        self.assertIn({'channel': 'browInnerUp', 'target': 'strip::custom-brow', 'range': [0.0, 1.0]}, report['mapped'])
+        self.assertNotIn('strip::custom-brow', report['unused_targets'])
+
     def test_mesh_qualified_alias_and_unused_target_inventory(self):
         self.rig.geometry.meshes[0].morphs.pop('blink')
         self.rig.manifest['facial']['expressions'] = {}

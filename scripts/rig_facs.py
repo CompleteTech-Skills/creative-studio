@@ -39,6 +39,21 @@ def _norm(value: str) -> str:
 
 _CANONICAL_BY_NORMALIZED = {_norm(name): name for name in CHANNELS}
 
+# Semantic names used by rig_facial.EXPRESSION_ALIASES do not all normalize
+# to an ARKit channel. Keep their coverage meaning explicit here.
+_SEMANTIC_CHANNELS = {
+    'blink': ('eyeBlinkLeft', 'eyeBlinkRight'),
+    'winkleft': ('eyeBlinkLeft',),
+    'winkright': ('eyeBlinkRight',),
+    'browraise': ('browInnerUp',),
+    'browlower': ('browDownLeft', 'browDownRight'),
+    'squint': ('eyeSquintLeft', 'eyeSquintRight'),
+    'jawopen': ('jawOpen',),
+    'jawclose': ('mouthClose',),
+    'mouthcornerleft': ('mouthSmileLeft',),
+    'mouthcornerright': ('mouthSmileRight',),
+}
+
 
 def normalize_channel(name: str) -> str | None:
     """Return a canonical channel for punctuation/case/side aliases, else None."""
@@ -51,6 +66,10 @@ def normalize_channel(name: str) -> str | None:
         'eyeblinkleft': 'eyeBlinkLeft', 'eyeblinkright': 'eyeBlinkRight',
     }
     return _CANONICAL_BY_NORMALIZED.get(normalized, aliases.get(normalized))
+
+
+def _semantic_channels(semantic: str) -> tuple[str, ...]:
+    return _SEMANTIC_CHANNELS.get(_norm(semantic), (normalize_channel(semantic),))
 
 
 def _jaw_available(rig):
@@ -81,7 +100,7 @@ def inspect_facial_coverage(rig):
             candidates[channel].add(qualified)
 
     for semantic, item in catalog.get('availability', {}).items():
-        channels = ('eyeBlinkLeft', 'eyeBlinkRight') if _norm(semantic) == 'blink' else (normalize_channel(semantic),)
+        channels = _semantic_channels(semantic)
         if item.get('status') == 'available':
             raw = item.get('control')
             for mesh_id, morph, qualified in targets:
@@ -92,7 +111,7 @@ def inspect_facial_coverage(rig):
 
     expressions = rig.manifest.get('facial', {}).get('expressions', {})
     for label, expression in sorted(expressions.items()):
-        channels = ('eyeBlinkLeft', 'eyeBlinkRight') if _norm(label) == 'blink' else (normalize_channel(label),)
+        channels = _semantic_channels(label)
         channels = tuple(channel for channel in channels if channel)
         if not channels:
             continue
