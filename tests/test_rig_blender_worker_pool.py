@@ -1,7 +1,10 @@
 """Offline host-side tests for the persistent Blender worker protocol."""
 from pathlib import Path
+import io
+import threading
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
@@ -110,6 +113,62 @@ class BlenderWorkerPoolTests(unittest.TestCase):
         self.addCleanup(pool.close)
         with self.assertRaises((TimeoutError, RuntimeError, ValueError)):
             pool.request('ping')
+        self.assertEqual(pool.request('ping')['command'], 'ping')
+
+    def test_old_readers_cannot_contaminate_restarted_worker(self):
+        release = threading.Event()
+
+        class DelayedStream:
+            def __init__(self, data):
+                self.data = data
+
+            def read(self, size):
+                if not release.wait(2):
+                    raise OSError('reader was not released')
+                result, self.data = self.data[:size], self.data[size:]
+                return result
+
+            def close(self):
+                pass  # Model a descendant that still holds the pipe open.
+
+        class OldProcess:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = DelayedStream(b'stale reply\n')
+                self.stderr = DelayedStream(b'old diagnostic')
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -1
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        pool = self.pool()
+        self.addCleanup(pool.close)
+        self.addCleanup(release.set)
+        threads = []
+        original_start = threading.Thread.start
+
+        def capture_start(thread):
+            threads.append(thread)
+            original_start(thread)
+
+        with patch('blender_worker_pool.subprocess.Popen', return_value=OldProcess()), \
+             patch.object(threading.Thread, 'start', capture_start):
+            pool._start()
+        old_readers = threads[:]
+        pool._stop()
+        pool._start()
+        release.set()
+        for reader in old_readers:
+            reader.join(2)
+            self.assertFalse(reader.is_alive())
+        self.assertTrue(pool._lines.empty())
+        self.assertEqual(pool._diagnostic(), '')
         self.assertEqual(pool.request('ping')['command'], 'ping')
 
     def test_close_sends_shutdown_and_reaps_child(self):

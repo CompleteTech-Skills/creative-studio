@@ -64,12 +64,14 @@ class WorkerPool:
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, bufsize=0)
         self._process = process
-        self._lines = queue.Queue()
-        self._stderr = bytearray()
-        threading.Thread(target=self._read_stdout, args=(process,), daemon=True).start()
-        threading.Thread(target=self._read_stderr, args=(process,), daemon=True).start()
+        lines = self._lines = queue.Queue()
+        stderr = self._stderr = bytearray()
+        stderr_lock = self._stderr_lock = threading.Lock()
+        threading.Thread(target=self._read_stdout, args=(process, lines), daemon=True).start()
+        threading.Thread(target=self._read_stderr,
+                         args=(process, stderr, stderr_lock), daemon=True).start()
 
-    def _read_stdout(self, process):
+    def _read_stdout(self, process, lines):
         pending = bytearray()
         try:
             while True:
@@ -77,31 +79,31 @@ class WorkerPool:
                 if not chunk:
                     break
                 if chunk == b'\n':
-                    self._lines.put(bytes(pending))
+                    lines.put(bytes(pending))
                     pending.clear()
                 else:
                     pending.extend(chunk)
                     if len(pending) > self.max_line_bytes:
-                        self._lines.put(ValueError('worker reply exceeds line limit'))
+                        lines.put(ValueError('worker reply exceeds line limit'))
                         return
             if pending:
-                self._lines.put(ValueError('worker reply ended without newline'))
+                lines.put(ValueError('worker reply ended without newline'))
         except (OSError, ValueError) as exc:
-            self._lines.put(RuntimeError(f'worker output failed: {exc}'))
+            lines.put(RuntimeError(f'worker output failed: {exc}'))
         finally:
-            self._lines.put(None)
+            lines.put(None)
 
-    def _read_stderr(self, process):
+    def _read_stderr(self, process, stderr, stderr_lock):
         try:
             while True:
                 chunk = process.stderr.read(1024)
                 if not chunk:
                     return
-                with self._stderr_lock:
+                with stderr_lock:
                     if self.diagnostic_bytes:
-                        self._stderr.extend(chunk)
-                        if len(self._stderr) > self.diagnostic_bytes:
-                            del self._stderr[:-self.diagnostic_bytes]
+                        stderr.extend(chunk)
+                        if len(stderr) > self.diagnostic_bytes:
+                            del stderr[:-self.diagnostic_bytes]
         except (OSError, ValueError):
             pass
 
