@@ -297,11 +297,14 @@ def _zip_directory(payload: bytes, budget: LoadBudget):
     budget.add(actual_count * 1024 + directory_size * 2, 'ZIP directory')
 
 
-def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple[int, int]:
+def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None, *,
+                     jpeg_segment=None) -> tuple[int, int]:
     """Probe only bounded PNG/JPEG framing, never invoke an image decoder.
 
     PNG IHDR: W3C PNG section 11.2.2. JPEG frame header: ITU-T T.81 B.2.2.
     This is resource admission, not full image/raster integrity validation.
+    A strict JPEG caller can inspect each segment through the first SOS
+    via jpeg_segment(marker, payload_offset, payload_size).
     """
     if payload.startswith(b'\x89PNG\r\n\x1a\n'):
         require(len(payload) >= 33 and payload[8:16] == b'\x00\x00\x00\x0dIHDR',
@@ -334,6 +337,9 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
         marker = payload[cursor]
         cursor += 1
         if marker == 0xda and dimensions is not None:  # First scan starts here.
+            if jpeg_segment is not None and cursor + 2 <= len(payload):
+                length = struct.unpack_from('>H', payload, cursor)[0]
+                jpeg_segment(marker, cursor + 2, max(0, min(length, len(payload) - cursor) - 2))
             return dimensions
         require(marker not in (0, 0xd8, 0xd9, 0xda), 'RIG_TEXTURE_FORMAT', 'JPEG has no bounded frame header.')
         if marker == 0x01:  # TEM is the only standalone pre-frame marker.
@@ -341,6 +347,8 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
         require(cursor + 2 <= len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG segment length.')
         length = struct.unpack_from('>H', payload, cursor)[0]
         require(length >= 2 and cursor + length <= len(payload), 'RIG_TEXTURE_FORMAT', 'Invalid JPEG segment range.')
+        if jpeg_segment is not None:
+            jpeg_segment(marker, cursor + 2, length - 2)
         if marker in _JPEG_FRAMES:
             require(dimensions is None, "RIG_TEXTURE_FORMAT", "Multiple JPEG frames before first scan.")
             width, height = _jpeg_frame_dimensions(payload, cursor)
