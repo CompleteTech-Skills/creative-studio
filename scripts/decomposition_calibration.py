@@ -5,10 +5,13 @@ independently reviewed outcomes and keep fixture and real evaluations in separat
 calls. Analyzer confidence placeholders are not probabilities. A missing explicit
 probability or unknown outcome is withheld from the scored denominator.
 """
+from bisect import bisect_right
 import math
 
 MAX_OBSERVATIONS = 10000
 MAX_CATEGORY_LENGTH = 256
+_RELIABILITY_BIN_EDGES = tuple(i / 10 for i in range(11))
+_RELIABILITY_INTERIOR_EDGES = _RELIABILITY_BIN_EDGES[1:-1]
 
 
 def calibration_metrics(observations, *, evaluation_kind):
@@ -16,9 +19,12 @@ def calibration_metrics(observations, *, evaluation_kind):
 
     Each observation is a dict with category, probability (0..1 or None for
     uncalibrated), and outcome (True, False or None for unknown). Unknown and
-    uncalibrated counts overlap when both fields are None. Rates are None when
-    no observations are scored. The evaluation_kind must be 'fixture' or 'real';
-    callers are responsible for the provenance of that designation and review.
+    uncalibrated counts overlap when both fields are None. Interior bin edges
+    belong to the higher bin, and the final bin includes 1. Rates and expected
+    calibration error are None when no observations are scored, and empty bins
+    have None for their accuracy, mean probability and gap. The evaluation_kind
+    must be 'fixture' or 'real'; callers are responsible for the provenance of
+    that designation and review.
     """
     if evaluation_kind not in ('fixture', 'real'):
         raise ValueError('evaluation_kind must be fixture or real')
@@ -43,6 +49,31 @@ def calibration_metrics(observations, *, evaluation_kind):
     def summarize(items):
         scored = [(p, o) for p, o in items if p is not None and o is not None]
         n = len(scored)
+        bins = [[] for _ in range(len(_RELIABILITY_BIN_EDGES) - 1)]
+        for probability, outcome in scored:
+            bins[bisect_right(_RELIABILITY_INTERIOR_EDGES, probability)].append((probability, outcome))
+
+        reliability_bins = []
+        weighted_gaps = []
+        for lower_bound, upper_bound, bin_items in zip(
+            _RELIABILITY_BIN_EDGES, _RELIABILITY_BIN_EDGES[1:], bins
+        ):
+            count = len(bin_items)
+            accuracy = mean_probability = gap = None
+            if count:
+                accuracy = sum(o for _, o in bin_items) / count
+                mean_probability = math.fsum(sorted(p for p, _ in bin_items)) / count
+                gap = abs(accuracy - mean_probability)
+                weighted_gaps.append(count * gap)
+            reliability_bins.append({
+                'lower_bound': lower_bound,
+                'upper_bound': upper_bound,
+                'sample_count': count,
+                'observed_accuracy': accuracy,
+                'mean_probability': mean_probability,
+                'absolute_gap': gap,
+            })
+
         return {
             'observation_count': len(items),
             'sample_count': n,
@@ -51,6 +82,8 @@ def calibration_metrics(observations, *, evaluation_kind):
             'mean_probability': math.fsum(sorted(p for p, _ in scored)) / n if n else None,
             'observed_accuracy': sum(o for _, o in scored) / n if n else None,
             'mean_squared_probability_error': math.fsum(sorted((p - int(o)) ** 2 for p, o in scored)) / n if n else None,
+            'reliability_bins': reliability_bins,
+            'expected_calibration_error': math.fsum(weighted_gaps) / n if n else None,
         }
 
     return {'evaluation_kind': evaluation_kind,

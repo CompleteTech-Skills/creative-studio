@@ -2,8 +2,10 @@ import array
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+import cinematics3d_passes as passes
 from cinematics3d_passes import validate_passes
 
 
@@ -81,6 +83,22 @@ class PassTests(unittest.TestCase):
         self.assertEqual(validate_passes(layout, {'mask': buffers['mask']})['mask']['coverage'][1], 0)
         with self.assertRaises(ValueError): validate_passes(layout, {})
 
+
+
+class PreflightTests(unittest.TestCase):
+    def test_all_metadata_checked_before_decoding(self):
+        for change in ('identity', 'visibility'):
+            with self.subTest(change=change):
+                layout, buffers = fixture()
+                visibility = None
+                if change == 'identity':
+                    buffers['motion']['frame'] += 1
+                else:
+                    visibility = 'beauty'
+                with patch.object(passes, '_samples') as spy:
+                    with self.assertRaises(ValueError):
+                        validate_passes(layout, buffers, visibility=visibility)
+                    spy.assert_not_called()
 
 if __name__ == '__main__':
     unittest.main()

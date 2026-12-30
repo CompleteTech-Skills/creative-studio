@@ -62,6 +62,7 @@ def build():
     from director_graph import schemas as director_graph_schemas
     from cloth_pattern_contracts import schemas as cloth_pattern_schemas
     from director_planner import schemas as director_planner_schemas
+    from camera3d_stereo_contracts import contract_schemas as camera3d_stereo_schemas
     from lookdev_contracts import schemas as lookdev_schemas
     from pbr_library_contracts import schemas as pbr_library_schemas
     from scene3d_contracts import schemas as scene3d_schemas
@@ -90,6 +91,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in director_graph_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in cloth_pattern_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in director_planner_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in camera3d_stereo_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in lookdev_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in pbr_library_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in scene3d_schemas().items()},
