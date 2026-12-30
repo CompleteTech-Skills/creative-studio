@@ -130,7 +130,7 @@ def dispatch(root, args):
         result = _status(root, value)
         if not args.analysis_backend:
             return result
-        from decomposition_analysis import prepare, run
+        from decomposition_analysis import prepare, run, status as analysis_status
         try:
             prepared = prepare(root, args.analysis_backend, enabled=args.enable_analysis,
                                taxonomy=args.analysis_taxonomy)
@@ -142,7 +142,16 @@ def dispatch(root, args):
                 'scope': args.analysis_taxonomy or ['face/region', 'face/eye-region'],
                 'reason': str(exc),
                 'next_command': f'python scripts/hatch.py decompose-review-ui --run-dir {root} --destination {root}-review'}}
-        info = (run(root, prepared['job']) if args.analysis_backend == 'opencv-haar' else prepared)
+        if args.analysis_backend == 'opencv-haar':
+            try:
+                info = run(root, prepared['job'])
+            except (OSError, ValueError):
+                # The decomposition and prepared analysis job remain useful
+                # even when the local worker cannot complete. Report its
+                # recorded failure so the user can inspect or retry it.
+                info = analysis_status(root, prepared['job'])
+        else:
+            info = prepared
         status = info['status']
         return {**result, 'analysis': {'job': info['job'], 'job_id': info['job'], 'status': status,
             'scope': info['request']['taxonomy'],

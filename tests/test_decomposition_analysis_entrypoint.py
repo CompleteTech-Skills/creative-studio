@@ -99,6 +99,22 @@ class DecompositionAnalysisEntrypointTests(unittest.TestCase):
         self.assertIn('decompose-review-ui', result['analysis']['next_command'])
         self.assertEqual(result['analysis']['scope'], ['face/region', 'face/eye-region'])
 
+    def test_failed_local_worker_keeps_manual_run_and_reports_job_status(self):
+        run = self.home / 'worker-failed'
+        module = self.home / 'sitecustomize.py'
+        module.write_text("""import subprocess\nclass _FailedWorker:\n    returncode = 1\n    def poll(self):\n        return self.returncode\n    def kill(self):\n        pass\n    def wait(self):\n        return self.returncode\ndef _failed_worker(*args, **kwargs):\n    return _FailedWorker()\nsubprocess.Popen = _failed_worker\n""", encoding='utf-8')
+        result = self.execute(run, '--analysis-backend', 'opencv-haar', '--enable-analysis',
+                              env={'PYTHONPATH': str(self.home)})
+        self.assertEqual(result['review']['status'], 'pending')
+        self.assertTrue((run / 'decomposition.json').is_file())
+        self.assertEqual(result['analysis']['status'], 'failed')
+        job = result['analysis']['job_id']
+        self.assertEqual(len(job), 64)
+        self.assertIn(job, result['analysis']['next_command'])
+        self.assertIn('decompose-analysis-status', result['analysis']['next_command'])
+        status = self.command('decompose-analysis-status', run, '--job', job)
+        self.assertEqual(status['status'], 'failed')
+
 
 if __name__ == '__main__':
     unittest.main()
