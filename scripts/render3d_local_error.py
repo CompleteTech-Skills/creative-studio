@@ -54,7 +54,6 @@ def max_local_rgba_rmse(reference_rgba, candidate_rgba, window_size=8):
         window_height, window_width = height, width
     else:
         window_height = window_width = size
-    placements = width - window_width + 1
     divisor = float(window_height * window_width * 4)
     best_sum = -1.0
     best_location = (0, 0)
@@ -66,10 +65,8 @@ def max_local_rgba_rmse(reference_rgba, candidate_rgba, window_size=8):
         for row in range(top, top + window_height):
             delta = reference[row] - candidate[row]
             vertical += np.sum(delta * delta, axis=1)
-        horizontal = np.cumsum(vertical, dtype=np.float64)
-        sums = horizontal[window_width - 1:].copy()
-        if placements > 1:
-            sums[1:] -= horizontal[:-window_width]
+        windows = np.lib.stride_tricks.sliding_window_view(vertical, window_width)
+        sums = np.sum(windows, axis=1, dtype=np.float64)
         # np.argmax returns the first equal maximum; update only for strict
         # improvement so ties across placement rows stay row-major too.
         local_index = int(np.argmax(sums))

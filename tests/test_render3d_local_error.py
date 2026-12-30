@@ -100,6 +100,14 @@ class LocalRGBAError(unittest.TestCase):
         result = max_local_rgba_rmse(reference, candidate, window_size=1)
         self.assertEqual(result.location, (0, 0))
 
+    def test_bit_identical_non_integer_windows_choose_first_location(self):
+        reference = np.zeros((1, 6, 4))
+        candidate = reference.copy()
+        candidate[0, :, 0] = [0.1, 0.7, 0.1, 0.0, 0.7, 0.7]
+        result = max_local_rgba_rmse(reference, candidate, window_size=1)
+        self.assertEqual(result.location, (0, 1))
+        self.assertAlmostEqual(result.rmse, np.sqrt(0.49 / 4), places=15)
+
     def test_rejects_invalid_shapes_values_and_window_sizes(self):
         valid = np.zeros((2, 3, 4))
         invalid_cases = (
