@@ -61,9 +61,13 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
 
     The transform is supplied explicitly so callers can compose ancestor and
     shape matrices exactly once. Fill opacity and color do not affect geometry.
+    Clips are unsupported: callers traversing groups must reject any shape
+    beneath a clipped ancestor, since an isolated Shape has no parent link.
     """
     if not isinstance(shape, Shape) or shape.fill is None:
         raise ValueError('Expected one filled SVG Shape.')
+    if shape.clip is not None:
+        raise ValueError('Clipped SVG shapes cannot be extruded.')
     if shape.fill_rule not in ('evenodd', 'nonzero'):
         raise ValueError('Unsupported SVG fill rule.')
     for value in (meters_per_unit, thickness_m):

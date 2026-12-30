@@ -29,6 +29,17 @@ HOLE2 = [(6,5),(6,8),(9,8),(9,5)]
 
 
 class ExtrusionTests(unittest.TestCase):
+    def test_clipped_shapes_are_rejected(self):
+        for contents in ('<rect width="5" height="10"/>', ''):
+            svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">'
+                   f'<defs><clipPath id="c">{contents}</clipPath></defs>'
+                   f'<path clip-path="url(#c)" d="{path_for([OUTER])}"/></svg>')
+            with self.subTest(contents=contents):
+                doc = parse_svg(svg.encode())
+                self.assertFalse(doc.unsupported)
+                with self.assertRaisesRegex(ValueError, '(?i)clip'):
+                    extrude_shape(doc.layers[0].node, IDENTITY, 1, 1)
+
     def verify_mesh(self, geometry, expected):
         mesh = geometry.meshes[0]
         edges = collections.Counter((int(a), int(b)) for face in mesh.triangles
