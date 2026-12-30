@@ -93,6 +93,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Rotate scene-linear equirectangular HDR images and adjust their exposure in memory. | Works | `lookdev_hdri_gen.transform` | [HDRI yaw and exposure](../references/lookdev-hdri.md#python) |
 | Apply style recipes and grade colors with 3D lookup tables. | Works | `lookdev_styles`, `lookdev_cube_lut` | [Styles](../references/lookdev-styles.md), [LUTs](../references/lookdev-cube-lut.md) |
 | Compute perspective and orthographic projections and translate optics to Blender. | Works | `camera3d_math`, `camera3d_blender` | [Optics](../references/camera3d-optics.md) |
+| Measure landmark pixel tracks and near/far relative displacement across validated evaluated camera samples, including a fixed-center translation comparison. Results do not infer occlusion, rendered quality or film acceptance. | Works | `camera3d_parallax.analyze` | [Optics](../references/camera3d-optics.md) |
 | Describe camera paths and constraints. | Contract only | `camera3d_contracts` | [Cameras](../references/camera3d-contracts.md) |
 | Validate Camera3D stereo rigs, cubemaps, VR180 and 360 panoramas without rendering. | Contract only | `camera3d_stereo.py validate --file FILE` | [Stereo and 360 panorama contracts](../references/camera3d-stereo-contracts.md) |
 | Describe cinematic effect stacks, immutable references and allowed operations without executing effects. | Contract only | `cinematics3d_contracts.py --validate FILE` | [Effects](../references/cinematics3d-contracts.md) |
