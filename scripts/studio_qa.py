@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a Studio QA rubric without performing measurements or review."""
+"""Validate Studio QA rubrics and run bounded atlas checks without review."""
 import argparse
 from decimal import Decimal, InvalidOperation
 import math
@@ -28,13 +28,35 @@ def main():
     commands.add_parser('capabilities')
     validate = commands.add_parser('validate')
     validate.add_argument('--file', required=True)
+    atlas = commands.add_parser('atlas', help='measure a sprite atlas against a rubric')
+    atlas.add_argument('--atlas', required=True, help='sprite atlas image')
+    atlas.add_argument('--rubric', required=True, help='Studio QA rubric JSON')
+    atlas.add_argument('--profile', help='profile JSON (defaults to the standard profile)')
     args = parser.parse_args()
     if args.command == 'capabilities':
-        print(json.dumps({'commands': ['capabilities', 'validate'], 'kind': 'studio-qa-rubric',
+        print(json.dumps({'commands': ['capabilities', 'validate', 'atlas'], 'kind': 'studio-qa-rubric',
                           'schema_version': 1, 'rules': list(THRESHOLDS),
                           'evidence_scopes': ['fixture_gate', 'production_visual_review'],
-                          'meaning': 'Validation only; no measurement or visual review is performed.'}))
+                          'meaning': 'Atlas checks report measurements only; they do not establish visual approval.'}))
         return 0
+    if args.command == 'atlas':
+        try:
+            from studio_qa_atlas import evaluate_atlas
+            result = evaluate_atlas(args.atlas, args.rubric, args.profile)
+            print(json.dumps(result, sort_keys=True))
+            status = result.get('status') if isinstance(result, dict) else None
+            if status == 'passed':
+                return 0
+            if status == 'unsupported':
+                return 2
+            return 1
+        except RigError as exc:
+            print(json.dumps({'status': 'invalid', 'error': exc.report}, sort_keys=True))
+            return 1
+        except (OSError, ValueError, RecursionError) as exc:
+            print(json.dumps({'status': 'invalid', 'error': {
+                'code': 'STUDIO_QA_INPUT', 'message': str(exc), 'stage': 'studio-qa'}}, sort_keys=True))
+            return 1
     try:
         # Check the file type before opening to avoid blocking on pipes or devices.
         info = os.stat(args.file)

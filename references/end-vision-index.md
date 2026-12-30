@@ -16,8 +16,10 @@ are separate optional installations; discovery does not install or exercise them
 
 [doctor.py](../scripts/doctor.py) probes local dependencies and filesystem
 behavior; [hatch.py](../scripts/hatch.py) owns the existing 2D workflow.
-[studio_qa.py](../scripts/studio_qa.py) validates a rubric, while
-[studio_qa_runner.py](../scripts/studio_qa_runner.py) measures an atlas.
+[studio_qa.py](../scripts/studio_qa.py) validates rubrics and evaluates finished
+sprite sheets with `atlas`; [studio_qa_runner.py](../scripts/studio_qa_runner.py)
+provides the underlying read-only atlas measurements. Atlas evaluation reports
+fixture findings and never grants visual approval.
 [review_ui.py](../scripts/review_ui.py) builds an offline review workspace for
 an existing run; it does not perform or grant review. The
 [dependency graph](3d-foundations.md#project-dependency-graphs) and
@@ -25,10 +27,13 @@ an existing run; it does not perform or grant review. The
 
 ```sh
 python scripts/studio_qa.py capabilities
+python scripts/studio_qa.py atlas --atlas sheet.png --rubric rubric.json [--profile profile.json]
 ```
 
-This is discovery only, not measurement or visual approval. See
-[extraction and review](extraction-and-review.md).
+The first command is discovery only. The atlas command evaluates supported
+rules against measured pixels using the selected profile. Neither command
+performs visual review or grants visual approval. See [extraction and
+review](extraction-and-review.md).
 
 ## OpenCAD and CAD kinematics
 
