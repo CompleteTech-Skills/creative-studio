@@ -49,7 +49,7 @@ direct_world = evaluate_fk(rig.skeleton, pose)
 clip = bake_idle_motion(
     rig, **options,
 )
-playback_pose = evaluate_animation(rig, clip, float(time))
+playback_pose = evaluate_animation(rig, clip, float(time))['pose']
 playback_world = evaluate_fk(rig.skeleton, playback_pose)
 print('direct chest:', direct_world['chest'][:3, 3])
 print('baked chest:', playback_world['chest'][:3, 3])

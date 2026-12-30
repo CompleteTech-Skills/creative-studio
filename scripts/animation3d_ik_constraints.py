@@ -72,7 +72,9 @@ def evaluate_ik_constraint(rig, pose: dict, constraint: dict, frame: int) -> dic
                     reachable=False, converged=True, iterations=0, constraints_applied=[])
 
     pole = constraint.get('pole_target')
-    result = solve_ik(rig.skeleton, before, chain, target, pole=pole)
+    controller_constraints = rig.manifest.get('controllers', {}).get('constraints', [])
+    result = solve_ik(rig.skeleton, before, chain, target, pole=pole,
+                      constraints=controller_constraints)
     weight = float(constraint.get('weight', 1.))
     _fail(math.isfinite(weight) and 0 <= weight <= 1, 'ANIMATION_IK_WEIGHT',
           'IK blend weight must be within [0,1].')

@@ -64,6 +64,14 @@ class Animation3DIKConstraintTests(unittest.TestCase):
         self.assertTrue(any(np.max(np.linalg.norm(moved[m.id]['positions'] - baseline[m.id]['positions'], axis=1)) > 1e-3
                             for m in self.rig.geometry.meshes))
 
+    def test_active_ik_applies_and_reports_rig_controller_limits(self):
+        self.rig.manifest['controllers']['constraints'] = [dict(
+            schema_version=1, id='b1-hinge', bone='b1', type='hinge', axis=[0., 0., 1.],
+            minimum=0., maximum=0.)]
+        result = evaluate_ik_constraint(self.rig, self.pose, self.constraint(), 5)
+        self.assertTrue(any(item['constraint'] == 'b1-hinge'
+                            for item in result['constraints_applied']))
+
     def test_multi_bone_chain_executes_and_rejects_wrong_order(self):
         self.rig.manifest['skeleton'] = chain_skeleton(5)
         self.rig.manifest['controllers']['ik'] = [dict(schema_version=1, id='long',

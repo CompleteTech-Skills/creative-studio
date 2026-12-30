@@ -39,6 +39,14 @@ class IdleMotionTests(unittest.TestCase):
                     np.testing.assert_allclose(played[name], direct[name], atol=2e-7)
                 np.testing.assert_allclose(direct['b0'], rest['b0'], atol=1e-10)
 
+    def test_guide_playback_result_uses_pose_for_fk(self):
+        clip = bake_idle_motion(self.rig, **self.options, duration_seconds=2.4, fps=24)
+        time = .75
+        playback = evaluate_animation(self.rig, clip, time)
+        direct_world = evaluate_fk(self.rig.skeleton, self.sample(time, duration_seconds=2.4))
+        playback_world = evaluate_fk(self.rig.skeleton, playback['pose'])
+        np.testing.assert_allclose(playback_world['b1'], direct_world['b1'], atol=2e-7)
+
     def test_baked_midpoint_interpolation_stays_close_to_exact_sample(self):
         clip = bake_idle_motion(self.rig, **self.options, duration_seconds=1.0, fps=12)
         worst = 0.
