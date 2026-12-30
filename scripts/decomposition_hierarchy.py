@@ -156,6 +156,7 @@ def suggest_hierarchies(components, masks, source_sha256, annotation_sha256,
             # Detached records make suggest_pivot's candidate-parent contract explicit.
             parent_copy, child_copy = copy.deepcopy(parent), copy.deepcopy(child)
             child_copy['parent_id'] = parent_copy['id']
+            child_copy['pivot'] = None  # Measure contact independently of any manual pivot.
             pivot = suggest_pivot(parent_copy, child_copy, masks[parent['id']].copy(), masks[child_id].copy())
             if pivot['status'] == 'suggested':
                 evidence = copy.deepcopy(pivot['evidence'])

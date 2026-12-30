@@ -70,6 +70,21 @@ class DecompositionHierarchyTests(unittest.TestCase):
         self.assertEqual(by_id['manual-hand']['pivot'], [18, 8])
         self.assertEqual(by_id['manual-hand']['proposed_pivot'], [18, 8])
 
+    def test_manual_pivot_does_not_hide_parent_contact(self):
+        records = [component('body', 'anatomy/torso'),
+                   component('head', 'anatomy/head', pivot=[6, 5])]
+        snapshot = copy.deepcopy(records)
+        masks = {'body': mask({(5, 8), (6, 8)}),
+                 'head': mask({(6, 7), (6, 8)})}
+        result = self.propose(records, masks)
+        head = next(row for row in result['components'] if row['id'] == 'head')
+        self.assertEqual(head['proposed_parent_id'], 'body')
+        self.assertEqual(head['pivot'], [6, 5])
+        self.assertEqual(head['proposed_pivot'], [6, 5])
+        self.assertTrue(any(item['kind'] == 'semantic-contact' for item in head['observations']))
+        self.assertFalse(head['uncertainty'])
+        self.assertEqual(records, snapshot)
+
     def test_competing_parents_and_disconnected_part_remain_uncertain(self):
         records = [component('head-a', 'anatomy/head'), component('head-b', 'anatomy/head'),
                    component('eye', 'face/eye'), component('remote-tail', 'anatomy/tail')]
