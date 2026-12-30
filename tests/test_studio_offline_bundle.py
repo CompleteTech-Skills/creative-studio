@@ -1,7 +1,10 @@
 """Tests for deterministic, self-contained review HTML bundles."""
 import json
 from pathlib import Path
+import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 
@@ -76,6 +79,39 @@ class StudioOfflineBundleTests(unittest.TestCase):
         content = output.read_text()
         self.assertIn('vendor/build/three.core.min.js', content)
         self.assertNotIn('from"./three.core.min.js"', content)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed to run the generated loader')
+    def test_loader_replaces_quoted_dependencies_with_valid_urls(self):
+        output = self.root / 'loader.html'
+        self.bundle(output)
+        html = output.read_text(encoding='utf-8')
+        start = html.index('const hatchModules=')
+        end = html.index('\nimport(hatchUrls[', start)
+        loader = html[start:end]
+        modules = json.loads(loader.split('const hatchModules=', 1)[1].split(';const hatchUrls=', 1)[0])
+        dependency = re.compile(r'(["\'])__HATCH_DEP_(\d+)__\1')
+        quotes = set()
+        for module in modules:
+            self.assertNotRegex(module['source'], r'\b(?:from\s*|import\s*)["\'](?:\./|\.\./)')
+            quotes.update(match.group(1) for match in dependency.finditer(module['source']))
+        self.assertEqual(quotes, {'"', "'"})
+
+        harness = ('const captured=[];'
+                   'class Blob {constructor(parts) {this.source=parts[0]}};'
+                   'const URL={createObjectURL: blob => {'
+                   'captured.push(blob.source); return "blob:test-"+(captured.length-1)}};\n'
+                   + loader + '\nprocess.stdout.write(JSON.stringify(captured));')
+        result = subprocess.run(['node', '-'], input=harness, text=True,
+                                capture_output=True, check=True)
+        actual = json.loads(result.stdout)
+        self.assertEqual(len(actual), len(modules))
+        for index, (module, source) in enumerate(zip(modules, actual)):
+            # Examples in comments can mention a module that is not ready yet.
+            expected = dependency.sub(
+                lambda m: json.dumps('blob:test-' + m.group(2)) if int(m.group(2)) < index else 'undefined',
+                module['source'])
+            self.assertEqual(source, expected, module['name'])
+            self.assertNotIn('__HATCH_DEP_', source)
 
     def test_mismatched_review_and_external_gltf_resources_are_rejected(self):
         review_path = self.viewer / 'review.json'

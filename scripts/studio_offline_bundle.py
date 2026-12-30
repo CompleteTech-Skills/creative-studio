@@ -170,7 +170,7 @@ def bundle_review_ui(viewer_dir: str | os.PathLike[str], destination: str | os.P
             'window.__hatchGLB=Uint8Array.from(atob(' + _safe_json(glb64) + '),c=>c.charCodeAt(0)).buffer;\n'
             'const hatchModules=' + _safe_json(module_payload) + ';const hatchUrls=[];\n'
             'for(let i=0;i<hatchModules.length;i++){let s=hatchModules[i].source;'
-            's=s.replace(/__HATCH_DEP_(\\d+)__/g,(_,n)=>JSON.stringify(hatchUrls[Number(n)]));'
+            's=s.replace(/(["\'])__HATCH_DEP_(\\d+)__\\1/g,(_,q,n)=>JSON.stringify(hatchUrls[Number(n)]));'
             'hatchUrls.push(URL.createObjectURL(new Blob([s],{type:"text/javascript"})));}\n'
             'import(hatchUrls[' + str(len(modules) - 1) + ']).catch(e=>{document.getElementById("errors").textContent=String(e);console.error(e)});'
             '</script></body></html>')
