@@ -807,6 +807,116 @@ class EnvironmentTests(unittest.TestCase):
             for b in crowns[i+1:]:
                 self.assertGreaterEqual(math.hypot(a['position'][0]-b['position'][0],a['position'][2]-b['position'][2]),1.3)
 
+    def test_default_terrain_scatter_keeps_stable_tree_contract(self):
+        objects=plan(recipe('terrain',width=20,depth=20,elevation=0,scatter_count=2))
+        props=[item for item in objects if item['id'].startswith('test-trunk-') or item['id'].startswith('test-crown-')]
+        self.assertEqual([item['id'] for item in props],
+                         ['test-trunk-0','test-crown-0','test-trunk-1','test-crown-1'])
+        by_id={item['id']:item for item in props}
+        self.assertEqual(by_id['test-trunk-0']['mesh'],primitive('cylinder',radius=.12,height=1.2,segments=8))
+        self.assertEqual(by_id['test-crown-0']['mesh'],primitive('cone',radius=.65,height=1.6,segments=8))
+
+    def test_scatter_budget_failures_do_not_publish_partial_projects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            for label,parameters,budget in (
+                ('nodes',dict(width=20,depth=20,elevation=0,scatter_count=2),4),
+                ('spacing',dict(width=1,depth=1,elevation=0,scatter_count=1),10),
+            ):
+                destination=root/label
+                with self.subTest(reason=label),self.assertRaises(RigError):
+                    create_environment(destination,dict(recipe('terrain',**parameters),budget=budget))
+                self.assertFalse(destination.exists())
+            spacing=root/'custom-spacing'
+            with self.assertRaisesRegex(RigError,'Spacing must accommodate'):
+                create_environment(spacing,recipe('terrain',width=20,depth=20,scatter_count=1,
+                    scatter_primitive=dict(kind='box',dimensions=dict(width=1,height=1,depth=1))))
+            self.assertFalse(spacing.exists())
+
+    def test_scatter_triangle_budget_failure_does_not_publish(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination=Path(temporary)/'over-budget'
+            data=recipe('terrain',width=100,depth=100,resolution=5,elevation=0,
+                scatter_count=60,spacing=3,
+                scatter_primitive=dict(kind='sphere',dimensions=dict(segments=64,rings=32)))
+            with self.assertRaises(RigError):
+                create_environment(destination,dict(data,budget=121))
+            self.assertFalse(destination.exists())
+
+    def test_custom_terrain_props_follow_seeded_slope_and_clear_exclusions(self):
+        parameters=dict(width=24,depth=20,resolution=13,elevation=2,max_slope=20,
+                        scatter_count=12,spacing=3,scatter_slope=20,
+                        exclusions=[[-3,-3,3,3]],
+                        scatter_primitive=dict(kind='box',dimensions=dict(width=1.5,height=2,depth=1)))
+        recipe_data=recipe('terrain',**parameters)
+        objects=plan(recipe_data)
+        props=[item for item in objects if item['id'].startswith('test-prop-')]
+        self.assertEqual(len(props),12)
+        self.assertEqual([item['id'] for item in props],
+                         [f'test-prop-{index}' for index in range(12)])
+        terrain=Heightfield(width=24,depth=20,resolution=13,elevation=2,max_slope=20,seed=7)
+        for item in props:
+            x,y,z=item['position'];bounds=item['mesh'].bounds
+            self.assertAlmostEqual(y+bounds['minimum'][1],terrain.sample(x,z)['height'],places=8)
+            # Clearance includes the complete rectangular footprint, not its center.
+            self.assertTrue(x-0.75>=-3 or x+0.75<=3 or z-0.5>=-3 or z+0.5<=3)
+        with tempfile.TemporaryDirectory() as temporary:
+            project=Path(temporary)/'project'
+            create_environment(project,recipe_data)
+            bundle=load_project(project)
+            scene=bundle['documents'][bundle['project']['scenes'][-1]['path']]
+            reopened=[node for node in scene['nodes'] if node['id'].startswith('test-prop-')]
+            self.assertEqual([node['id'] for node in reopened],[item['id'] for item in props])
+            actual=load_meshes(project,bundle['project']['scenes'][-1]['path'])
+            for item in props:
+                self.assertEqual(actual[item['id']]['triangles'],item['mesh'].triangles)
+            for node in reopened:
+                x,y,z=node['transform']['translation']
+                local_min=actual[node['id']]['vertices']
+                self.assertAlmostEqual(y+min(vertex[1] for vertex in local_min),
+                                       terrain.sample(x,z)['height'],places=8)
+
+    def test_custom_terrain_dimensions_and_impossible_clearance_fail_atomically(self):
+        invalid=[dict(kind='box',dimensions=dict(width=0,height=1,depth=1)),
+                 dict(kind='box',dimensions=dict(width=1,height=1,depth=1,extra=True)),
+                 dict(kind='unsupported',dimensions={})]
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            for index,description in enumerate(invalid):
+                destination=root/f'invalid-{index}'
+                with self.subTest(description=description),self.assertRaises(RigError):
+                    create_environment(destination,recipe('terrain',scatter_count=1,scatter_primitive=description))
+                self.assertFalse(destination.exists())
+            destination=root/'impossible'
+            with self.assertRaises(RigError):
+                create_environment(destination,recipe('terrain',width=1,depth=1,scatter_count=1,
+                    scatter_primitive=dict(kind='box',dimensions=dict(width=4,height=1,depth=4))))
+            self.assertFalse(destination.exists())
+
+    def test_custom_scatter_manual_edit_survives_regeneration(self):
+        custom=dict(kind='box',dimensions=dict(width=1,height=2,depth=1))
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);source=root/'source'
+            data=recipe('terrain',width=20,depth=20,elevation=0,scatter_count=2,spacing=1.5,
+                        scatter_primitive=custom)
+            create_environment(source,data)
+            bundle=load_project(source);scene_ref=bundle['project']['scenes'][-1]
+            scene=bundle['documents'][scene_ref['path']]
+            target=next(node for node in scene['nodes'] if node['id']=='test-prop-0')
+            graph=SceneGraph(scene);transform=deepcopy(target['transform'])
+            transform['translation'][0]+=0.25;graph.set_transform(target['id'],transform)
+            edited=root/'edited'
+            snapshot_project(source,edited,graph,scene_path=scene_ref['path'],
+                expected_project_sha256=bundle['inventory']['project.json']['sha256'])
+            edited_bundle=load_project(edited)
+            edited_path=edited_bundle['project']['scenes'][-1]['path']
+            result=apply_recipe(edited,root/'regenerated',edited_path,data)
+            self.assertEqual(result['conflicts'],['test-prop-0'])
+            final=load_project(root/'regenerated')
+            final_scene=final['documents'][final['project']['scenes'][-1]['path']]
+            kept=next(node for node in final_scene['nodes'] if node['id']=='test-prop-0')
+            self.assertAlmostEqual(kept['transform']['translation'][0],transform['translation'][0])
+
     def test_malformed_parameters_are_structured_errors(self):
         for p in ({'kind':[],'dimensions':{}},{'kind':'box','dimensions':[]}):
             with self.assertRaises(RigError):plan(recipe('primitive',**p))
