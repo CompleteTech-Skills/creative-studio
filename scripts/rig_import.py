@@ -475,7 +475,7 @@ def _animated_axis_shape(name, inherited, rotation, scales, check_shear):
     return ratios[np.ix_(reference, reference)]*local_ratios, error
 
 
-def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale):
+def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale, repair_nodes):
     if not clips:return
     rest = {bone['id']: bone['rest'] for bone in skeleton['bones']}
     repaired_world = evaluate_fk(skeleton)
@@ -498,7 +498,8 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale):
             if scale_track or rotation_track:
                 if scale_track:
                     scale_before = _curve_controls(scale_track)
-                    _repair_scale_track(scale_track)
+                    if node in repair_nodes:
+                        _repair_scale_track(scale_track)
                     scale_after = _curve_controls(scale_track)
                 else:
                     scale_before = np.array([nodes[node].get('scale', [1, 1, 1])], dtype=float)
@@ -518,7 +519,8 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale):
             axis_bounds[bone] = _axis_drift(name, axis_bounds.get(parent, (0., 1.)), minimum, maximum, delta)
             # A local scale override preserves column angles. When parent axes
             # and local rotation stay at rest, skeleton validation covers shear.
-            check_shear = parent in moving_axes or rotation_track is not None
+            check_shear = (parent in moving_axes or rotation_track is not None) and not (
+                scale_track is not None and node not in repair_nodes)
             shape_bounds[bone] = _animated_axis_shape(name, shape_bounds.get(parent, root_shape),
                                                      _constant_rotation(rotation_track, rotation), scale_after, check_shear)
             if check_shear or scale_track:moving_axes.add(bone)
@@ -1588,7 +1590,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
         from rig_skinning import validate_skin
         for mesh in geometry.meshes:validate_skin(weights[mesh.id], mesh, skeleton, document.limits)
     if evened:
-        _repair_animation_clips(clips, skeleton, ids, parents, document.json['nodes'], world, scale)
+        _repair_animation_clips(clips, skeleton, ids, parents, document.json['nodes'], world, scale, repair_nodes)
         document.warnings.append('Bone scales whose axes differed only by rounding were evened out.')
     report = analyze_geometry(geometry, document.limits)
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,

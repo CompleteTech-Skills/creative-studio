@@ -996,38 +996,42 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         weights = builder.accessor([[.5, .5, 0, 0]]*3, 'VEC4')
         root = dict(scale=BLENDER_SCALE, children=[1])
         child = dict(translation=[0, 1, 0])
+        isolated = dict(scale=[1., 1., 1.])
         root_world = node_matrix(root)
         child_world = root_world @ node_matrix(child)
-        inverse = builder.accessor([np.linalg.inv(root_world), np.linalg.inv(child_world)], 'MAT4')
+        inverse = builder.accessor([np.linalg.inv(root_world), np.linalg.inv(child_world), np.eye(4)], 'MAT4')
         builder.json.update(
             meshes=[dict(primitives=[dict(attributes=dict(POSITION=pos, JOINTS_0=joints, WEIGHTS_0=weights))])],
-            nodes=[root, child, dict(mesh=0, skin=0)],
-            skins=[dict(joints=[0, 1], inverseBindMatrices=inverse)],
-            scenes=[dict(nodes=[0, 2])])
+            nodes=[root, child, isolated, dict(mesh=0, skin=0)],
+            skins=[dict(joints=[0, 1, 2], inverseBindMatrices=inverse)],
+            scenes=[dict(nodes=[0, 2, 3])])
         times = builder.accessor([0., 1.], 'SCALAR', bounds=True)
         scale_values = builder.accessor([BLENDER_SCALE, [1.000003, 1., 1.000024]], 'VEC3')
         angles = [0., .35, .8]
         rotation_values = builder.accessor([axis_angle([0, 0, 1], a) for a in angles], 'VEC4')
         builder.json['animations'] = [dict(
             name='bend', samplers=[dict(input=times, output=scale_values),
-                                   dict(input=builder.accessor([0., .5, 1.], 'SCALAR', bounds=True), output=rotation_values)],
+                                   dict(input=builder.accessor([0., .5, 1.], 'SCALAR', bounds=True), output=rotation_values),
+                                   dict(input=times, output=builder.accessor([[1.00001, 1., 1.00002],
+                                                                            [1.00002, 1., 1.00001]], 'VEC3'))],
             channels=[dict(sampler=0, target=dict(node=0, path='scale')),
-                      dict(sampler=1, target=dict(node=1, path='rotation'))])]
+                      dict(sampler=1, target=dict(node=1, path='rotation')),
+                      dict(sampler=2, target=dict(node=2, path='scale'))])]
         path = self.root/'two-joint-bend.glb'
         builder.write(path)
 
         model = load_character_model(path)
         bones = self.bones(model)
-        self.assertEqual(len(bones), 2)
-        np.testing.assert_allclose([bone['head'] for bone in bones], [[0, 0, 0], [0, 1, 0]], atol=1e-12)
+        self.assertEqual(len(bones), 3)
+        np.testing.assert_allclose([bone['head'] for bone in bones], [[0, 0, 0], [0, 1, 0], [0, 0, 0]], atol=1e-12)
         np.testing.assert_allclose(model.geometry.meshes[0].positions, positions, atol=1e-12)
         rest_worlds = evaluate_fk(model.skeleton)
-        source_inverses = [np.linalg.inv(root_world), np.linalg.inv(child_world)]
+        source_inverses = [np.linalg.inv(root_world), np.linalg.inv(child_world), np.eye(4)]
         source_skin = np.zeros((len(positions), 3))
         for vertex_index, vertex in enumerate(positions):
             point = np.append(vertex, 1.)
             for joint_index, bone in enumerate(bones):
-                weight = .5
+                weight = .5 if joint_index < 2 else 0.
                 source_skin[vertex_index] += weight * (rest_worlds[bone['id']] @ source_inverses[joint_index] @ point)[:3]
         np.testing.assert_allclose(source_skin, positions, atol=3e-5)
         scales = self.scales(model)
@@ -1036,6 +1040,11 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         clip = model.clips['bend']
         rotation = next(track for track in clip['tracks'] if track['path'] == 'rotation')
         scale = next(track for track in clip['tracks'] if track['path'] == 'scale')
+        isolated_id = next(bone['id'] for bone in bones if bone['evidence']['reference'] == 'glTF node 2')
+        isolated_scale = next(track for track in clip['tracks'] if track['target'] == isolated_id and track['path'] == 'scale')
+        expected_isolated_scales = np.array([[1.00001, 1., 1.00002],
+                                             [1.00002, 1., 1.00001]], dtype=np.float32).astype(float)
+        np.testing.assert_array_equal(isolated_scale['values'], expected_isolated_scales)
         for time in np.linspace(0, 1, 17):
             pose = {'bones': {rotation['target']: {'rotation': evaluate_track(rotation, time).tolist()},
                               scale['target']: {'scale': evaluate_track(scale, time).tolist()}}}
@@ -1070,7 +1079,7 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         model = load_character_model(self.chain([BLENDER_SCALE, [2, 2, 2], [1, 1.5, .5]]))
         np.testing.assert_allclose(self.scales(model)[1:], [[2, 2, 2], [1, 1.5, .5]], rtol=1e-12)
 
-    def test_scale_keys_lose_the_same_noise_and_keep_real_motion(self):
+    def test_unselected_scale_keys_keep_rounding_noise_and_real_motion(self):
         tangent, stretch = [.1, .2, .3], [1, 1.5, 1]
         for interpolation in ('LINEAR', 'STEP', 'CUBICSPLINE'):
             with self.subTest(interpolation=interpolation):
@@ -1081,7 +1090,7 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                                   scale_clips=[(1, (interpolation, [0, 1], keys))])
                 model = load_character_model(path)
                 track = model.clips['move']['tracks'][0]
-                np.testing.assert_allclose(track['values'][0], [np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
+                np.testing.assert_array_equal(track['values'][0], np.asarray(BLENDER_SCALE, dtype=np.float32).astype(float))
                 np.testing.assert_allclose(track['values'][1], stretch, rtol=1e-12)
                 if cubic:np.testing.assert_allclose(track['in_tangents'], [tangent]*2, rtol=1e-6)
                 pose = {'bones': {track['target']: {'scale': evaluate_track(track, .5).tolist()}}}
@@ -1175,7 +1184,7 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                 path = self.chain(scales, turns=[0]*24+[.8], clip=clip, all_scales=True)
                 with self.assertRaises(RigError) as caught:load_character_model(path)
                 self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
-                self.assertIn('animation world-axis drift', str(caught.exception))
+                self.assertIn('animation may contain shear', str(caught.exception))
 
     def test_repaired_child_translation_curves_keep_source_positions(self):
         rest = [0, 0, 1000]
