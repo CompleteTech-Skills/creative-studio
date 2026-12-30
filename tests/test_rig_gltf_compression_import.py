@@ -52,6 +52,34 @@ class QuantizationPredecodeTests(unittest.TestCase):
         result = predecode_quantization(source, output, limits=limits)
         return source, output, result
 
+    def test_rejects_duplicate_json_keys_with_shared_diagnostic(self):
+        binary = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype='<i2').tobytes()
+        doc = _document(binary)
+        doc['accessors'] = [dict(bufferView=0, componentType=5122, count=3, type='VEC3')]
+        raw = _glb(doc, binary)
+        json_length = struct.unpack_from('<I', raw, 12)[0]
+        json_data = raw[20:20 + json_length].rstrip(b' ').replace(
+            b'"accessors":[{', b'"accessors":[],"accessors":[{', 1)
+        json_data += b' ' * (-len(json_data) % 4)
+        binary_start = 20 + json_length + 8
+        binary_length = struct.unpack_from('<I', raw, binary_start - 8)[0]
+        binary_data = raw[binary_start:binary_start + binary_length]
+        raw = (struct.pack('<4sII', b'glTF', 2, 12 + 8 + len(json_data) + 8 + len(binary_data))
+               + struct.pack('<II', len(json_data), 0x4E4F534A) + json_data
+               + struct.pack('<II', len(binary_data), 0x004E4942) + binary_data)
+        with self.assertRaises(RigError) as caught:
+            self.convert(raw)
+        self.assertEqual(caught.exception.report['code'], 'RIG_JSON_DUPLICATE')
+
+    def test_rejects_nonfinite_json_with_shared_diagnostic(self):
+        binary = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype='<i2').tobytes()
+        doc = _document(binary)
+        doc['accessors'] = [dict(bufferView=0, componentType=5122, count=3, type='VEC3', min=[float('nan'), 0, 0])]
+        raw = _glb(doc, binary)
+        with self.assertRaises(RigError) as caught:
+            self.convert(raw)
+        self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+
     def test_signed_extrema_decode_to_float_and_keep_original_digest(self):
         points = np.array([[-32768, 0, 32767], [32767, -32768, 0], [0, 32767, -32768]], dtype='<i2')
         binary = points.tobytes()

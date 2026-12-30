@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS, merge_limits
-from rig_errors import MAX_JSON_BYTES, RigError, atomic_bytes, require
+from rig_errors import MAX_JSON_BYTES, RigError, atomic_bytes, decode_json, require
 from rig_gltf import read_gltf
 
 _EXTENSION = 'KHR_mesh_quantization'
@@ -41,7 +41,9 @@ def _glb(raw: bytes) -> tuple[dict, bytes]:
             binary = payload
     require(json_data is not None and binary is not None, 'RIG_GLB_BIN', 'A self-contained GLB needs JSON and BIN chunks.')
     try:
-        document = json.loads(json_data.decode('utf-8'))
+        document = decode_json(json_data)
+    except RigError:
+        raise
     except (UnicodeError, ValueError) as exc:
         raise RigError('RIG_GLB_JSON', 'Invalid GLB JSON.') from exc
     require(isinstance(document, dict) and document.get('asset', {}).get('version') == '2.0',
