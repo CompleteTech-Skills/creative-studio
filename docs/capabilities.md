@@ -89,6 +89,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Check physical material values, estimates and sources without a preset library or rendering. | Contract only | `pbr_library_contracts.py validate --file PRESET` | [PBR presets](../references/pbr-material-presets.md) |
 | Build Blender shaders and evaluate animated material and light parameters. | Works | `lookdev_blender`, `lookdev_tracks` | [Shaders](../references/lookdev-blender.md), [parameters](../references/lookdev-contracts.md) |
 | Process textures and UVs and generate seeded hair-card maps. | Works | `lookdev_textures`, `groom_textures.py` | [Texture operations](../references/lookdev-textures.md) |
+| Build bounded, deterministic eight-bit PNG mip derivative sets from exact texture source bytes. | Works | `lookdev_mip_assets.build_mip_assets` | [Compressed mip assets](../references/lookdev-mip-assets.md) |
 | Size and power studio lights from subject bounds. | Works | `lookdev_gaffer_presets` | [Lights](../references/lookdev-gaffer.md) |
 | Rotate scene-linear equirectangular HDR images and adjust their exposure in memory. | Works | `lookdev_hdri_gen.transform` | [HDRI yaw and exposure](../references/lookdev-hdri.md#python) |
 | Apply style recipes and grade colors with 3D lookup tables. | Works | `lookdev_styles`, `lookdev_cube_lut` | [Styles](../references/lookdev-styles.md), [LUTs](../references/lookdev-cube-lut.md) |
