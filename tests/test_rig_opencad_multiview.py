@@ -37,6 +37,43 @@ def parse_sheet(**kwargs):
 
 
 class MultiViewBlueprintTests(unittest.TestCase):
+    def test_large_cube_views_fit_their_cells_and_sheet(self):
+        vertices = np.array([(x, y, z) for z in (0, .1)
+                             for y in (0, .1) for x in (0, .1)])
+        faces = np.array([(0, 2, 3), (0, 3, 1), (4, 5, 7), (4, 7, 6),
+                          (0, 1, 5), (0, 5, 4), (1, 3, 7), (1, 7, 5),
+                          (3, 2, 6), (3, 6, 7), (2, 0, 4), (2, 4, 6)])
+        cube = Mesh('cube', vertices, faces, name='Cube')
+        for projection in ('first-angle', 'third-angle'):
+            with self.subTest(projection=projection):
+                root = ET.fromstring(blueprint.blueprint_sheet_svg(cube, projection=projection))
+                _, _, sheet_w, sheet_h = map(float, root.get('viewBox').split())
+                groups = root.findall('./%sg' % SVG)
+                origins = [tuple(map(float, g.get('transform')[10:-1].split())) for g in groups]
+                xs, ys = sorted({x for x, _ in origins}), sorted({y for _, y in origins})
+                cell_x, cell_y = xs[1] - xs[0], ys[1] - ys[0]
+                bounds = []
+                for group, (x, y) in zip(groups, origins):
+                    lines = group.findall('./%sline' % SVG)
+                    self.assertTrue(lines)
+                    px = [x + float(line.get(k)) for line in lines for k in ('x1', 'x2')]
+                    py = [y + float(line.get(k)) for line in lines for k in ('y1', 'y2')]
+                    left, right, top, bottom = min(px), max(px), min(py), max(py)
+                    for text in group.findall('./%stext' % SVG):
+                        if text.get('class') == 'dimension':
+                            bottom = max(bottom, y + float(text.get('y')) + float(text.get('font-size')))
+                    self.assertGreaterEqual(left, x)
+                    self.assertGreaterEqual(top, y)
+                    self.assertLessEqual(right, x + cell_x)
+                    self.assertLessEqual(bottom, y + cell_y)
+                    self.assertLessEqual(right, sheet_w)
+                    self.assertLessEqual(bottom, sheet_h)
+                    bounds.append((left, right, top, bottom))
+                for i, a in enumerate(bounds):
+                    for b in bounds[i + 1:]:
+                        self.assertTrue(a[1] <= b[0] or b[1] <= a[0] or
+                                        a[3] <= b[2] or b[3] <= a[2])
+
     def test_metric_views_and_first_third_angle_placement(self):
         _, third = parse_sheet(part_info={'title': 'Bracket'})
         _, first = parse_sheet(part_info={'title': 'Bracket'}, projection='first-angle')
