@@ -12,6 +12,7 @@ import numpy as np
 from pygltflib import GLTF2
 
 import director_assets as da
+import demonstrate_asset_recovery as recovery_demo
 from asset_library import AssetLibrary
 from rig_errors import RigError, sha256
 from rig_models import load_rig
@@ -313,3 +314,31 @@ class DirectorAssetTests(unittest.TestCase):
         self.assertEqual(set(diagnostic), {'code', 'message'})
         self.assertNotIn(private_path, output.getvalue())
         self.assertNotIn('Permission denied', output.getvalue())
+
+    def test_offline_missing_payload_recovery_rehearsal(self):
+        """Exercise relocation and exact-byte recovery on disposable libraries."""
+        destination = self.parent/'recovery-rehearsal'
+        report = recovery_demo.run_recovery_demo(destination)
+        report_path = destination/'report.json'
+        self.assertEqual(json.loads(report_path.read_text()), report)
+        with self.assertRaises(ValueError):
+            recovery_demo.run_recovery_demo(destination)
+        self.assertEqual(json.loads(report_path.read_text()), report)
+        self.assertTrue(report['fixture'])
+        self.assertFalse(report['production_approved'])
+        self.assertFalse(report['provider_executed'])
+        backup = report['backup']
+        self.assertTrue(backup['refs_exact'])
+        self.assertTrue(backup['manifests_exact'])
+        self.assertTrue(backup['payload_digests_exact'])
+        self.assertTrue(backup['rigged_glbs_decoded'])
+        recovery = report['recovery']
+        self.assertTrue(recovery['verified_resolution_failed'])
+        self.assertTrue(recovery['unrelated_assets_readable'])
+        self.assertTrue(recovery['wrong_bytes_refused'])
+        self.assertTrue(recovery['exact_bytes_recovered'])
+        self.assertTrue(recovery['measurements_restored'])
+        self.assertFalse(Path(recovery['affected_path']).is_absolute())
+        preservation = report['preservation']
+        self.assertTrue(preservation['source_unchanged'])
+        self.assertTrue(preservation['existing_destination_refused'])

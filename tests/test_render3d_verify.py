@@ -17,6 +17,7 @@ import zlib
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 from render3d_verify import verify_image,verify_result,decode_image
+from render3d_pass_consistency import analyze_passes
 from render3d_contracts import Render3DError
 from render3d_snapshot import Scene3DAdapter,create_snapshot
 from rig_errors import object_hash
@@ -258,6 +259,79 @@ class ImageVerification(unittest.TestCase):
         values=channels or dict(R=data,G=data,B=data,A=np.ones((2,3),dtype=dtype))
         with OpenEXR.File(header or {},values) as fixture:
             fixture.write(str(path))
+
+    def consistency_exr(self, path, channels, depth=32):
+        """Write a genuine scanline EXR for the numerical pass diagnostic."""
+        dtype=np.float16 if depth==16 else np.float32
+        values={name:np.asarray(value,dtype=dtype).reshape((2,2)) for name,value in channels.items()}
+        with OpenEXR.File({},values) as fixture:
+            fixture.write(str(path))
+
+    def consistency_fixture(self, root, *, depth_bits=32, frame='000001.exr'):
+        combined=root/frame
+        depth=root/'depth'/frame
+        normal=root/'normal'/frame
+        for path in (depth,normal): path.parent.mkdir(parents=True,exist_ok=True)
+        self.consistency_exr(combined,dict(R=[0,1,2,3],G=[0,1,2,3],B=[0,1,2,3],A=[0,.5,1,1]),depth_bits)
+        self.consistency_exr(depth,dict(Z=[0,0,0,4]),depth_bits)
+        self.consistency_exr(normal,dict(X=[0,0,-.6,-.8],Y=[0,0,.8,.8],Z=[0,0,0,.8]),depth_bits)
+        return combined,depth,normal
+
+    def test_pass_consistency_preserves_raw_values_and_separates_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            combined,depth,normal=self.consistency_fixture(Path(temporary),depth_bits=16)
+            output_spec=output('exr',16,alpha='straight',passes=['combined','depth','normal'])
+            # The foreground selector deliberately excludes transparent and partial pixels.
+            foreground=np.array([[False,False],[True,True]])
+            report=analyze_passes(combined,depth,normal,output=output_spec,resolution=[2,2],
+                                  foreground_mask=foreground,tolerance=.02,memory_bytes=2**20)
+            m=report['measurements']
+            self.assertEqual(m['foreground_pixels'],2)
+            self.assertEqual(m['depth_min'],0)
+            self.assertEqual(m['depth_max'],4)
+            self.assertEqual(m['depth_zero_count'],1)
+            self.assertAlmostEqual(m['normal_length_error_min'],0,places=3)
+            self.assertGreater(m['normal_length_error_max'],.3)
+            self.assertEqual(m['normal_outside_tolerance_count'],1)
+            self.assertEqual(m['transparent_pixel_count'],1)
+            self.assertEqual(m['partial_coverage_pixel_count'],1)
+            self.assertAlmostEqual(report['passes']['normal']['channels']['X']['minimum'],-.8,places=3)
+            self.assertEqual(report['passes']['combined']['channels']['R']['maximum'],3)
+            self.assertEqual(report['sha256']['combined'],hashlib.sha256(combined.read_bytes()).hexdigest())
+            self.assertEqual(report['sha256']['depth'],hashlib.sha256(depth.read_bytes()).hexdigest())
+            self.assertEqual(report['sha256']['normal'],hashlib.sha256(normal.read_bytes()).hexdigest())
+
+    def test_pass_consistency_finds_short_vectors_and_rejects_bad_frame_or_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            combined,depth,normal=self.consistency_fixture(root)
+            self.consistency_exr(normal,dict(X=[0,0,0,.8],Y=[0,0,.6,.8],Z=[0,0,.79,.8]))
+            output_spec=output('exr',32,alpha='straight',passes=['combined','depth','normal'])
+            foreground=np.array([[False,False],[True,True]])
+            report=analyze_passes(combined,depth,normal,output=output_spec,resolution=[2,2],
+                                  foreground_mask=foreground,tolerance=.05,memory_bytes=2**20)
+            self.assertEqual(report['measurements']['normal_outside_tolerance_count'],1)
+            # Same dimensions and channels are insufficient when one pass is another frame.
+            other=root/'depth'/'000002.exr'
+            self.consistency_exr(other,dict(Z=[0,0,2,4]))
+            with self.assertRaisesRegex(Render3DError,'frame|identity'):
+                analyze_passes(combined,other,normal,output=output_spec,resolution=[2,2],
+                               foreground_mask=foreground,tolerance=.05,memory_bytes=2**20)
+            with self.assertRaisesRegex(Render3DError,'budget|memory|exceed'):
+                analyze_passes(combined,depth,normal,output=output_spec,resolution=[2,2],
+                               foreground_mask=foreground,tolerance=.05,memory_bytes=1)
+
+    def test_pass_consistency_rejects_empty_foreground_and_unsupported_encoding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            combined,depth,normal=self.consistency_fixture(Path(temporary))
+            output_spec=output('exr',32,alpha='straight',passes=['combined','depth','normal'])
+            with self.assertRaisesRegex(Render3DError,'empty|foreground|measurement'):
+                analyze_passes(combined,depth,normal,output=output_spec,resolution=[2,2],
+                               foreground_mask=np.zeros((2,2),dtype=bool),tolerance=.01,memory_bytes=2**20)
+            output_spec['format']='png'
+            with self.assertRaisesRegex(Render3DError,'unsupported|EXR|encoding'):
+                analyze_passes(combined,depth,normal,output=output_spec,resolution=[2,2],
+                               foreground_mask=np.ones((2,2),dtype=bool),tolerance=.01,memory_bytes=2**20)
 
     def test_native_metadata_and_complete_header_refusals(self):
         with tempfile.TemporaryDirectory() as temporary:

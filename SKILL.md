@@ -92,6 +92,7 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
 - [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset)
+- [Asset-library recovery rehearsal](references/asset-library-recovery-demo.md)
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
@@ -130,7 +131,7 @@ Read [3D foundations](references/3d-foundations.md) before writing versioned 3D 
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - [Studio gaffer rigs](references/lookdev-gaffer.md) size and power lights from world bounds.
 - [Generate HDR environments](references/lookdev-hdri.md).
-- See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
+- See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits. See [pass consistency diagnostics](references/render3d-pass-consistency.md) for raw depth and normal measurements across matched EXR passes.
 - [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.

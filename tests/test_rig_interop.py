@@ -40,6 +40,75 @@ class RigInterchangeTests(unittest.TestCase):
             doc=read_gltf(output).json;attrs=doc['meshes'][0]['primitives'][0]['attributes']
             self.assertIn('JOINTS_0',attrs);self.assertIn('WEIGHTS_0',attrs);self.assertIn('inverseBindMatrices',doc['skins'][0])
             self.assertGreater(len(doc['animations'][0]['channels']),0)
+    def test_detailed_import_comparison_samples_authored_times_and_localizes_loss(self):
+        from rig_animation import clip_from_poses
+        from rig_skeleton import neutral_pose
+        poses=[]
+        for weight in (0.,1.,0.,0.):
+            pose=neutral_pose(self.rig.skeleton)
+            pose['morphs']={self.rig.geometry.meshes[0].id:{'blink':weight}}
+            poses.append(pose)
+        self.rig.clips['blink-gesture']=clip_from_poses(
+            self.rig,'blink-gesture',[0.,.311,.329,.8],poses,fps=24)
+        bend_poses=[]
+        bend_bone=next(b for b in self.rig.skeleton['bones'] if b['id']=='b1')
+        for angle in (0.,.7,0.,0.):
+            pose=neutral_pose(self.rig.skeleton)
+            pose['bones']['b1']={'rotation':[0.,0.,np.sin(angle/2),np.cos(angle/2)]}
+            bend_poses.append(pose)
+        self.rig.clips['brief-bend']=clip_from_poses(
+            self.rig,'brief-bend',[0.,.271,.293,.8],bend_poses,fps=24)
+        output=Path(self.temp.name)/'detailed.glb';export_gltf(self.rig,output)
+        imported=load_character_model(output)
+        # Existing clips provide both bone animation and the authored blink morph
+        # channel; the detailed mode must retain the default diagnostic contract.
+        baseline=compare_imported(self.rig,imported)
+        detailed=compare_imported(self.rig,imported,detailed=True,max_samples=10000)
+        self.assertEqual(detailed['independent'],False)
+        self.assertTrue(detailed['ok'])
+        self.assertEqual(detailed['tolerance_m'],baseline['tolerance_m'])
+        self.assertEqual(detailed['missing_clips'],[])
+        self.assertEqual(detailed['unexpected_clips'],[])
+        self.assertEqual(detailed['duration_discrepancies'],{})
+        self.assertGreater(detailed['sample_count'],baseline['mesh_samples'])
+        self.assertIn('clip',detailed['worst_sample'])
+        self.assertIn('time_s',detailed['worst_sample'])
+        self.assertIn('mesh',detailed['worst_sample'])
+        # Removing the authored blink gesture must identify its clip, time and mesh.
+        blink=next(t for t in imported.clips['blink-gesture']['tracks'] if t['path']=='weights')
+        blink['values']=[[0.] for _ in blink['values']]
+        lost=compare_imported(self.rig,imported,detailed=True,max_samples=10000)
+        self.assertFalse(lost['ok'])
+        self.assertEqual(lost['worst_sample']['clip'],'blink-gesture')
+        self.assertAlmostEqual(lost['worst_sample']['time_s'],.311)
+        self.assertEqual(lost['worst_sample']['mesh'],self.rig.geometry.meshes[0].id)
+        # The brief bone gesture is independently sampled and localized too.
+        bend=next(t for t in imported.clips['brief-bend']['tracks'] if t['target']=='b1' and t['path']=='rotation')
+        rest_rotation=bend_bone['rest']['rotation']
+        bend['values']=[list(rest_rotation) for _ in bend['values']]
+        lost_bend=compare_imported(self.rig,imported,detailed=True,max_samples=10000)
+        self.assertFalse(lost_bend['ok'])
+        self.assertEqual(lost_bend['worst_sample']['clip'],'brief-bend')
+        self.assertAlmostEqual(lost_bend['worst_sample']['time_s'],.271)
+        self.assertEqual(lost_bend['worst_sample']['mesh'],self.rig.geometry.meshes[0].id)
+        # Removing a whole named gesture must report the clip as missing.
+        del imported.clips['bend']
+        missing=compare_imported(self.rig,imported,detailed=True,max_samples=10000)
+        self.assertFalse(missing['ok'])
+        self.assertIn('bend',missing['missing_clips'])
+        inventory=load_character_model(output)
+        inventory.clips['unexpected']=deepcopy(inventory.clips['bend'])
+        inventory.clips['bend']['duration']+=.1
+        discrepant=compare_imported(self.rig,inventory,detailed=True,max_samples=10000)
+        self.assertIn('unexpected',discrepant['unexpected_clips'])
+        self.assertIn('bend',discrepant['duration_discrepancies'])
+
+    def test_detailed_import_comparison_enforces_sample_budget(self):
+        output=Path(self.temp.name)/'budget.glb';export_gltf(self.rig,output)
+        imported=load_character_model(output)
+        with self.assertRaises(RigError) as caught:
+            compare_imported(self.rig,imported,detailed=True,max_samples=1)
+        self.assertIn('sample',str(caught.exception).lower())
     def test_embedded_texture_bytes_and_uv_preserved(self):
         geometry=deepcopy(self.rig.geometry);buffer=io.BytesIO();Image.new('RGBA',(2,2),(255,30,50,255)).save(buffer,format='PNG')
         geometry.images=[TextureImage('fixture.png','image/png',buffer.getvalue())];geometry.textures=[dict(source=0)]
