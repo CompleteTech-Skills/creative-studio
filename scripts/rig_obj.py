@@ -1,6 +1,7 @@
 """Local OBJ/MTL geometry importer. OBJ has no skeleton/animation preservation."""
 from __future__ import annotations
 
+import codecs
 import math
 import hashlib
 from pathlib import Path
@@ -11,6 +12,9 @@ from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require, safe_path, slug, normalize_root
 from rig_geometry import analyze_geometry
 from rig_models import Geometry, Mesh, TextureImage, validate_geometry
+
+# OBJ has no metadata, only comments. This exact line carries the test fixture mark.
+FIXTURE_COMMENT = '# hatchSource {"fixture":true}'
 
 
 def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometry_only=False):
@@ -59,6 +63,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
     require(math.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'OBJ scale must be positive.')
     vertices, uv, normals, groups, dependencies = [], [], [], {}, [path]
     materials = [dict(name='Default material')];material_ids = {'default': 0};images = [];textures = []
+    fixture = False
     total_texture_pixels = 0
     current_group, current_material = ('' if geometry_only else 'mesh'), 0
     current_object = None
@@ -106,14 +111,21 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
                 textures.append(dict(source=len(images)-1))
                 material['pbrMetallicRoughness']['baseColorTexture'] = dict(index=len(textures)-1)
 
-    for line in entry_bytes.decode('utf-8').splitlines():
+    # Split before decoding so only CR, LF and CRLF end an OBJ comment.
+    for raw_line in entry_bytes.removeprefix(codecs.BOM_UTF8).splitlines():
+        line = raw_line.decode('utf-8')
         if geometry_only:
             check_deadline()
+        if line == FIXTURE_COMMENT:
+            fixture = True
+            continue
+        if geometry_only:
             record = line.partition('#')[0].lstrip()
             fields = record.split()
         else:
             fields = shlex.split(line, comments=True)
-        if not fields:continue
+        if not fields:
+            continue
         key, values = fields[0], fields[1:]
         if geometry_only:
             require(key not in ('mtllib', 'usemtl'), 'RIG_OBJ_MATERIAL',
@@ -223,14 +235,14 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
             require(np.all(lengths > 1e-8), 'RIG_NORMAL', 'OBJ normals cannot be zero.')
             attributes['NORMAL'] = n / lengths[:, None]
         meshes.append(Mesh(f'{slug(name)}-{i}', np.asarray(position_array, dtype=float)*scale,
-                           np.asarray(triangles, dtype=np.int64), material, attributes, name=name))
+                           np.asarray(triangles, dtype=np.int64), material, attributes, name=name, fixture=fixture))
     geometry = Geometry(meshes, materials, images, textures)
     validate_geometry(geometry, limits)
     if geometry_only:
         check_deadline()
-        return ImportedModel(geometry, dependencies, report={'obj_partitions': obj_partitions})
+        return ImportedModel(geometry, dependencies, report={'obj_partitions': obj_partitions, 'fixture': fixture})
     report = analyze_geometry(geometry, limits)
-    report.update(import_format='.obj', scale_conversion=scale, preserved_existing_rig=False, preserved_animation_clips=0,
+    report.update(import_format='.obj', fixture=fixture, scale_conversion=scale, preserved_existing_rig=False, preserved_animation_clips=0,
                   source_sha256=hashlib.sha256(entry_bytes).hexdigest(), warnings=['OBJ imports geometry/materials only; skeletons and animations are not present in this format.',
                     'Planar simple polygons are ear-clipped; OBJ bottom-left UVs are converted to glTF top-left UVs.'])
     return ImportedModel(geometry, list(dict.fromkeys(dependencies)), report=report)

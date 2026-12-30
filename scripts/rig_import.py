@@ -14,7 +14,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, require, slug, timestamp
 from rig_geometry import analyze_geometry, vertex_normals
-from rig_gltf import GltfDocument, _index, extras_object, node_matrix, read_gltf, scene_graph
+from rig_gltf import GltfDocument, _index, asset_is_fixture, extras_object, node_matrix, read_gltf, scene_graph
 from rig_math import EPS, IDENTITY_Q, decompose, qmatrix, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import evaluate_fk, validate_skeleton
@@ -1554,8 +1554,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,
                   preserved_existing_rig=skeleton is not None, preserved_animation_clips=len(clips),
                   source_sha256=document.source_sha256, warnings=document.warnings)
-    report['fixture'] = any(bool(extras_object(document.json['asset'], key).get('fixture'))
-                            for key in ('hatchSource', 'hatchRig'))
+    report['fixture'] = asset_is_fixture(document.json['asset'])
     if _animation_targets is not None:
         _animation_targets.update(bones=ids, meshes=node_meshes)
     return ImportedModel(geometry, document.dependencies, skeleton, weights, clips, report)
@@ -1569,16 +1568,20 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
     suffix = path.suffix.lower()
     if suffix == '.obj':
         from rig_obj import import_obj
-        return import_obj(path, scale=scale, limits=limits, source_reader=source_reader)
-    if suffix == '.blend':
+        model = import_obj(path, scale=scale, limits=limits, source_reader=source_reader)
+    elif suffix == '.blend':
         require(source_reader is None, 'RIG_SOURCE_READER', 'Controlled source readers support GLB, glTF and OBJ only.')
         from rig_blender import import_blend
-        return import_blend(path, scale=scale, limits=limits, executable=blender)
-    require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    try:
-        return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                           _animation_targets=_animation_targets)
-    except RigError:
-        raise
-    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
-        raise RigError('RIG_GLTF_DECODE', 'Malformed glTF data: ' + type(exc).__name__) from None
+        model = import_blend(path, scale=scale, limits=limits, executable=blender)
+    else:
+        require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
+        try:
+            model = _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
+                                _animation_targets=_animation_targets)
+        except RigError:
+            raise
+        except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+            raise RigError('RIG_GLTF_DECODE', 'Malformed glTF data: ' + type(exc).__name__) from None
+    if model.report.get('fixture'):
+        model.geometry.mark_fixture()
+    return model

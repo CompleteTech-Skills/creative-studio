@@ -211,6 +211,12 @@ def extras_object(item: dict, *keys: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def asset_is_fixture(asset: dict) -> bool:
+    """Only an explicit JSON boolean marks a source or rig as a fixture."""
+    return any(extras_object(asset, key).get('fixture') is True
+               for key in ('hatchSource', 'hatchRig'))
+
+
 def node_matrix(node: dict) -> np.ndarray:
     if 'matrix' in node:
         require(not set(node) & {'translation', 'rotation', 'scale'}, 'RIG_GLTF_TRANSFORM', 'A node cannot combine matrix and TRS.')
@@ -539,20 +545,23 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     return mesh_nodes
 
 
-def build_static_gltf(geometry, *, generate_normals=True, include_materials=True):
+def build_static_gltf(geometry, *, generate_normals=True, include_materials=True, provenance=None):
     """Build a self-contained glTF document and buffer from unrigged geometry."""
     builder = GltfBuilder()
     nodes = _export_geometry(builder, geometry, generate_normals=generate_normals,
                              include_materials=include_materials)
     builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
     builder.json['buffers'] = [dict(byteLength=len(builder.binary))]
+    if geometry.fixture:
+        provenance = {**(provenance or {}), 'fixture': True}
+    if provenance:
+        builder.json['asset']['extras'] = dict(hatchSource=provenance)
     return builder
 
 
 def export_geometry(geometry, destination: str | Path, *, provenance=None) -> dict:
     """Export actual unrigged input geometry for reproducible import demonstrations."""
-    builder = build_static_gltf(geometry)
-    if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
+    builder = build_static_gltf(geometry, provenance=provenance)
     output = builder.write(destination)
     return dict(path=str(destination), sha256=output.sha256, vertices=geometry.vertex_count, skinned=False,
                 **_size_warnings(output))
@@ -607,7 +616,7 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
             extras=dict(hatch=dict(loop=clip['loop'], root_motion=clip['root_motion'], events=clip['events'], contacts=clip['contacts']))))
     require(key_count <= rig.manifest.get('limits', DEFAULT_LIMITS)['keyframes'], 'RIG_LIMIT_KEYFRAMES', 'Baked export exceeds the keyframe budget.')
     builder.json['asset']['extras'] = dict(hatchRig=dict(id=rig.manifest['id'], version=rig.manifest['version'],
-        sha256=rig_signature(rig.manifest), fixture=rig.manifest['source']['fixture'],
+        sha256=rig_signature(rig.manifest), fixture=rig.manifest['source']['fixture'] or rig.geometry.fixture,
         source_sha256=rig.manifest['source']['sha256'], review_status=rig.manifest['review']['status'],
         authoring_controls='Native/Blender only; exported joint and morph channels are evaluated motion.'))
     output = builder.write(destination)

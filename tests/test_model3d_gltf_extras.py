@@ -79,6 +79,16 @@ class GltfExtrasTests(unittest.TestCase):
                     model = self.load(lambda document: document['asset'].update(extras=extras))
                     self.assertIs(model.report['fixture'], marked)
 
+    def test_only_boolean_true_marks_meshes_alongside_unrelated_metadata(self):
+        for key, other in (('hatchSource', 'hatchRig'), ('hatchRig', 'hatchSource')):
+            for value in ('true', 1, True):
+                with self.subTest(key=key, value=value):
+                    extras = {key: {'fixture': value}, other: ['notes']}
+                    model = self.load(lambda document: document['asset'].update(extras=extras))
+                    self.assertIs(model.report['fixture'], value is True)
+                    for mesh in model.geometry.meshes:
+                        self.assertIs(mesh.fixture, value is True)
+
     def test_model_and_rig_imports_accept_them_too(self):
         for index, extras in enumerate(('made by hand', None, {'hatchSource': None}, {'hatchRig': 'text'})):
             with self.subTest(extras=extras):

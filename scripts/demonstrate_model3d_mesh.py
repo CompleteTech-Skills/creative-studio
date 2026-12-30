@@ -33,6 +33,7 @@ def demonstrate(destination):
         records = []
         for kind in ('box', 'plane', 'sphere', 'cylinder', 'cone', 'torus'):
             original = primitive(kind, name=kind)
+            original.mesh.fixture = True
             transform = conversion_matrix(source_basis='right-handed-z-up', unit_scale=.01,
                                           pivot=[.25, -.5, 1], translation=[1, 2, 3])
             editable = transform_editable(original, transform)

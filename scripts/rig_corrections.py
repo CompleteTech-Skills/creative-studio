@@ -1,12 +1,13 @@
 """Hash-bound manual corrections; geometry and original sources remain immutable."""
 from __future__ import annotations
+from contextlib import nullcontext
 from copy import deepcopy
 from fractions import Fraction
 import math
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import RigError, atomic_json, job_lock, object_hash, require, safe_path, sha256
-from rig_jobs import next_version, save_rig
+from rig_errors import RigError, require
+from rig_jobs import _revision_writer, _save_rig_locked, next_version
 from rig_models import load_rig, rig_signature
 from rig_skeleton import evaluate_fk, hierarchy_order, skeleton_from_heads, validate_skeleton
 from rig_math import bone_matrix, decompose, transform_matrix
@@ -138,18 +139,19 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
 
     Persisted corrections must also bind the current saved rig under its writer lock.
     """
-    if not persist:
-        return _apply_rig_corrections(rig, correction, persist=False, resolve_template=resolve_template)
-    require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
-    with job_lock(rig.root):
+    writer = _revision_writer(rig) if persist else nullcontext()
+    with writer as reuses_step_lock:
         validate_correction_binding(rig, correction)
-        validate_correction_binding(load_rig(rig.root), correction)
-        return _apply_rig_corrections(rig, correction, resolve_template=resolve_template)
+        # run_step already loaded the rig that owns this lock.
+        if persist and not reuses_step_lock:
+            validate_correction_binding(load_rig(rig.root), correction)
+        result, invalidated = _apply_rig_corrections(rig, correction, resolve_template=resolve_template)
+        if persist:
+            _save_rig_locked(result, operation='manual-correction', _correction=correction)
+    return result, dict(invalidated=invalidated, rig_sha256=rig_signature(result.manifest), source_preserved=True)
 
 
-def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
-    """Shared implementation; persisted callers must already hold the job lock."""
-    validate_correction_binding(rig, correction)
+def _apply_rig_corrections(rig, correction, *, resolve_template):
     result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
     previous_skeleton=rig.manifest['skeleton']
     specs=[];evidence={};original_ids={};corrected_elements=set()
@@ -388,7 +390,4 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
     require(set(result.manifest['facial']['eyes']) <= bone_ids,'RIG_EYE_REFERENCE','Eye control bone is missing.')
     from rig_facial import validate_eyelid_bindings
     validate_eyelid_bindings(result)
-    if persist:
-        digest=object_hash(correction);atomic_json(safe_path(result.root,'rig/corrections/'+digest+'.json'),correction)
-        save_rig(result,operation='manual-correction')
-    return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True)
+    return result, invalidated

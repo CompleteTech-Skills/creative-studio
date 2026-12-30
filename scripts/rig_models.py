@@ -32,6 +32,8 @@ class Mesh:
     region: str = ''
     source_node: int = -1
     morph_defaults: dict[str, float] = field(default_factory=dict)
+    # Test material. Copies and combined geometry keep it, so exports can write it.
+    fixture: bool = False
 
 
 @dataclass
@@ -60,6 +62,15 @@ class Geometry:
 
     def by_id(self) -> dict[str, Mesh]:
         return {mesh.id: mesh for mesh in self.meshes}
+
+    @property
+    def fixture(self) -> bool:
+        """One marked mesh marks the whole, because a file has one mark."""
+        return any(mesh.fixture for mesh in self.meshes)
+
+    def mark_fixture(self) -> None:
+        for mesh in self.meshes:
+            mesh.fixture = True
 
 
 @dataclass
@@ -270,6 +281,7 @@ def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
     bindings = _validate_materials(geometry)
     allocation = 0
     for mesh in geometry.meshes:
+        require(type(mesh.fixture) is bool, 'RIG_FIXTURE', 'The test fixture mark must be true or false.', asset=mesh.id)
         v, f = np.asarray(mesh.positions), np.asarray(mesh.triangles)
         require(v.ndim == 2 and v.shape[1] == 3 and len(v) > 0 and np.isfinite(v).all(),
                 'RIG_VERTICES', 'Mesh positions must be nonempty finite Nx3 arrays.', asset=mesh.id)
@@ -351,12 +363,14 @@ def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash
     return metadata, arrays
 
 
-def _store(root: Path, folder: str, payload: bytes) -> dict:
+def _store(root: Path, folder: str, payload: bytes, stage_blob=None) -> dict:
     digest = hashlib.sha256(payload).hexdigest()
     name = folder + '/' + digest + '.npz'
     target = safe_path(root, name)
     if target.exists():
         require(sha256(target) == digest, 'RIG_HASH', 'Content-addressed data was modified.', asset=name)
+    elif stage_blob is not None:
+        stage_blob(name, payload)
     else:
         atomic_bytes(target, payload)
     return dict(path=name, sha256=digest)
@@ -394,7 +408,7 @@ def _portable_vertex_data(values: np.ndarray, asset: str) -> np.ndarray:
     return stored
 
 
-def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
+def save_geometry(root: Path, geometry: Geometry, limits=None, *, stage_blob=None) -> dict:
     """Store portable geometry, raising RIG_GEOMETRY_PRECISION for unsafe narrowing."""
     validate_geometry(geometry, limits)
     arrays, meshes = {}, []
@@ -417,13 +431,16 @@ def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
         meshes.append(dict(id=mesh.id, name=mesh.name, region=mesh.region, source_node=mesh.source_node,
                            material=mesh.material, positions=prefix+'.positions', triangles=prefix+'.triangles',
                            attributes=attributes, morphs=morphs, morph_defaults=mesh.morph_defaults))
+        if mesh.fixture:
+            meshes[-1]['fixture'] = True
     images = []
     for i, image in enumerate(geometry.images):
         name = f'image{i}'; arrays[name] = np.frombuffer(image.data, dtype='u1')
         images.append(dict(name=image.name, mime_type=image.mime_type, data=name))
     metadata = dict(schema_version=1, meshes=meshes, materials=geometry.materials, images=images,
                     textures=geometry.textures, samplers=geometry.samplers, extensions_used=geometry.extensions_used)
-    return dict(schema_version=1, version='1.0.0', data=_store(Path(root), 'geometry', _binary_bundle(metadata, arrays)),
+    data = _store(Path(root), 'geometry', _binary_bundle(metadata, arrays), stage_blob)
+    return dict(schema_version=1, version='1.0.0', data=data,
                 meshes=[m.id for m in geometry.meshes], vertices=geometry.vertex_count, triangles=geometry.triangle_count)
 
 
@@ -441,7 +458,8 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
         meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
                        {k: arrays[v] for k, v in m['attributes'].items()},
                        {k: {s: arrays[v] for s, v in fields.items()} for k, fields in m['morphs'].items()},
-                       m['name'], m['region'], m['source_node'], m.get('morph_defaults', {})) for m in meta['meshes']]
+                       m['name'], m['region'], m['source_node'], m.get('morph_defaults', {}),
+                       m.get('fixture', False)) for m in meta['meshes']]
         # Distinct image metadata can legally share one native byte vector. Retain
         # one immutable byte copy per data key, not an unbudgeted copy per reference.
         encoded_images = {}
@@ -456,12 +474,12 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
         return value
 
 
-def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
+def save_weights(root: Path, weights: SkinWeights, version='1.0.0', *, stage_blob=None) -> dict:
     metadata = dict(schema_version=1, mesh=weights.mesh, joints=weights.joints)
     arrays = dict(indices=np.asarray(weights.indices, dtype='<u2'), weights=np.asarray(weights.weights, dtype='<f8'),
                   inverse_bind=np.asarray(weights.inverse_bind, dtype='<f8'), locked=np.asarray(weights.locked, dtype='<u4'))
     return dict(schema_version=1, id=weights.mesh+'-skin', version=version, mesh=weights.mesh, joints=weights.joints,
-                data=_store(Path(root), 'rig/weights', _binary_bundle(metadata, arrays)), method=weights.method,
+                data=_store(Path(root), 'rig/weights', _binary_bundle(metadata, arrays), stage_blob), method=weights.method,
                 locked_vertices=weights.locked.tolist(), fallback_reason=weights.fallback_reason)
 
 
@@ -551,8 +569,14 @@ def _check_clip_load_limits(clip, limits, keyframes):
 
 
 def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_targets=None,
-                    captured_manifest_bytes=None, inspect_admission=None):
+                    captured_manifest_bytes=None, inspect_admission=None, staged_files=None):
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
+
+    def blob_path(name):
+        if staged_files is not None and name in staged_files:
+            return staged_files[name]
+        return safe_path(root, name, exists=True)
+
     budget = LoadBudget(limits)
     budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
     budget.json(safe_path(root, 'identity.json', exists=True),
@@ -567,7 +591,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     require(len(manifest['animations']) <= limits['clips'], 'RIG_LIMIT_CLIPS', 'Animation count exceeds the load budget.')
     inventory = {}
     for descriptor, kind in [(manifest['geometry'], 'geometry')] + [(d, 'skin') for d in manifest['skins']]:
-        path = safe_path(root, descriptor['data']['path'], exists=True)
+        path = blob_path(descriptor['data']['path'])
         meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'], kind)
         shape = _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
         if inspect_admission is not None:
@@ -585,7 +609,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
                 inventory['skin_joints'] = inventory.get('skin_joints', 0) + len(meta['joints'])
     keyframes = channels = 0
     for descriptor in manifest['animations']:
-        clip = validate_contract(budget.json(safe_path(root, descriptor['path'], exists=True),
+        clip = validate_contract(budget.json(blob_path(descriptor['path']),
                                  expected_hash=descriptor['sha256']), 'AnimationClip')
         keyframes = _check_clip_load_limits(clip, limits, keyframes)
         if inspect_admission is not None:
@@ -601,6 +625,35 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
         inventory.update(clip_channels=channels)
         inspect_admission(budget.relative_paths(root), inventory, budget.report(), dict(limits))
     return budget.report()
+
+
+def validate_rig_identity(root, manifest, budget):
+    """Check the proposed or loaded manifest against the immutable source record."""
+    require(budget.hash(safe_path(root, 'identity.json', exists=True)) == manifest['character']['identity_sha256'],
+            'RIG_IDENTITY_CHANGED', 'Character identity bytes differ from the manifest.')
+    identity = budget.json(safe_path(root, 'identity.json', exists=True),
+                           expected_hash=manifest['character']['identity_sha256'], hash_code='RIG_IDENTITY_CHANGED')
+    require(isinstance(identity, dict) and set(identity) == {
+                'schema_version', 'id', 'source_sha256', 'fixture', 'origin',
+                'attribution', 'coordinate_system', 'import_scale', 'approved_artwork'},
+            'RIG_IDENTITY_SCHEMA', 'Identity must contain the complete versioned source record.')
+    require(type(identity['schema_version']) is int and identity['schema_version'] == 1
+            and isinstance(identity['id'], str) and isinstance(identity['source_sha256'], str)
+            and isinstance(identity['origin'], str) and type(identity['fixture']) is bool
+            and type(identity['approved_artwork']) is bool
+            and isinstance(identity['attribution'], str) and 0 < len(identity['attribution']) <= 4096
+            and identity['coordinate_system'] == COORDINATES
+            # Older writers could persist True for unit scale. Its exact bytes remain hash-bound.
+            and (identity['import_scale'] is True or valid_import_scale(identity['import_scale'])),
+            'RIG_IDENTITY_SCHEMA', 'Identity fields do not match the supported source contract.')
+    require(identity['id']==manifest['character']['id']==manifest['id'] and identity['fixture'] is manifest['source']['fixture']
+            and identity['source_sha256']==manifest['source']['sha256'] and identity['origin']==manifest['source']['origin'],
+            'RIG_IDENTITY_CHANGED','Source origin, fixture classification and character identity must match their immutable record.')
+
+
+def validate_rig_fixture(manifest, geometry):
+    require(manifest['source']['fixture'] or not geometry.fixture, 'RIG_FIXTURE',
+            'Test fixture geometry needs a rig marked as a test fixture; import the combined model as a new rig.')
 
 
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
@@ -637,26 +690,7 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     budget = LoadBudget(limits)
     # Count the already parsed manifest in the live aggregate as well.
     budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
-    require(budget.hash(safe_path(root, 'identity.json', exists=True)) == manifest['character']['identity_sha256'],
-            'RIG_IDENTITY_CHANGED', 'Character identity bytes differ from the manifest.')
-    identity = budget.json(safe_path(root, 'identity.json', exists=True),
-                           expected_hash=manifest['character']['identity_sha256'], hash_code='RIG_IDENTITY_CHANGED')
-    require(isinstance(identity, dict) and set(identity) == {
-                'schema_version', 'id', 'source_sha256', 'fixture', 'origin',
-                'attribution', 'coordinate_system', 'import_scale', 'approved_artwork'},
-            'RIG_IDENTITY_SCHEMA', 'Identity must contain the complete versioned source record.')
-    require(type(identity['schema_version']) is int and identity['schema_version'] == 1
-            and isinstance(identity['id'], str) and isinstance(identity['source_sha256'], str)
-            and isinstance(identity['origin'], str) and type(identity['fixture']) is bool
-            and type(identity['approved_artwork']) is bool
-            and isinstance(identity['attribution'], str) and 0 < len(identity['attribution']) <= 4096
-            and identity['coordinate_system'] == COORDINATES
-            # Older writers could persist True for unit scale. Its exact bytes remain hash-bound.
-            and (identity['import_scale'] is True or valid_import_scale(identity['import_scale'])),
-            'RIG_IDENTITY_SCHEMA', 'Identity fields do not match the supported source contract.')
-    require(identity['id']==manifest['character']['id']==manifest['id'] and identity['fixture']==manifest['source']['fixture']
-            and identity['source_sha256']==manifest['source']['sha256'] and identity['origin']==manifest['source']['origin'],
-            'RIG_IDENTITY_CHANGED','Source origin, fixture classification and character identity must match their immutable record.')
+    validate_rig_identity(root, manifest, budget)
     dependencies=manifest['source']['dependencies']
     require(len({d['path'] for d in dependencies})==len(dependencies),'RIG_SOURCE_INVENTORY','Source inventory repeats a path.')
     require(any(d['path']==manifest['source']['path'] and d['sha256']==manifest['source']['sha256'] for d in dependencies),
@@ -672,6 +706,9 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
                     'Original source changed; dependent rig evidence is stale.', asset=descriptor['path'])
     geometry = load_geometry(root, manifest['geometry'], limits, budget=budget,
                              max_total_morph_targets=max_total_morph_targets)
+    validate_rig_fixture(manifest, geometry)
+    if manifest['source']['fixture']:
+        geometry.mark_fixture()
     weights = {d['mesh']: load_weights(root, d, limits, budget=budget) for d in manifest['skins']}
     clips = {}
     keyframes = 0

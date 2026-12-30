@@ -239,6 +239,10 @@ def import_canonical(library, ref, *, entry=None, limits=None):
             evidence = dict(source_unit_scale=scale, normalized_sha256=normalized['sha256'],
                             import_report_sha256=inventory[_IMPORT_REPORT]['sha256'])
         model = _load(root/entry, scale=1., limits=decode_limits)
+        # A registered file can lack its own mark; the version's record then decides.
+        if manifest['provenance']['fixture']:
+            model.report['fixture'] = True
+            model.geometry.mark_fixture()
         actual = {p.relative_to(root).as_posix() for p in model.source_files}
         require(actual <= set(inventory), 'MODEL3D_INVENTORY', 'Model references a non-inventoried dependency.')
         if verify_native:
