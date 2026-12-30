@@ -3,13 +3,15 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 from rig_gltf import GltfBuilder, export_geometry, node_matrix
-from rig_import import load_character_model
+from rig_contracts import merge_limits
+from rig_import import _consistent_bind_shapes, _preserves_morph_winding, load_character_model
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
-from rig_math import axis_angle, decompose
+from rig_math import axis_angle, decompose, qmatrix
 from rig_skeleton import evaluate_fk
 from rig_animation import evaluate_track
 
@@ -146,6 +148,740 @@ class RigImportTransformTests(unittest.TestCase):
 def read_document(path):
     data = path.read_bytes()
     return json.loads(data[20:20+int.from_bytes(data[12:16], 'little')])
+
+
+class RigBindShapeScaleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def perturb(self, path, delta):
+        import struct
+        data = bytearray(path.read_bytes())
+        doc = read_document(path)
+        accessor = doc['accessors'][doc['skins'][0]['inverseBindMatrices']]
+        view = doc['bufferViews'][accessor['bufferView']]
+        self.assertEqual(view['buffer'], 0)
+        stride = view.get('byteStride', 64)
+        start = 20 + int.from_bytes(data[12:16], 'little') + 8
+        offset = start + view.get('byteOffset', 0) + accessor.get('byteOffset', 0) + stride + 12*4
+        value = struct.unpack_from('<f', data, offset)[0]
+        struct.pack_into('<f', data, offset, value + delta)
+        out = self.root/'perturbed.glb'
+        out.write_bytes(data)
+        return out
+
+    def test_roundtrip_exports_and_changed_inverse_binds_at_each_scale(self):
+        for name in ('humanoid', 'quadruped', 'robotic', 'winged-creature'):
+            source = ROOT/'examples/rig-3d'/name/'exports/character.roundtrip.glb'
+            changed = self.perturb(source, .1)
+            for scale in (.01, 1, 100, 1000):
+                with self.subTest(name=name, scale=scale):
+                    if name != 'robotic' and scale >= 100:
+                        # The existing animation repair has a fixed meter displacement limit.
+                        with self.assertRaises(RigError) as repair:
+                            load_character_model(source, scale=scale)
+                        self.assertEqual(repair.exception.report['code'], 'RIG_SHEAR')
+                        self.assertIn('joint displacement limit', str(repair.exception))
+                    else:
+                        self.assertIsNotNone(load_character_model(source, scale=scale).skeleton)
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(changed, scale=scale)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_zero_extent_has_no_absolute_translation_allowance(self):
+        shapes = np.array([np.eye(4), np.eye(4)])
+        worlds = [np.eye(4), np.eye(4)]
+        positions = np.zeros((3, 3))
+        self.assertTrue(_consistent_bind_shapes(shapes, worlds, positions))
+        shapes[1, 0, 3] = 1e-12
+        self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
+
+    def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
+                  y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=(), animation=None,
+                  child_scale=1, child_y=None, interpolation='LINEAR', root_rotation=None,
+                  root_y=0, root_scale=1):
+        builder = GltfBuilder()
+        positions = builder.accessor(vertices or [[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
+        joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
+        weights = builder.accessor([[1, 0, 0, 0]]*2 + [[1-child_weight, child_weight, 0, 0]], 'VEC4')
+        inverse = [np.eye(4), np.eye(4)]
+        child = [0, size, 0] if child_x is None else [child_x, 0, 0]
+        if child_y is not None:
+            child[1] = child_y
+        for matrix in inverse:
+            matrix[0, 0] = x_scale / root_scale
+            if child_x is not None:
+                matrix[0, 3] = -offset
+        inverse[1][:3, 3] -= child
+        inverse[1][1, 3] += delta
+        inverse[1][1, 1] += y_delta
+        inverse[1][0, 0] /= child_scale
+        inverse[1][0, 0] += linear
+        inverse[1][1, 0] += x_shear
+        if y_columns is not None:
+            for matrix, column in zip(inverse, y_columns):
+                matrix[:3, 1] = column
+        builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
+                            nodes=[dict(translation=[offset, root_y, 0], scale=[root_scale, 1, 1], children=[1]),
+                                   dict(translation=child, scale=[child_scale, 1, 1]), dict(mesh=0, skin=0)],
+                            skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
+                            scenes=[dict(nodes=[0, 2])])
+        if root_rotation is not None:
+            builder.json['nodes'][0]['rotation'] = root_rotation
+        if morphs:
+            mesh = builder.json['meshes'][0]
+            mesh['primitives'][0]['targets'] = [
+                dict(POSITION=builder.accessor(values, 'VEC3', bounds=True)) for values, _ in morphs]
+            mesh['weights'] = [weight for _, weight in morphs]
+        if animation:
+            times = builder.accessor([0, 1], 'SCALAR', bounds=True)
+            samplers, channels = [], []
+            tracks = animation if isinstance(animation, list) else [animation]
+            for node, target, values in tracks:
+                kind = 'SCALAR' if target == 'weights' else 'VEC4' if target == 'rotation' else 'VEC3'
+                output = builder.accessor(values, kind)
+                channels.append(dict(sampler=len(samplers), target=dict(node=node, path=target)))
+                samplers.append(dict(input=times, output=output, interpolation=interpolation))
+            builder.json['animations'] = [dict(samplers=samplers, channels=channels)]
+        path = self.root/'synthetic.glb'
+        builder.write(path)
+        return path
+
+    def test_morph_parallel_bind_shift_preserves_shared_zero(self):
+        # Rounding -.1 shifts the tip along the base. Both normals are
+        # (0, 0, 1-w), including the shared collapse at weight one.
+        lower = [[0, 0, 0]]*2 + [[0, -1, 0]]
+        path = self.synthetic(1, 0, child_x=.1, morphs=[(lower, 0)])
+        self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_morph_narrow_crossing_between_keys(self):
+        # Near weight 4/3 the two tip heights have opposite signs for
+        # less than 3e-9 of the weight range.
+        lower = [[0, 0, 0]]*2 + [[0, -.75, 0]]
+        path = self.synthetic(1, 0, child_y=.17, morphs=[(lower, 0)],
+                              animation=(2, 'weights', [0, 2]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_common_rotation_keeps_direction_with_rounded_weights(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]
+        turn = axis_angle([1, 0, 0], np.pi/2).tolist()
+        for offset in (0, 1024, 2**24):
+            with self.subTest(offset=offset):
+                path = self.synthetic(1, offset, child_x=0, child_y=.1, child_weight=.9,
+                                      vertices=vertices,
+                                      animation=(0, 'rotation', [[0, 0, 0, 1], turn]))
+                self.assertTrue(load_character_model(path).clips)
+
+    def test_common_rotation_can_move_offset_across_base(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]
+        # The tip has slightly less total mass. In the rotating frame
+        # its offset can either increase the height or reverse the face.
+        for sign in (1, -1):
+            turn = axis_angle([0, 0, 1], sign*np.pi/2).tolist()
+            path = self.synthetic(1, 1024, child_x=0, child_y=.1, child_weight=.9,
+                                  vertices=vertices,
+                                  animation=(0, 'rotation', [[0, 0, 0, 1], turn]))
+            if sign > 0:
+                self.assertTrue(load_character_model(path).clips)
+            else:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_rotating_root_scales_error_in_rest_axes(self):
+        turn = axis_angle([1, 0, 0], np.pi/2).tolist()
+        for end in ([1000, 1, 1], [1, 1000, 1]):
+            tracks = [(0, 'rotation', [[0, 0, 0, 1], turn]),
+                      (0, 'scale', [[1, 1, 1], end])]
+            path = self.synthetic(1, 0, child_y=10.1, animation=tracks)
+            if end[0] == 1000:
+                self.assertTrue(load_character_model(path).clips)
+            else:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_common_translation_keeps_direction_with_rounded_weights(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]
+        for offset in (0, 1024):
+            with self.subTest(offset=offset):
+                path = self.synthetic(1, offset, child_x=0, child_y=.1, child_weight=.9,
+                                      vertices=vertices,
+                                      animation=(0, 'translation', [[offset, 0, 0], [offset+1, 0, 0]]))
+                load_character_model(path)
+
+    def test_parallel_morphs_with_common_root_motion(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, .001, 0]]
+        parallel = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+        for offset in (0, 1024):
+            with self.subTest(offset=offset):
+                path = self.synthetic(1, offset, child_x=0, child_y=.1, vertices=vertices,
+                                      morphs=[(parallel, 0), (parallel, 0)],
+                                      animation=(0, 'translation', [[offset, 0, 0], [offset+1, 0, 0]]))
+                load_character_model(path)
+
+    def test_morph_subdivision_batch_respects_memory_and_count(self):
+        count, targets, budget = 200, 8, 500000
+        baked = np.tile([[0., 0, 0], [1, 0, 0], [0, .1, 0]], (count, 1))
+        triangles = np.arange(3*count).reshape(-1, 3)
+        shifts = np.zeros_like(baked)
+        shifts[2::3, 1] = 1e-8
+        delta = np.zeros_like(baked)
+        delta[2::3, 2] = 1
+        morphs = [(delta, np.zeros_like(delta)) for _ in range(targets)]
+        with patch('rig_import._edge_agreement', return_value=False) as check:
+            self.assertFalse(_preserves_morph_winding(triangles, baked, shifts, morphs, budget))
+        self.assertTrue(check.called)
+        self.assertLessEqual(check.call_args.args[0].shape[2], budget // (512*21*(targets+1)))
+
+    def test_geometry_limits_precede_bind_subdivision(self):
+        delta = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+        path = self.synthetic(1, 0, child_y=.1, morphs=[(delta, 0), (delta, 0)])
+        with patch('rig_import._consistent_bind_shapes') as check:
+            with self.assertRaises(RigError) as caught:
+                load_character_model(path, limits=merge_limits({'morphs': 1}))
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MORPHS')
+        check.assert_not_called()
+
+    def test_weighted_rest_and_morph_normals(self):
+        vertices = [[0, 0, 0], [1000, 0, 0], [0, 5e-7, 0]]
+        # The tip's two stored weights sum to slightly less than one.
+        # Moving all vertices up by 32 then skinning lowers only the tip.
+        root, child = np.array([.1, .9], dtype=np.float32).astype(float)
+        baked = np.array(vertices, dtype=np.float32).astype(float)
+        baked[:, 1] += 32
+        source = baked.copy()
+        baked[2] *= root + child
+        source[2] = root*source[2] + child*(source[2] + [0, 1+float(np.float32(-.999)), 0])
+
+        def normal(points):
+            return np.cross(points[1]-points[0], points[2]-points[0])
+
+        self.assertLess(normal(source) @ normal(baked), 0)
+        for y, morphs in ((32, ()), (0, [([[0, 32, 0]]*3, 0)])):
+            with self.subTest(root_y=y):
+                path = self.synthetic(1, 0, .001, child_weight=.9, vertices=vertices,
+                                      root_y=y, morphs=morphs)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_parallel_bind_error_under_translation(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, .00001, 0]]
+        for motion in (None, (0, 'translation', [[1024, 0, 0], [1025, 0, 0]]),
+                       (1, 'translation', [[.1, 0, 0], [1.1, 0, 0]])):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 1024, child_x=.1, vertices=vertices, animation=motion)
+                self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_rotation_under_stretched_parent(self):
+        # Only the Z turn carries the rounded Y residual onto stretched X.
+        for axis, angle in (([1, 0, 0], .01), ([0, 0, 1], np.pi/2)):
+            with self.subTest(axis=axis):
+                keys = [[0, 0, 0, 1], axis_angle(axis, angle).tolist()]
+                path = self.synthetic(1, 0, child_y=10.1, root_scale=1000,
+                                      animation=(1, 'rotation', keys))
+                if axis[0]:
+                    self.assertTrue(load_character_model(path).clips)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_fixed_thin_face_can_gain_height_from_bind_rounding(self):
+        # The inverse rounds toward zero, adding 1.526e-6 to a 1e-6 height.
+        for motion in (None, (0, 'translation', [[0, 0, 0], [1, 0, 0]]),
+                       (0, 'scale', [[1, 1, 1], [2, 2, 2]]),
+                       (0, 'scale', [[1, 1, 1], [2, 1, 1]]),
+                       (0, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]])):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 0, child_y=100.1,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
+                                      animation=motion)
+                self.assertEqual(bool(load_character_model(path).clips), motion is not None)
+
+    def test_root_scale_preserves_proportions_of_nonuniform_rest(self):
+        rest, zero = [2, 1, 1], [0, 0, 0]
+        # The first cubic handle is negative, but 1 - 4t(1-t)^2 stays positive.
+        for mode, keys in (('STEP', [rest, [4, 2, 2]]),
+                           ('CUBICSPLINE', [zero, rest, [-8, -4, -4], zero, rest, zero])):
+            with self.subTest(mode=mode):
+                path = self.synthetic(1, 0, root_scale=2, child_y=100.1, interpolation=mode,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
+                                      animation=(0, 'scale', keys))
+                self.assertTrue(load_character_model(path).clips)
+
+    def test_root_scale_can_change_normal_agreement_between_uniform_keys(self):
+        # At the midpoint only Y doubles, making the negative contribution
+        # of the two opposing Y heights outweigh their shared Z height.
+        rest, zero = [1, 1, 1], [0, 0, 0]
+        keys = [zero, rest, [0, 4, 0], [0, -4, 0], rest, zero]
+        path = self.synthetic(1, 0, child_y=100.1, interpolation='CUBICSPLINE',
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, -1e-6, 1e-6]],
+                              animation=(0, 'scale', keys))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_root_scale_with_rounded_weights_can_reverse_thin_face(self):
+        # The tip loses about 7.15e-7 from weighting the root translation.
+        # Halving the height moves only the baked tip below the base.
+        path = self.synthetic(1, 0, root_y=32, child_y=100.1, child_weight=.9,
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
+                              animation=(0, 'scale', [[1, 1, 1], [.5, .5, .5]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_root_turn_with_rounded_weights_can_reverse_thin_face(self):
+        # At a quarter turn the offset lowers the tip in the rotated frame
+        # because its stored weights sum to slightly less than one.
+        path = self.synthetic(1, -32, child_x=0, child_y=100.1, child_weight=.9,
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, 5e-7, 0]],
+                              animation=(0, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_parallel_tip_morphs_preserve_thin_face_height(self):
+        morphs = [([[0, 0, 0]]*2 + [[x, 0, 0]], 0) for x in (1, -1)]
+        for height, motion in ((1e-6, None), (2e-6, (1, 'translation', [[0, 100.1, 0]]*2))):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 0, child_y=100.1, morphs=morphs, animation=motion,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, height, 0]])
+                self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_two_height_morphs_can_gain_height_from_bind_rounding(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]]
+        # The Y movements leave positive heights at every weight combination.
+        # Also exercise normals that tilt slightly away from the Z axis.
+        scale = (0, 'scale', [[1, 1, 1], [2, 1, 1]])
+        for motion in (None, scale):
+            for z in (0, 1e-8):
+                with self.subTest(motion=motion, z=z):
+                    raise_tip = [[0, 0, 0]]*2 + [[0, 1e-8, z]]
+                    path = self.synthetic(1, 0, child_y=100.1, vertices=vertices,
+                                          morphs=[(raise_tip, 0)]*2, animation=motion)
+                    self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_two_morphs_with_only_mixed_normal_change(self):
+        # Each shear alone preserves height. Together at unit weights they
+        # subtract 1.5e-6 from both signed areas, reversing only the baked face.
+        base = [[0, 0, 0], [0, 1.5e-6, 0], [0, 0, 0]]
+        tip = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+        path = self.synthetic(1, 0, child_y=100.1, morphs=[(base, 0), (tip, 0)],
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]])
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_fixed_child_pose_checks_signed_thin_face_normals(self):
+        # Rounding the translation key lowers only the baked tip by 1.526e-6.
+        for height in (2e-6, 1e-6):
+            with self.subTest(height=height):
+                path = self.synthetic(1, 0, child_y=100.1,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, height, 0]],
+                                      animation=(1, 'translation', [[0, 100.1, 0]]*2))
+                if height == 2e-6:
+                    self.assertTrue(load_character_model(path).clips)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_straight_cubic_and_linear_slides_preserve_thin_face(self):
+        start, end = [0, .1, 0], [2, .1, 0]
+        tangent, zero = [2, 0, 0], [0, 0, 0]
+        for mode, keys in (('LINEAR', [start, end]),
+                           ('CUBICSPLINE', [zero, start, tangent, tangent, end, zero])):
+            with self.subTest(mode=mode):
+                path = self.synthetic(1, 0, child_y=.1, interpolation=mode,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]],
+                                      animation=(1, 'translation', keys))
+                self.assertTrue(load_character_model(path).clips)
+
+    def test_joint_motion_parallel_slide_preserves_thin_face(self):
+        # The float32 inverse of .1 shifts the tip by only 1.49e-9 in Y.
+        # Even on a diagonal base the whole slide preserves the altitude.
+        for slope in (0, 1):
+            with self.subTest(slope=slope):
+                path = self.synthetic(1, 0, child_y=.1,
+                                      vertices=[[0, 0, 0], [1, slope, 0], [0, .001, 0]],
+                                      animation=(1, 'translation', [[0, .1, 0], [2, .1+2*slope, 0]]))
+                self.assertTrue(load_character_model(path).clips)
+
+    def test_joint_motion_checks_winding_between_keys(self):
+        vertices = [[0, 0, 0], [1000, 0, 0], [0, 1, 0]]
+        # At -.7 both faces point down, but on the way only one crosses zero first.
+        for end, mode in ((.001, 'LINEAR'), (-.7, 'LINEAR'), (1, 'CUBICSPLINE')):
+            with self.subTest(end=end, mode=mode):
+                ys = [1, end] if mode == 'LINEAR' else [0, 1, -4, 4, 1, 0]
+                path = self.synthetic(1, 0, -.002, vertices=vertices, interpolation=mode,
+                                      animation=(1, 'translation', [[0, y, 0] for y in ys]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+        for end, mode in ((.003, 'LINEAR'), (-1, 'STEP')):
+            path = self.synthetic(1, 0, -.002, vertices=vertices, interpolation=mode,
+                                  animation=(1, 'translation', [[0, 1, 0], [0, end, 0]]))
+            self.assertTrue(load_character_model(path).clips)
+
+    def test_joint_motion_combines_skin_and_morph_weights(self):
+        # At weight two the morph lowers the tip by .4. Its half-weighted
+        # translation lowers it another .5995. Neither alone flips the face.
+        path = self.synthetic(1, 0, -.002, vertices=[[0, 0, 0], [1000, 0, 0], [0, 1, 0]],
+                              child_weight=.5, morphs=[([[0, 0, 0]]*2 + [[0, -.2, 0]], 0)],
+                              animation=(1, 'translation', [[0, 1, 0], [0, -.199, 0]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_joint_motion_rotation_winding(self):
+        # The pivot at y=1 leaves the baked tip at .001 after a half turn.
+        path = self.synthetic(1, 0, .002, vertices=[[0, 0, 0], [1000, 0, 0], [0, 1.999, 0]],
+                              animation=(1, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_two_morphs_refine_winding_with_rounded_bind(self):
+        x = [[0, 0, 0], [0, 0, 1], [0, 0, 0]]
+        y = [[0, 0, 0], [0, 0, 0], [0, 0, 1]]
+        path = self.synthetic(1, 0, child_y=.1, morphs=[(x, 0), (y, 0)])
+        self.assertIsNotNone(load_character_model(path).skeleton)
+        # Neither target can collapse the face alone.
+        lower = [[0, 0, 0]]*2 + [[0, -.3, 0]]
+        path = self.synthetic(1, 0, child_y=.1, morphs=[(lower, 0), (lower, 0)])
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_static_anisotropy_does_not_amplify_rounding(self):
+        for motion in (None, (1, 'translation', [[0, .1, 0], [0, .2, 0]]),
+                       (1, 'scale', [[100000, 1, 1], [100000, 2, 1]])):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 0, child_y=.1, child_scale=100000, animation=motion)
+                self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_different_joint_translations_cannot_reverse_thin_triangle(self):
+        for height in (.001, 1):
+            with self.subTest(height=height):
+                # In the second case only the default morph makes the face thin.
+                vertices = [[0, 0, 0], [1000, 0, 0], [0, height, 0]]
+                morphs = () if height == .001 else [([[0, 0, 0]]*2 + [[0, -.999, 0]], 1)]
+                source = self.synthetic(1, 0, -.0005, vertices=vertices, morphs=morphs)
+                if not morphs:
+                    self.assertIsNotNone(load_character_model(source).skeleton)
+                changed = self.synthetic(1, 0, -.002, vertices=vertices, morphs=morphs)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(changed)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_animated_zero_default_morph_cannot_reverse_face(self):
+        vertices = [[0, 0, 0], [1000, 0, 0], [0, 1, 0]]
+        morphs = [([[0, 0, 0]]*2 + [[0, -.999, 0]], 0)]
+        source = self.synthetic(1, 0, -.002, vertices=vertices, morphs=morphs,
+                                animation=(2, 'weights', [0, 1]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(source)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_scale_direction_limits_inverse_translation_error(self):
+        # Rounding -10.1 to float32 introduces a Y error of about 3.81e-7.
+        for node in (0, 1):
+            with self.subTest(node=node):
+                safe = self.synthetic(1, 0, child_y=10.1,
+                                      animation=(node, 'scale', [[1, 1, 1], [1000, 1, 1]]))
+                self.assertTrue(load_character_model(safe).clips)
+                unsafe = self.synthetic(1, 0, child_y=-10.1,
+                                        animation=(node, 'scale', [[1, 1, 1], [1, 1000, 1]]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(unsafe)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_scale_direction_in_rotated_joint_frame(self):
+        # Both world components change, but the error lies on local Y.
+        turn = axis_angle([0, 0, 1], np.pi/4).tolist()
+        for end in ([1000, 1, 1], [1, 1000, 1]):
+            path = self.synthetic(1, 0, child_y=-10.1, root_rotation=turn,
+                                  animation=(1, 'scale', [[1, 1, 1], end]))
+            if end[0] == 1000:
+                self.assertTrue(load_character_model(path).clips)
+            else:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_scale_direction_preserves_stationary_edges(self):
+        # Even the scalar displacement bound passes (9.54e-5). Winding
+        # must account for the fact that the child tip has no local X.
+        path = self.synthetic(1, 0, child_y=3.1,
+                              animation=(1, 'scale', [[1, 1, 1], [1000, 1, 1]]))
+        self.assertTrue(load_character_model(path).clips)
+
+    def test_scale_direction_limits_morph_only_error(self):
+        # The base is in XZ. Only the morph exposes the Y column mismatch.
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 0, 1]]
+        morphs = [([[0, 0, 0]]*2 + [[0, .1, 0]], 0)]
+        for node in (0, 1):
+            with self.subTest(node=node):
+                safe = self.synthetic(1, 0, vertices=vertices, y_delta=1e-6, morphs=morphs,
+                                      animation=(node, 'scale', [[1, 1, 1], [1000, 1, 1]]))
+                self.assertTrue(load_character_model(safe).clips)
+                unsafe = self.synthetic(1, 0, vertices=vertices, y_delta=1e-6, morphs=morphs,
+                                        animation=(node, 'scale', [[1, 1, 1], [1, 1000, 1]]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(unsafe)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_animated_joint_or_ancestor_scale_cannot_amplify_bind_error(self):
+        # At the final key, the source and baked vertices differ by two units.
+        source_y = 1 + 1000 * (1 - 1 - .002)
+        baked_y = 1 + 1000 * (1 - 1)
+        self.assertAlmostEqual(abs(source_y - baked_y), 2)
+        for node in (0, 1):
+            with self.subTest(scale_node=node):
+                source = self.synthetic(1, 0, -.002,
+                                        vertices=[[0, 0, 0], [1000, 0, 0], [0, 1, 0]],
+                                        animation=(node, 'scale', [[1, 1, 1], [1000, 1000, 1000]]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(source)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_morphs_expose_bind_error_on_unused_base_axis(self):
+        vertices = [[0, 0, 0], [0, 1, 0], [0, 0, 1]]
+        # X is unused at rest. Two idle targets can add at opposite weight limits.
+        for shear, defaults in ((.05, [1]), (.00003, [0, 0]), (.00002, [0, 0])):
+            with self.subTest(shear=shear):
+                morphs = [([[(-1)**i, 0, 0]]*3, weight) for i, weight in enumerate(defaults)]
+                source = self.synthetic(1, 0, vertices=vertices, x_scale=10000, x_shear=shear, morphs=morphs)
+                if shear == .00002:
+                    mesh = load_character_model(source).geometry.meshes[0]
+                    np.testing.assert_array_equal(mesh.morphs['morph-0']['POSITION'], [[10000, 0, 0]]*3)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(source)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_large_x_scale_cannot_hide_weighted_y_mismatch(self):
+        valid = self.synthetic(1, 0, x_scale=10000)
+        self.assertIsNotNone(load_character_model(valid).skeleton)
+        changed = self.synthetic(1, 0, x_scale=10000, y_delta=.05)
+        with self.assertRaises(RigError) as caught:
+            load_character_model(changed)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_rounded_inverse_translations_after_world_offset(self):
+        for offset in (0, 1024, -1024, 1024.00005):
+            with self.subTest(offset=offset):
+                source = self.synthetic(1, offset, child_x=.1)
+                mesh = load_character_model(source).geometry.meshes[0]
+                root_x = offset - float(np.float32(offset))
+                child_x = offset + .1 - float(np.float32(offset + .1))
+                expected = [[root_x, 0, 0], [1 + root_x, 0, 0], [child_x, 1, 0]]
+                np.testing.assert_allclose(mesh.positions, expected, rtol=0, atol=1e-4)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(self.perturb(source, .00025))
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_overlapping_rounding_boxes_cannot_move_weighted_vertices(self):
+        for weight in (1, .5):
+            # Keep scaled joint coordinates within the schema limit. Powers
+            # of two preserve the one-step change and the -.75 relative shift.
+            for scale, size in ((.01, 1), (1, 1), (100, 1/128), (1000, 1/1024)):
+                source = self.synthetic(size, 10000000*size, child_x=.25*size, child_weight=weight)
+                changed = self.perturb(source, -size)
+                with self.subTest(weight=weight, scale=scale):
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(changed, scale=scale)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_opposing_bind_errors_cannot_cancel_when_one_joint_rotates(self):
+        # Both children sit halfway between float32 translations. Their
+        # opposite half-unit errors cancel at rest but add after a half turn.
+        offset = 10000000
+        for weight in (.00008, .00015, .5):
+            with self.subTest(weight=weight):
+                builder = GltfBuilder()
+                attrs = dict(POSITION=builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True),
+                             JOINTS_0=builder.accessor([[0, 1, 2, 0]]*3, 'VEC4', 5123),
+                             WEIGHTS_0=builder.accessor([[1-2*weight, weight, weight, 0]]*3, 'VEC4'))
+                inverse = np.stack([np.eye(4)]*3)
+                inverse[:, 0, 3] = [-offset, -offset, -offset-1]
+                sampler = dict(input=builder.accessor([0, 1], 'SCALAR', bounds=True),
+                               output=builder.accessor([[0, 0, 0, 1], [0, 0, 1, 0]], 'VEC4'))
+                channel = dict(sampler=0, target=dict(node=1, path='rotation'))
+                builder.json.update(
+                    meshes=[dict(primitives=[dict(attributes=attrs)])],
+                    nodes=[dict(translation=[offset, 0, 0], children=[1, 2]),
+                           dict(translation=[.5, 0, 0]), dict(translation=[.5, 0, 0]), dict(mesh=0, skin=0)],
+                    skins=[dict(joints=[0, 1, 2], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
+                    animations=[dict(samplers=[sampler], channels=[channel])],
+                    scenes=[dict(nodes=[0, 3])])
+                path = self.root/'opposing.glb'
+                builder.write(path)
+                # The combined displacement at the last key equals weight.
+                if weight <= 1e-4:
+                    self.assertTrue(load_character_model(path).clips)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_nearly_parallel_columns_cannot_reverse_weighted_triangle(self):
+        # The child controls the Y vertex. Baking the root would change
+        # the signed double area from -100 to +100.
+        positive = [10000, .01, 0]
+        negative = [10000, -.01, 0]
+        for columns in ((positive, negative), (negative, positive)):
+            with self.subTest(columns=columns):
+                source = self.synthetic(1, 0, x_scale=10000, y_columns=columns)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(source)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_rotated_inverse_rounding_is_confined_to_its_axis(self):
+        worlds = np.array([np.eye(4), np.eye(4)])
+        worlds[:, :2, :2] = np.array([[1, -1], [1, 1]]) / np.sqrt(2)
+        worlds[:, :3, 3] = np.array([[1024], [1024.1]]) * worlds[:, :3, 0]
+        inverse = np.linalg.inv(worlds).astype(np.float32)
+        positions = np.eye(3)
+        self.assertTrue(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+        inverse[1, 1, 3] += .00003
+        self.assertFalse(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+
+    def test_differently_rotated_rounding_boxes_share_nonzero_bind(self):
+        worlds = np.array([np.eye(4), np.eye(4)])
+        worlds[0, :3, 3] = [1024.00005, 0, 1]
+        worlds[1, :2, :2] = np.array([[1, -1], [1, 1]]) / np.sqrt(2)
+        worlds[1, :3, 3] = [724*np.sqrt(2), .00004, 1]
+        bind = np.eye(4)
+        bind[2, 3] = 1
+        inverse = (np.linalg.inv(worlds) @ bind).astype(np.float32)
+        positions = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        self.assertTrue(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+        inverse[1, 0, 3] += .00025
+        self.assertFalse(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+
+    def test_tiny_and_offset_rigs_reject_translation_and_linear_changes(self):
+        for size, offset in ((1e-3, 0), (1, 1e6)):
+            for delta, linear in ((size*.01, 0), (0, .01)):
+                path = self.synthetic(size, offset, delta, linear)
+                for scale in (.01, 1, 100, 1000):
+                    with self.subTest(size=size, offset=offset, delta=delta, linear=linear, scale=scale):
+                        with self.assertRaises(RigError) as caught:
+                            load_character_model(path, scale=scale)
+                        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_large_morph_normals_do_not_bypass_winding_check(self):
+        def large_gltf(shear, morphs):
+            builder = GltfBuilder()
+            positions = builder.accessor([[0, 0, 0], [1e35, 0, 0], [1e35, 1e35, 0]], 'VEC3', bounds=True)
+            joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
+            weights = builder.accessor([[1, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4')
+            inverse = [np.diag([1e34, 1e34, 1e34, 1.]), np.diag([1e34, 1e34, 1e34, 1.])]
+            row, col, amount = shear
+            inverse[1][row, col] = amount
+            inverse[1][1, 3] = -2**-20
+            targets = [dict(POSITION=builder.accessor(values, 'VEC3', bounds=True)) for values in morphs]
+            builder.json.update(
+                meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights),
+                                              targets=targets)],
+                             weights=[0.]*len(morphs))],
+                nodes=[dict(scale=[1e9, 1e9, 1e9], children=[1]),
+                       dict(translation=[0, 2**-20, 0]), dict(mesh=0, skin=0)],
+                skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
+                scenes=[dict(nodes=[0, 2])])
+            path = self.root/'large-morph.glb'
+            builder.write(path)
+            return path
+
+        lower = [[0, 0, 0]]*2 + [[0, -1e35, 0]]
+        parallel = [[0, 0, 0]]*2 + [[1e35, 0, 0]]
+        # At weight 0.9999975, source and baked normals have opposite Z signs.
+        for morphs in ([lower], [lower, parallel]):
+            with self.subTest(morph_count=len(morphs), reversing=True):
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(large_gltf((1, 0, -5e28), morphs), scale=.01)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+        # A shear that keeps positive height preserves winding even when two
+        # morphs require box subdivision at 1e78 scale (1e156 cross products).
+        lift = [[0, 0, 0]]*2 + [[0, .4e35, 0]]
+        tilt = [[0, 0, 0]]*2 + [[0, 0, 1e35]]
+        self.assertIsNotNone(load_character_model(large_gltf((1, 0, 5e28), [lift, tilt]), scale=.01).skeleton)
+
+        # Direct check when cross products themselves overflow float64 to inf/NaN.
+        triangles = np.array([[0, 1, 2]])
+        baked = np.array([[0., 0, 0], [1e160, 0, 0], [1e160, 1e160, 0]])
+        delta = np.array([[0., 0, 0], [0, 0, 0], [0, -1e160, 0]])
+        zero = np.zeros_like(baked)
+        reversing = np.array([[0., 0, 0], [0, 0, 0], [0, -5e154, 0]])
+        preserving = np.array([[0., 0, 0], [0, 0, 0], [5e154, 0, 0]])
+        self.assertFalse(_preserves_morph_winding(triangles, baked, reversing, [(delta, zero)], 2**20))
+        self.assertTrue(_preserves_morph_winding(triangles, baked, preserving, [(delta, zero)], 2**20))
+        # Two morphs whose individual cross terms stay finite while |ab x ac| overflows to +inf.
+        half = np.array([[0., 0, 0], [0, 0, 0], [0, -0.6e148, 0]])
+        baked_inf = np.array([[0., 0, 0], [1e160, 0, 0], [1e160, 2e148, 0]])
+        shift_inf = np.array([[0., 0, 0], [0, 0, 0], [0, -1e140, 0]])
+        self.assertFalse(_preserves_morph_winding(triangles, baked_inf, shift_inf, [(half, zero), (half, zero)], 2**20))
+
+    def test_small_scale_rotated_joints_keep_zonotope_face_normals(self):
+        rotation = axis_angle([1, 1, 1], 1.)
+        matrix = 1e-9 * qmatrix(rotation)
+        bind = np.eye(4)
+        bind[:3, 3] = matrix @ [1e4, 1e4, 0]
+        world0 = np.eye(4)
+        world0[:3, :3] = matrix
+        world0[:3, 3] = matrix @ [1e12, 1e12, 0]
+        world1 = np.eye(4)
+        world1[:3, :3] = matrix
+        world1[:3, 3] = matrix @ [1e12, 1e12, 0]
+        worlds = np.stack((world0, world1))
+        inverses = (np.linalg.inv(worlds) @ bind).astype(np.float32)
+
+        def tiny_gltf(perturb_z):
+            builder = GltfBuilder()
+            positions = builder.accessor([[0, 0, 0], [1e-6, 0, 0], [0, 1e-6, 0]], 'VEC3', bounds=True)
+            joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
+            weights = builder.accessor([[1, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4')
+            inv = inverses.copy()
+            inv[0, 2, 3] = perturb_z
+            builder.json.update(
+                meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
+                nodes=[dict(translation=world0[:3, 3].tolist(), rotation=rotation.tolist(), scale=[1e-9, 1e-9, 1e-9]),
+                       dict(translation=world1[:3, 3].tolist(), rotation=rotation.tolist(), scale=[1e-9, 1e-9, 1e-9]),
+                       dict(mesh=0, skin=0)],
+                skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inv, 'MAT4'))],
+                scenes=[dict(nodes=[0, 1, 2])])
+            path = self.root/'tiny-rotated.glb'
+            builder.write(path)
+            return path
+
+        self.assertIsNotNone(load_character_model(tiny_gltf(0.), scale=1000).skeleton)
+        with self.assertRaises(RigError) as caught:
+            load_character_model(tiny_gltf(.05), scale=1000)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+        # Direct check across extreme bone scales (underflow and overflow of unnormalized cross products).
+        for bone_scale in (1e-9, 1e-200, 1e80):
+            with self.subTest(bone_scale=bone_scale):
+                scaled = bone_scale * qmatrix(rotation)
+                w = np.array([np.eye(4), np.eye(4)])
+                w[:, :3, :3] = scaled
+                w[0, :3, 3] = scaled @ [1e12, 1e12, 0]
+                w[1, :3, 3] = scaled @ [1e12, 1e12, 0]
+                b = np.eye(4)
+                b[:3, :3] = scaled
+                b[:3, 3] = scaled @ [1e4, 1e4, 0]
+                inv = (np.linalg.inv(w) @ b).astype(np.float32).astype(float)
+                pos = np.array([[0., 0, 0], [1e3, 0, 0], [0, 1e3, 0]])
+                self.assertTrue(_consistent_bind_shapes(w @ inv, w, pos, inv))
+                inv[0, 2, 3] = .05
+                self.assertFalse(_consistent_bind_shapes(w @ inv, w, pos, inv))
 
 
 class RigImportScaleNoiseTests(unittest.TestCase):

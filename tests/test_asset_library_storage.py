@@ -36,9 +36,7 @@ class StorageTests(unittest.TestCase):
         import atomic_publish
         from test_atomic_unsupported import FailedOperation
         from unittest import mock
-        for error, advice in ((errno.EINVAL, 'system or drive may lack support'),
-                              (errno.EOPNOTSUPP, 'choose a folder on another drive'),
-                              (errno.ENOSYS, 'unavailable on this system')):
+        for error in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
             library = mock.Mock(renameat2=FailedOperation(error))
             target = self.root / f'unsupported-{error}'
             with self.subTest(error=error), patch.object(atomic_publish.ctypes, 'CDLL', return_value=library):
@@ -50,9 +48,10 @@ class StorageTests(unittest.TestCase):
                     self.assertIsNone(caught.report['asset'])
                 else:
                     self.fail('Expected library creation to fail')
-                self.assertIn(advice, shown[0])
+                self.assertIn("This drive can't publish without the risk of replacing something", shown[0])
+                self.assertIn('choose a folder on another drive', shown[0])
                 if error == errno.ENOSYS:
-                    self.assertNotIn('drive', shown[0].lower())
+                    self.assertIn('unavailable on this system', shown[0])
                 for text in shown:
                     self.assertNotIn(target.name, text)
                     self.assertNotIn(self.root.name, text)
@@ -936,7 +935,9 @@ class PathFreeFailureTests(unittest.TestCase):
             ('unsupported', OSError(errno.ENOTSUP, atomic_publish._UNSUPPORTED_MESSAGE, str(self.private / 'target')),
              'choose a folder on another drive'),
             ('ambiguous', OSError(errno.ENOTSUP, atomic_publish._AMBIGUOUS_MESSAGE, str(self.private / 'target')),
-             'system or drive may lack support'),
+             'if your system supports exclusive rename'),
+            ('enosys', OSError(errno.ENOTSUP, atomic_publish._ENOSYS_MESSAGE, str(self.private / 'target')),
+             'unavailable on this system'),
             ('unavailable', OSError(errno.ENOTSUP, atomic_publish._UNAVAILABLE_MESSAGE, str(self.private / 'target')),
              'unavailable on this system'),
             ('windows', atomic_publish._windows_rename_error(windows_native, self.private / 'target'),

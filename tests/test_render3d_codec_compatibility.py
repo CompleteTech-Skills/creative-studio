@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+from cinematics3d_passes import validate_passes
 from render3d_verify import decode_image, verify_image
 
 try:
@@ -63,6 +64,103 @@ def tolerance(codec, depth):
 
 @unittest.skipUnless(DEPENDENCIES, 'optional OpenEXR/numpy packages unavailable')
 class EXRCodecCompatibility(unittest.TestCase):
+    def test_openexr_decoded_pass_precision(self):
+        import Imath
+
+        width, height = 3, 2
+        half, single = np.float16, np.float32
+        # Row-major samples. Depth at the second pixel needs FLOAT precision.
+        passes = {
+            'Combined': ('rgba', {
+                'R': (half, (4.5, .125, 0, 2.25, .375, 1.5)),
+                'G': (half, (.5, 2.75, .25, 1.25, 0, .75)),
+                'B': (half, (.25, .625, .125, 3.5, .5, 2)),
+                'A': (half, (1, .5, 0, .75, .125, .25)),
+            }),
+            'Mask': ('matte', {'coverage': (half, (1, .25, 0, .625, 0, .5))}),
+            'Depth': ('depth', {'Z': (single, (8, 2 + 2**-12, -7.5, 4.25, -3, .75))}),
+            'Normal': ('normal', {
+                'X': (half, (1, 0, -.25, 0, 2, 0)),
+                'Y': (half, (0, -1, .5, 0, 1, 1)),
+                'Z': (half, (0, 0, .75, 1, -1, 0)),
+            }),
+            'Vector': ('vector', {
+                'X': (half, (-3, .5, 0, 4, -1.5, 2.25)),
+                'Y': (single, (.125, -2, 1.75, -.5, 0, -4)),
+            }),
+        }
+        layout = {name: (kind, tuple(channels))
+                  for name, (kind, channels) in passes.items()}
+        planes = {f'main.{name}.{channel}': spec
+                  for name, (_, channels) in passes.items()
+                  for channel, spec in channels.items()}
+        pixel_types = {half: Imath.PixelType.HALF, single: Imath.PixelType.FLOAT,
+                       np.uint32: Imath.PixelType.UINT}
+
+        def decode_fixture(path, overrides):
+            fixture = planes | overrides
+            pixels = {name: np.array(samples, dtype=dtype).reshape(height, width)
+                      for name, (dtype, samples) in fixture.items()}
+            header = {'type': OpenEXR.scanlineimage, 'compression': OpenEXR.ZIP_COMPRESSION}
+            with OpenEXR.File(header, pixels) as writer:
+                writer.write(str(path))
+
+            # Read the on-disk declarations independently of the decoded array dtypes.
+            header_reader = OpenEXR.InputFile(str(path))
+            try:
+                declared_types = {name: channel.type.v
+                                  for name, channel in header_reader.header()['channels'].items()}
+                self.assertEqual(declared_types, {name: pixel_types[dtype]
+                                                 for name, (dtype, _) in fixture.items()})
+            finally:
+                header_reader.close()
+
+            with OpenEXR.File(str(path), separate_channels=True) as reader:
+                self.assertEqual(len(reader.parts), 1)
+                self.assertEqual(reader.header()['type'], OpenEXR.scanlineimage)
+                self.assertEqual(reader.header()['compression'], OpenEXR.ZIP_COMPRESSION)
+                decoded = reader.channels()
+                self.assertEqual(set(decoded), set(fixture))
+                for name, (dtype, _) in fixture.items():
+                    with self.subTest(channel=name):
+                        self.assertEqual(decoded[name].pixels.shape, (height, width))
+                        self.assertEqual(decoded[name].pixels.dtype, np.dtype(dtype))
+                return {
+                    name: {'kind': kind, 'width': width, 'height': height,
+                           'camera': 'camera', 'frame': 4, 'view_layer': 'main',
+                           'channels': {
+                               channel: memoryview(np.ascontiguousarray(
+                                   decoded[f'main.{name}.{channel}'].pixels).reshape(-1))
+                               for channel in channels
+                           }}
+                    for name, (kind, channels) in layout.items()
+                }
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            buffers = decode_fixture(path / 'valid.exr', {})
+            result = validate_passes(layout, buffers, visibility='Mask')
+            self.assertEqual(tuple(result), tuple(layout))
+            # Zero matte coverage admits finite negative depth and nonunit normals.
+            for name, (_, channels) in passes.items():
+                with self.subTest(pass_name=name):
+                    self.assertEqual(tuple(result[name]), tuple(channels))
+                    for channel, (_, samples) in channels.items():
+                        self.assertEqual(result[name][channel], samples, f'{name}.{channel}')
+            with self.assertRaisesRegex(ValueError, 'Visible depth must be nonnegative'):
+                validate_passes(layout, buffers)
+
+            for case, channel, spec, message in (
+                ('uint', 'main.Depth.Z', (np.uint32, (8, 2, 7, 4, 3, 1)),
+                 'Channel must be contiguous half or full floating-point data'),
+                ('alpha', 'main.Combined.A', (half, (1, 1.25, 0, .75, .125, .25)),
+                 r'Coverage and alpha must be in \[0, 1\]'),
+            ):
+                with self.subTest(case=case):
+                    buffers = decode_fixture(path / f'{case}.exr', {channel: spec})
+                    with self.assertRaisesRegex(ValueError, message):
+                        validate_passes(layout, buffers, visibility='Mask')
+
     def write_fixture(self, path, codec, values):
         # The writer replaces entries in its input dict with Channel objects;
         # retain separate source arrays for independent numerical assertions.

@@ -5,6 +5,7 @@ import io
 import json
 import os
 import struct
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -52,6 +53,76 @@ def gray_profile():
               + bytes((2, 16, 0, 0)) + b'mntrGRAYXYZ ' + bytes(12) + b'acsp'
               + bytes(28) + white + bytes(48))
     return header + struct.pack('>I', len(tags)) + table + body
+
+
+class NineSliceCliTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = root / 'panel.png'
+        frame().save(self.source)
+        self.out = root / 'pack'
+
+    def pack(self, *options, status=0):
+        cli = Path(__file__).resolve().parents[1] / 'scripts/vector_rig2d.py'
+        result = subprocess.run([sys.executable, cli, 'pack-nineslice', '--input', self.source,
+                                 '--destination', self.out, *options], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertEqual(result.stdout if status else result.stderr, '')
+        self.assertNotIn(str(self.out.parent), result.stderr)
+        report = json.loads(result.stderr if status else result.stdout)
+        self.assertEqual(report['ok'], status == 0)
+        return report['error'] if status else report['metadata']
+
+    def test_detect_and_publish_new_bundle_only(self):
+        meta = self.pack()
+        self.assertEqual(meta, json.loads((self.out / 'metadata.json').read_text()))
+        self.assertEqual(meta['margins'], dict(left=4, top=3, right=5, bottom=4))
+        self.assertEqual(meta['css']['border_image_slice'], [3, 5, 4, 4])
+        self.assertEqual(meta['godot4']['texture_margin'], meta['margins'])
+        self.assertEqual(meta['ninepatch']['stretch'], meta['margins'])
+        self.assertEqual({p.name for p in self.out.iterdir()},
+                         {'frame.png', 'frame.9.png', 'metadata.json', 'preview-200x80.png', 'preview-420x160.png'})
+        target = self.out / 'frame.png'
+        target.write_bytes(b'keep')
+        self.assertIn('destination', self.pack(status=2)['message'].lower())
+        self.assertEqual(target.read_bytes(), b'keep')
+
+    def test_svg_needs_explicit_margins_for_uniform_frame(self):
+        self.source = self.source.with_suffix('.svg')
+        self.source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8">'
+                               '<rect width="10" height="8" fill="red"/></svg>')
+        self.assertIn('margins', self.pack(status=2)['message'])
+        self.assertFalse(self.out.exists())
+        meta = self.pack('--margins', '1,2,3,4')
+        self.assertEqual(meta['margins'], dict(left=1, top=2, right=3, bottom=4))
+        self.assertEqual(meta['padding'], meta['margins'])
+        with Image.open(self.out / 'preview-420x160.png') as preview:
+            self.assertEqual(preview.getpixel((419, 159)), (255, 0, 0, 255))
+
+    def test_missing_source_and_parent_do_not_create_a_bundle(self):
+        self.out = self.out / 'nested'
+        self.assertIn('destination', self.pack(status=2)['message'].lower())
+        self.assertFalse(self.out.parent.exists())
+        self.out = self.out.parent
+        self.source.unlink()
+        self.assertIn('source', self.pack(status=2)['message'].lower())
+        self.assertFalse(self.out.exists())
+
+    def test_negative_first_margin_reports_argument_error(self):
+        error = self.pack('--margins', '-1,2,3,4', status=2)
+        self.assertEqual(error['code'], 'VECTOR_RIG2D_ARGUMENT')
+        self.assertIn('--margins', error['message'])
+        self.assertNotIn('-1,2,3,4', str(error))
+        self.assertFalse(self.out.exists())
+
+    def test_bad_margins_and_existing_empty_directory(self):
+        for margins in ('1,2,3', '1,,2,3', '1,2,-1,3', '6,1,7,1'):
+            with self.subTest(margins=margins):
+                self.assertIn('margin', self.pack('--margins', margins, status=2)['message'].lower())
+                self.assertFalse(self.out.exists())
+        self.out.mkdir()
+        self.assertIn('destination', self.pack(status=2)['message'].lower())
+        self.assertEqual(list(self.out.iterdir()), [])
 
 
 class NineSliceTests(unittest.TestCase):

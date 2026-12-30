@@ -139,6 +139,51 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(json.loads(result.stderr), {'ok': False, 'error': f'invalid profile: {name}: anchor must contain two normalized coordinates'})
 
+    def test_revise_profile_rejects_huge_export_options_without_changing_run(self):
+        with tempfile.TemporaryDirectory(prefix='hatch-profile-test-') as td:
+            run = Path(td) / 'run'
+            hatch = [sys.executable, str(ROOT / 'scripts/hatch.py')]
+            result = subprocess.run(
+                [*hatch, 'prepare', '--run-dir', str(run), '--pet-name', 'Fixture',
+                 '--profile', str(ROOT / 'examples/web-status.json'), '--fixture-mode'],
+                capture_output=True, text=True, encoding='utf-8',
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            def snapshot():
+                files = [run / 'profile.json', run / 'imagegen-jobs.json']
+                files.extend(path for path in (run / 'prompts').rglob('*') if path.is_file())
+                return {path.relative_to(run): path.read_bytes() for path in files}
+
+            before = snapshot()
+            self.assertIn(Path('prompts/base-pet.md'), before)
+            valid = json.loads(before[Path('profile.json')])
+            valid['states'][0]['durations'][0] += 10
+            proposed = Path(td) / 'proposed.json'
+            revise = [*hatch, 'revise-profile', '--run-dir', str(run), '--profile', str(proposed)]
+
+            for field, bounds in (('dpi', '72..300'), ('cell_mm', '5..100')):
+                for sign in (1, -1):
+                    with self.subTest(field=field, sign=sign):
+                        value = sign * 10**400
+                        invalid = copy.deepcopy(valid)
+                        invalid['export'].setdefault('options', {})[field] = value
+                        proposed.write_text(json.dumps(invalid), encoding='utf-8')
+                        result = subprocess.run(revise, capture_output=True, text=True, encoding='utf-8')
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        output = result.stdout + result.stderr
+                        self.assertNotIn(str(abs(value)), output)
+                        self.assertNotIn('Traceback', output)
+                        self.assertEqual(json.loads(result.stderr), {
+                            'ok': False, 'error': f'invalid profile: {field} must be {bounds}',
+                        })
+                        self.assertEqual(snapshot(), before)
+
+            proposed.write_text(json.dumps(valid), encoding='utf-8')
+            result = subprocess.run(revise, capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads((run / 'profile.json').read_bytes()), valid)
+
     def test_constraints_and_style_survive_prompt_rebuild(self):
         with tempfile.TemporaryDirectory(prefix='hatch-profile-test-') as td:
             root = Path(td)

@@ -50,6 +50,7 @@ jobs:
 
           patterns = (
               "test_render3d_verify.py",
+              "test_render3d_png_integrity.py",
               "test_render3d_verify_codec_consumption.py",
               "test_render3d_codec_compatibility.py",
           )
