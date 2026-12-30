@@ -74,6 +74,18 @@ class ISO286FitTests(unittest.TestCase):
         self.assertEqual(fit['maximum_clearance_um'], -1)
         self.assertEqual(fit['classification'], 'interference')
 
+    def test_p6_between_10_and_18_has_same_fundamental_deviation(self):
+        # The published fundamental-deviation table gives p=+18 in both
+        # (10, 14] and (14, 18]; +23 is the adjacent r column.
+        for nominal in (14, math.nextafter(14.0, math.inf), 16, 18):
+            with self.subTest(nominal=nominal):
+                fit = calculate_fit(nominal, 'H7/p6')
+                self.assertEqual((fit['shaft']['lower_deviation_um'],
+                                  fit['shaft']['upper_deviation_um']), (18, 29))
+                self.assertEqual((fit['minimum_clearance_um'],
+                                  fit['maximum_clearance_um']), (-29, 0))
+                self.assertEqual(fit['classification'], 'transition')
+
     def test_h6_zero_minimum_is_clearance(self):
         for nominal in (1, 3, 6, 10, 18, 25, 30, 50, 80, 120, 180, 250, 315, 400, 500):
             with self.subTest(nominal=nominal):
