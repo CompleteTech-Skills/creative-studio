@@ -31,10 +31,11 @@ def _pixels(value, label):
 def max_local_rgba_rmse(reference_rgba, candidate_rgba, window_size=8):
     """Measure the greatest RGBA RMSE over all square window placements.
 
-    If the image is smaller than the requested side, use the largest square
-    that fits. Locations are visited in row-major order; exact ties therefore
-    return the earliest top-left coordinate. Scratch arrays are row-sized,
-    avoiding a tensor containing all overlapping image patches.
+    If the requested side does not fit, use the whole image as one region;
+    that region may be rectangular. Locations are visited in row-major order;
+    exact ties therefore return the earliest top-left coordinate. Scratch
+    arrays are row-sized, avoiding a tensor containing all overlapping image
+    patches.
     """
     try:
         size = operator.index(window_size)

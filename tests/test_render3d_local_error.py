@@ -29,6 +29,11 @@ def direct_oracle(reference, candidate, window_size):
 
 
 class LocalRGBAError(unittest.TestCase):
+    def test_docstring_describes_full_frame_fallback(self):
+        documentation = max_local_rgba_rmse.__doc__
+        self.assertIn('use the whole image as one region', documentation)
+        self.assertIn('that region may be rectangular', documentation)
+
     def compare_with_oracle(self, reference, candidate, window_size):
         result = max_local_rgba_rmse(reference, candidate, window_size=window_size)
         expected_rmse, expected_location = direct_oracle(reference, candidate, window_size)
