@@ -83,6 +83,7 @@ jobs:
       - run: python scripts/generate_schemas.py --check
       - run: python scripts/generate_rig_templates.py --check
       - run: python scripts/test_rig_gate.py schema-math 2>&1 | tee rig-schema-math.log
+      - run: python -m unittest discover -s tests/optional -p test_vfx2d_inbetween.py -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
