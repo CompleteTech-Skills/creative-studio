@@ -1,6 +1,7 @@
 """Human/agent visual evidence receipts distinct from numerical or synthetic checks."""
 from rig_contracts import validate_contract
 from rig_errors import atomic_json, object_hash, require, safe_path, sha256
+from rig_jobs import write_rig_manifest
 from rig_models import rig_signature
 from rig_validation import REVIEW_DIMENSIONS, validate_rig
 
@@ -23,6 +24,6 @@ def apply_review(rig, receipt):
     name='review/'+object_hash(receipt)+'.json';target=safe_path(rig.root,name);atomic_json(target,receipt)
     rig.manifest['review']['receipts'].append(dict(path=name,sha256=sha256(target)))
     rig.manifest['review']['status']='approved' if approved else 'rejected' if 'rejected' in verdicts else 'pending'
-    atomic_json(rig.root/'rig.json',validate_contract(rig.manifest,'Rig'))
+    write_rig_manifest(rig.root, validate_contract(rig.manifest, 'Rig'))
     return dict(status=rig.manifest['review']['status'],fixture=receipt['fixture'],production_artwork_approved=False,
                 note='Visual approval applies only to this rig and its declared source classification.')

@@ -1897,6 +1897,12 @@
                 },
                 "minItems": 2,
                 "maxItems": 250000
+              },
+              "rotation_signs": {
+                "enum": [
+                  "authored",
+                  "aligned"
+                ]
               }
             },
             "required": [
@@ -2189,6 +2195,12 @@
           },
           "minItems": 2,
           "maxItems": 250000
+        },
+        "rotation_signs": {
+          "enum": [
+            "authored",
+            "aligned"
+          ]
         }
       },
       "required": [
