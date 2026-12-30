@@ -67,6 +67,15 @@ class SteadicamFollowTests(unittest.TestCase):
             world = camera3d_math.world_transform(dict(translation=sample['translation'], rotation=sample['rotation'], scale=[1, 1, 1]))
             np.testing.assert_allclose(world[:3, :3].T @ world[:3, :3], np.eye(3), atol=1e-8)
 
+    def test_converging_to_coincident_aim_keeps_finite_unit_rotation(self):
+        result = rigs.steadicam_follow(
+            samples([[0, 0, 0]] * 170), FPS, damping=4.0,
+            camera_offset=[0, 0, 0], initial_position=[0, 0, 5])
+        for sample in result:
+            self.assertTrue(np.isfinite(sample['translation']).all())
+            self.assertTrue(np.isfinite(sample['rotation']).all())
+            self.assertAlmostEqual(float(np.linalg.norm(sample['rotation'])), 1.0, places=8)
+
     def test_quaternion_signs_remain_continuous(self):
         positions = [[0, 0, 0], [0, 0, 0], [.2, .1, 0], [-.2, .1, 0], [0, 0, 0]]
         result = follow(samples(positions), damping=3.0, camera_offset=[0, 0, 3])

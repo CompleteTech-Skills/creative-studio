@@ -5,6 +5,7 @@ import math
 
 import animation3d_time
 import camera3d_math
+import rig_math
 
 
 MAX_SAMPLES = 4096
@@ -65,7 +66,7 @@ def steadicam_follow(samples, fps, damping, camera_offset=(0.0, 0.0, 0.0),
                 velocity[axis] = (velocity[axis] - omega * combined * dt) * decay
 
         delta = [target[i] - position[i] for i in range(3)]
-        if math.sqrt(sum(component * component for component in delta)) > 1e-12:
+        if math.sqrt(sum(component * component for component in delta)) > rig_math.EPS:
             rotation = camera3d_math.look_at(position, target)
             if sum(a * b for a, b in zip(rotation, previous_rotation)) < 0:
                 rotation = [-component for component in rotation]
