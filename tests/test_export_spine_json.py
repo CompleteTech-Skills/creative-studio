@@ -137,3 +137,137 @@ class SpineExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_spine_json(self.run, self.root / 'bad-parent')
         self.assertFalse((self.root / 'bad-parent').exists())
+
+    def _local_clip(self):
+        import copy
+        from production_contracts import load_project
+        from production_fixture import build_fixture_project
+
+        project = load_project(build_fixture_project(self.root / 'production'))
+        clip = copy.deepcopy(project['clips']['idle-a@1.0.0'])
+        clip['duration_frames'] = 13
+        clip['root']['offset'] = {'interpolation': 'linear', 'keys': [
+            {'frame': 0, 'value': [0, 0]}, {'frame': 13, 'value': [12, 24]}]}
+        clip['displacement'] = [12, 24]
+        clip['tracks'] = {
+            'body': {
+                'head': {
+                    'offset': {'interpolation': 'linear', 'keys': [
+                        {'frame': 0, 'value': [2, 4]}, {'frame': 12, 'value': [14, 10]}]},
+                    'rotation': {'interpolation': 'linear', 'keys': [
+                        {'frame': 0, 'value': 0}, {'frame': 12, 'value': 60}]},
+                },
+                'eyes': {
+                    'rotation': {'interpolation': 'linear', 'keys': [
+                        {'frame': 0, 'value': 0}, {'frame': 12, 'value': -30}]},
+                },
+            },
+            'face': {'eyes': {'visible': {'interpolation': 'step', 'keys': [
+                {'frame': 0, 'value': True}, {'frame': 6, 'value': False},
+                {'frame': 9, 'value': True}]}}},
+        }
+        return clip
+
+    def test_clip_export_matches_evaluator_for_nested_bones_and_step_visibility(self):
+        from production_performance import evaluate_clip
+
+        clip = self._local_clip()
+        clip_path = self.root / 'local-clip.json'
+        clip_path.write_text(json.dumps(clip))
+        output = self.root / 'animated-spine'
+        export_spine_json(self.run, output, clip=clip_path,
+                          bindings={'head': 'head', 'eyes': 'eye'}, fps=24)
+        data = json.loads((output / 'skeleton.json').read_text())
+        self.assertEqual([slot['name'] for slot in data['slots']],
+                         [part['id'] for part in sorted(self.manifest['components'],
+                                                       key=lambda p: (p['z_index'], p['id']))])
+        animation = data['animations'][clip['id']]
+        bones = {bone['name']: bone for bone in data['bones']}
+        self.assertEqual(bones['head']['parent'], 'torso')
+        self.assertEqual(bones['eye']['parent'], 'head')
+
+        # Spine times are seconds; query both keyed and intermediate production frames.
+        def sample(keys, time, field):
+            before = keys[0]
+            for after in keys[1:]:
+                if time <= after['time']:
+                    if time == after['time']:
+                        return after.get(field, after.get('angle'))
+                    fraction = (time - before['time']) / (after['time'] - before['time'])
+                    return before.get(field, before.get('angle')) + fraction * (after.get(field, after.get('angle')) - before.get(field, before.get('angle')))
+                before = after
+            return before.get(field, before.get('angle'))
+
+        for frame in (0, 3, 6, 9, 12):
+            state = evaluate_clip(clip, frame)
+            t = frame / 24
+            head = animation['bones']['head']
+            eye = animation['bones']['eye']
+            self.assertAlmostEqual(sample(head['translate'], t, 'x'), state['body']['head']['offset'][0])
+            self.assertAlmostEqual(sample(head['translate'], t, 'y'), -state['body']['head']['offset'][1])
+            self.assertAlmostEqual(sample(head['rotate'], t, 'angle'), -state['body']['head']['rotation'])
+            self.assertAlmostEqual(sample(eye['rotate'], t, 'angle'), -state['body']['eyes']['rotation'])
+        eye_slot = animation['slots']['eye']['attachment']
+        def visible_at(frame):
+            t = frame / 24
+            key = eye_slot[0]
+            for following in eye_slot[1:]:
+                if t < following['time']:
+                    break
+                key = following
+            return key['name'] is not None
+        for frame in (0, 3, 6, 9, 12):
+            state = evaluate_clip(clip, frame)
+            self.assertEqual(visible_at(frame), state['face']['eyes']['visible'])
+        self.assertEqual([(k['time'], k['name']) for k in eye_slot],
+                         [(0, 'eye'), (6 / 24, None), (9 / 24, 'eye')])
+        self.assertEqual(eye_slot[1]['curve'], 'stepped')
+        root = animation['bones']['root']['translate']
+        self.assertEqual([(key['time'], key['x'], key['y']) for key in root],
+                         [(0, 0, 0), (13 / 24, 12, -24)])
+
+    def test_clip_export_rejects_unknown_and_unbound_components(self):
+        clip = self._local_clip()
+        with self.assertRaisesRegex(ValueError, 'unknown'):
+            export_spine_json(self.run, self.root / 'unknown-binding', clip=clip,
+                              bindings={'head': 'missing', 'eyes': 'eye'}, fps=24)
+        self.assertFalse((self.root / 'unknown-binding').exists())
+        with self.assertRaisesRegex(ValueError, 'explicit binding'):
+            export_spine_json(self.run, self.root / 'missing-binding', clip=clip,
+                              bindings={'head': 'head'}, fps=24)
+        self.assertFalse((self.root / 'missing-binding').exists())
+
+
+    def test_root_only_clip_does_not_require_component_bindings(self):
+        clip = self._local_clip()
+        clip['tracks'] = {}
+        path = self.root / 'root-only.json'
+        path.write_text(json.dumps(clip))
+        output = self.root / 'root-only-export'
+        export_spine_json(self.run, output, clip=path, bindings={}, fps=24)
+        animation = json.loads((output / 'skeleton.json').read_text())['animations'][clip['id']]
+        self.assertEqual([key['time'] for key in animation['bones']['root']['translate']], [0, 13 / 24])
+
+    def test_clip_export_reports_unavailable_drawing_and_keeps_setup_only_contract(self):
+        clip = self._local_clip()
+        clip['tracks']['face']['eyes']['drawing'] = {'interpolation': 'step', 'keys': [
+            {'frame': 0, 'value': 'default'}, {'frame': 6, 'value': 'unavailable-eye'}]}
+        clip['full_frames'] = [{'start_frame': 2, 'end_frame': 3,
+            'image': {'path': 'missing-frame.png', 'sha256': '0' * 64, 'size': [1, 1],
+                      'provenance': {'kind': 'fixture', 'fixture': True, 'origin': 'synthetic test'}},
+            'pivot': [0, 0], 'viewpoint': 'front'}]
+        output = self.root / 'drawing-loss'
+        export_spine_json(self.run, output, clip=clip,
+                          bindings={'head': 'head', 'eyes': 'eye'}, fps=24)
+        losses = json.loads((output / 'loss_report.json').read_text())['losses']
+        self.assertTrue(any(row['kind'] == 'unsupported-drawing-substitution' and
+                            row['component'] == 'eye' for row in losses))
+        self.assertTrue(any(row['kind'] == 'missing-artwork' for row in losses))
+        slot_keys = json.loads((output / 'skeleton.json').read_text())['animations'][clip['id']]['slots']['eye']['attachment']
+        self.assertEqual([(row['time'], row['name']) for row in slot_keys],
+                         [(0, 'eye'), (6 / 24, None), (9 / 24, 'eye')])
+        setup = self.root / 'setup-only-after-clip'
+        export_spine_json(self.run, setup)
+        setup_data = json.loads((setup / 'skeleton.json').read_text())
+        self.assertEqual(setup_data['animations'], {})
+        self.assertEqual(list(self.root.glob('.spine-export-*')), [])
