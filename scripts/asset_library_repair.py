@@ -31,14 +31,29 @@ def recover_file(destination, reference, logical_path, donors, *, max_versions=6
     if target is None:
         raise RigError('LIBRARY_REPAIR_MISSING', 'Logical file is not in the pinned destination version.', asset=logical_path)
 
-    # A healthy exact destination needs no donor and no mutation.
+    # Check this blob alone first: the ordinary reader also checks dependencies.
     try:
-        destination.read_file(reference, logical_path)
-        return dict(status='healthy', repaired=False, path=logical_path,
-                    donor=None, dependency_error=None, donor_versions_scanned=0,
-                    search_bound_reached=False)
+        destination.read_own_file_payload(reference, logical_path)
     except RigError:
-        pass
+        target_intact = False
+    else:
+        target_intact = True
+
+    if target_intact:
+        dependency_failures = []
+        try:
+            destination.read_file(reference, logical_path)
+        except RigError as exc:
+            dependency_failures.append(dict(
+                code=exc.report.get('code', 'DEPENDENCY_FAILED'),
+                message='Destination dependency closure remains unavailable.'))
+        return dict(status='healthy', repaired=False, path=logical_path,
+                    donor=None,
+                    donor_versions_scanned=0,
+                    search_bound_reached=False,
+                    destination_status='ready' if not dependency_failures else 'dependencies-incomplete',
+                    dependency_failures=dependency_failures,
+                    dependency_error=(dependency_failures[-1]['message'] if dependency_failures else None))
 
     donor_identity = None
     scanned = 0

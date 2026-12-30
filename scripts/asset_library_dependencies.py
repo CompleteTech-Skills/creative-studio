@@ -19,6 +19,7 @@ class DependencyLibrary(Protocol):
     def list_references(self, *, limit: int | float = MAX_GRAPH_NODES) -> list[AssetRef]: ...
     def inspect(self, reference: AssetRef, *, verify_payloads: bool = True) -> dict: ...
     def read_own_file(self, reference: AssetRef, path: str) -> bytes: ...
+    def read_own_file_payload(self, reference: AssetRef, path: str) -> bytes: ...
 
 
 def _key(ref: dict) -> tuple[str, str, str]:
@@ -84,14 +85,9 @@ def dependency_report(library: DependencyLibrary, reference: AssetRef, *,
         missing = []
         for file in doc.get('files', []):
             try:
-                library.read_own_file(refs[node], file['path'])
+                library.read_own_file_payload(refs[node], file['path'])
             except Exception as exc:
-                # read_own_file verifies the full manifest. Prefer its
-                # structured logical path so one missing blob does not mark
-                # every file in that manifest absent.
-                failed_path = getattr(exc, 'report', {}).get('asset')
-                paths = {item['path'] for item in doc.get('files', [])}
-                missing.append(failed_path if failed_path in paths else file['path'])
+                missing.append(file['path'])
         if missing:
             missing_nodes[node] = sorted(set(missing))
 

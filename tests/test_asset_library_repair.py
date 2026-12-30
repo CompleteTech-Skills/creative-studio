@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from asset_library import AssetLibrary, file_record
 from asset_library_contracts import seal
@@ -101,6 +102,38 @@ class AssetLibraryRepairTests(unittest.TestCase):
         self.assertIsNotNone(result['dependency_error'])
         with self.assertRaises(RigError):
             self.destination.read_file(dependent, self.path)
+
+    def test_intact_target_with_damaged_dependency_skips_donor_search(self):
+        dependency_manifest = deepcopy(self.fixture.manifest)
+        dependency_manifest['identity']['id'] = 'dependency-triangle'
+        dependency_license = self.root / 'dependency-license.txt'
+        dependency_license.write_bytes(b'unique dependency license evidence')
+        license_record = file_record(dependency_license, 'source/license.txt', 'license', False)
+        dependency_manifest['files'][1] = license_record
+        dependency_manifest['provenance']['license_evidence'] = [license_record]
+        dependency_manifest['provenance']['sources'] = [dependency_manifest['files'][0]]
+        dependency = self.destination.register(seal(dependency_manifest),
+                                               {**self.fixture.sources, 'source/license.txt': dependency_license})
+        dependent_manifest = deepcopy(self.fixture.manifest)
+        dependent_manifest['identity']['id'] = 'dependent-triangle'
+        dependent_manifest['dependencies'] = [dict(target=dependency, purpose='mesh', required=True,
+                                                   origin='authored', relationship='direct', capabilities=[])]
+        dependent = self.destination.register(seal(dependent_manifest), self.fixture.sources)
+        with closing(sqlite3.connect(self.destination.database)) as db, db:
+            db.execute('UPDATE blobs SET payload=? WHERE sha256=?',
+                       (b'damaged dependency payload', license_record['sha256']))
+        donor, _ = self.donor('unused-dependency-donor')
+
+        with patch.object(donor, 'read_own_file', wraps=donor.read_own_file) as donor_read:
+            result = recover_file(self.destination, dependent, self.path, [donor])
+
+        donor_read.assert_not_called()
+        self.assertEqual(result['status'], 'healthy')
+        self.assertFalse(result['repaired'])
+        self.assertEqual(result['donor_versions_scanned'], 0)
+        self.assertEqual(result['destination_status'], 'dependencies-incomplete')
+        self.assertTrue(result['dependency_failures'])
+        self.assertEqual(self.destination.read_own_file_payload(dependent, self.path), self.payload)
 
     def test_versions_and_promoted_selection_are_preserved(self):
         versions = AssetVersions(self.destination)

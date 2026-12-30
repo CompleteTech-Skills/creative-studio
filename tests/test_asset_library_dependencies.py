@@ -82,6 +82,22 @@ class DependencyReportTests(unittest.TestCase):
         self.assertEqual([row['path'] for row in report['missing_paths']],
                          [[root], [root, prop_v1], [root, prop_v2]])
 
+    def test_reports_every_missing_payload_in_one_version(self):
+        root = self.register('scene')
+        with sqlite3.connect(self.library.database) as db:
+            db.execute('DELETE FROM blobs WHERE sha256 IN (?, ?)',
+                       (self.fixture.files[0]['sha256'], self.fixture.files[1]['sha256']))
+
+        report = dependency_report(self.library, root)
+
+        expected_paths = ['mesh/triangle.obj', 'source/license.txt']
+        self.assertEqual(report['payload_missing'], [
+            {'reference': root, 'files': expected_paths},
+        ])
+        self.assertEqual(report['missing_paths'], [
+            {'path': [root], 'files': expected_paths},
+        ])
+
     def test_malformed_cycle_is_reported_deterministically(self):
         a = self.register('a')
         b = self.register('b')

@@ -851,6 +851,17 @@ class AssetLibrary:
             row = db.execute('SELECT payload FROM blobs WHERE sha256=?', (file['sha256'],)).fetchone()
             return cast(bytes, row[0])
 
+    def read_own_file_payload(self, reference: AssetRef, path: str) -> bytes:
+        """Verify and read one file blob without checking sibling payloads."""
+        portable_path(path)
+        with self._connect() as db:
+            self._begin_reader(db)
+            manifest = self._lookup(db, reference)
+            file = next((item for item in manifest['files'] if item['path'] == path), None)
+            if file is None:
+                _fail('MISSING', 'Logical file is not in this exact version.', path)
+            return self._read_verified_payload(db, file)
+
     def annotations(self, reference: AssetRef) -> AssetAnnotations:
         with self._connect() as db:
             # Canonical append precedes SQLite commit. Join the writer lock so
