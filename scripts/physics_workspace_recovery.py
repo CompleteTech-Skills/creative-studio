@@ -135,7 +135,7 @@ def reserve(parent=None, prefix='hatch-physics-prepared-'):
     except ImportError as exc:
         raise OSError('Advisory workspace locks are unavailable.') from exc
     if not prefix or '/' in prefix or '\\' in prefix: raise ValueError('Invalid workspace prefix.')
-    parent = Path(parent or tempfile.gettempdir()).absolute()
+    parent = Path(parent or tempfile.gettempdir()).resolve()
     pfd = _parent(parent); collector = fd = None; name = prefix + secrets.token_hex(12); made = False
     try:
         try:

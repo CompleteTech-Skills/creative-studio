@@ -39,6 +39,38 @@ class PreparedWorkspaceRecoveryTests(unittest.TestCase):
         live.close()
         self.assertFalse(live_path.exists())
 
+    def test_symlinked_parent_resolves_for_reservation_and_backend(self):
+        target = self.parent / 'target'
+        target.mkdir()
+        link = self.parent / 'linked-temp'
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('Directory symlinks are unavailable.')
+
+        workspace = recovery.reserve(link, prefix=self.prefix)
+        try:
+            self.assertEqual(workspace.path.parent, target.resolve())
+            self.assertTrue(workspace.path.is_dir())
+        finally:
+            workspace.close()
+        self.assertFalse(workspace.path.exists())
+
+        world, payloads = build_inputs()
+        backend = physics.BlenderBackend('/not/installed/blender')
+        identity = dict(id='blender', adapter_version='1.0.0', solver_name='test',
+                        solver_version='test', application_version='test', platform=sys.platform,
+                        precision='mixed', device='cpu', executable_sha256='0' * 64)
+        with patch.object(tempfile, 'tempdir', str(link)), \
+                patch.object(backend, '_discover', return_value=identity):
+            prepared = backend.prepare(world, payloads)
+            try:
+                self.assertEqual(prepared.root.parent, target.resolve())
+                self.assertTrue(prepared.root.is_dir())
+            finally:
+                backend.cleanup(prepared)
+            self.assertFalse(prepared.root.exists())
+
     @unittest.skipUnless(os.name == 'posix', 'SIGKILL is a POSIX process signal.')
     def test_sigkill_reclaims_only_after_process_lease_dies(self):
         source_root = Path(__file__).resolve().parents[1]
