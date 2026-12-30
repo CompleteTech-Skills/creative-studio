@@ -6,7 +6,7 @@ fits of the Schroeder energy curve, extrapolated to  60 dB. A finite recording
 cannot prove its tail has decayed, so fits require the final 10 ms RMS to be at
 least 10 dB below the bottom of the fitted window relative to the peak. This
 conservative check does not compensate for noise or an abruptly gated tail.
-No room simulation, filtering or plotting is performed here.
+Octave-band filtering is performed by analyze_octave_bands. No room simulation or plotting is performed here.
 """
 
 import math
@@ -150,8 +150,10 @@ def analyze_octave_bands(samples, sample_rate):
     Filters start with zero state and samples beyond the recording are treated
     as zero. Each causal filter's latency is accounted for by translating the
     filtered response peak onto the broadband direct sample before calling
-    the existing arrival-relative analyzer. This preserves the input time
-    origin for clarity windows while retaining the supplied recording end.
+    the existing arrival-relative analyzer. A positive translation adds leading
+    silence and retains every filtered sample; a negative translation drops
+    leading filtered samples. The translated response always ends at the last
+    real filter output, so tail checks and clarity windows never see padding.
     Bands are processed one at a time, using O(N) temporary memory.
 
     Return ``{'direct_sample': index_or_none, 'bands': {...}}``. Band keys are
@@ -185,10 +187,9 @@ def analyze_octave_bands(samples, sample_rate):
             peak_index = max(range(len(filtered)), key=lambda i: abs(filtered[i]))
             offset = direct - peak_index
             if offset > 0:
-                filtered = [0.0] * offset + filtered[:len(filtered) - offset]
+                filtered = [0.0] * offset + filtered
             elif offset < 0:
-                filtered = filtered[-offset:] + [0.0] * min(-offset, len(values))
-                filtered = filtered[:len(values)]
+                filtered = filtered[-offset:]
             analysis = analyze_impulse_response(filtered, rate)
             result.update((key, analysis[key]) for key in metric_keys)
             result['available'] = any(analysis[key] is not None for key in ('edt', 't20', 't30'))

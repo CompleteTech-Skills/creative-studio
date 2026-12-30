@@ -57,6 +57,20 @@ class AcousticAnalysisTests(unittest.TestCase):
         self.assertFalse(low_rate[500]['available'])
         self.assertIsNone(low_rate[1000]['t30'])
 
+    def test_octave_tail_check_uses_real_filtered_recording_end(self):
+        rate = 8000
+        rng = random.Random(407)
+        duration = 2 * rate
+        samples = [1.0] + [rng.uniform(-1.0, 1.0) * 10 ** (-3 * i / rate / 0.5)
+                           for i in range(1, duration)]
+        # A short late burst keeps the recorded end loud while leaving the
+        # earlier decay measurable. Filter alignment must not pad it away.
+        samples[-80:] = [0.5 * rng.uniform(-1.0, 1.0) for _ in range(80)]
+        band = analyze_octave_bands(samples, rate)['bands'][31.5]
+        self.assertIsNone(band['t30'])
+        self.assertFalse(band['available'])
+        self.assertEqual(band['reason'], 'insufficient measurable decay')
+
     def test_octave_analysis_is_deterministic(self):
         rate = 4000
         rng = random.Random(881)
