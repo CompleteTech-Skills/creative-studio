@@ -6,7 +6,7 @@ import zipfile
 
 from test_production_render import fixture_project
 from production_render import render_shot
-from production_adapter import export_openraster, read_openraster
+from production_adapter import DefusedXmlException, export_openraster, read_openraster
 
 
 class OpenRasterExternalEntityTests(unittest.TestCase):
@@ -44,12 +44,13 @@ class OpenRasterExternalEntityTests(unittest.TestCase):
                 document = (
                     f"<?xml version='1.0' encoding='{encoding}'?>"
                     f"<!DOCTYPE image [<!ENTITY external SYSTEM '{system_id}'>]>"
-                    f"{self.stack.replace('<image ', '<image name=\"&external;\" ', 1)}"
+                    f"{self.stack.replace('name=\"', 'name=\"&external;', 1)}"
                 ).encode(encoding)
                 target = self._with_stack("external-entity.ora", document)
                 with self.assertRaises(ValueError) as raised:
                     read_openraster(target)
                 self.assertNotIn(sentinel_contents, str(raised.exception))
+                self.assertIsInstance(raised.exception.__cause__, DefusedXmlException)
 
 
 if __name__ == "__main__":
