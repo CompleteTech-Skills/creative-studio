@@ -119,6 +119,29 @@ snapshots and subsequent changes, up to 1,024 distinct slots and 4,096
 events per project. Replacing a slot costs one event. Project, library and
 slot names use canonical identifiers of at most 64 characters.
 
+### Project change feed
+
+`asset_library_notices.project_notices(resolver, project_id, observation=None)`
+compares the current exact bindings and lifecycle histories with a caller-held
+observation. It is local and read-only: it does not change project bindings or
+consume lifecycle events. The first call establishes a baseline for existing
+pins. Later calls report binding changes and removals, and lifecycle promotions,
+rollbacks and deprecations since each unchanged pin's observed lifecycle
+revision. A shared lifecycle event is grouped once with every affected slot;
+`deprecated_slots` identifies slots whose exact pin is the deprecated reference.
+A changed or newly seen binding starts observing at the lifecycle revision found
+on that call.
+
+The returned object has `changes`, `unresolved` and `observation` fields. Keep
+and pass the observation back on the next call. It is JSON-compatible and
+contains a schema version, project ID, binding revision, and per-slot exact
+library/reference plus lifecycle revision. It is limited to 1 MiB and the
+existing 1,024-slot bound. Missing pinned libraries, unavailable or corrupt
+exact payloads, and a higher-precedence scope that shadows a pin appear in
+`unresolved` with the slot, exact reference and reason. Unresolved slots retain
+their prior observed state, and the binding revision does not advance while any
+slot is unresolved, so retrying does not silently accept the failed check.
+
 ## Legacy migration
 
 `LegacyMigration.preview` uses the native validators for legacy pet profiles,
