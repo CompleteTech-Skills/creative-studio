@@ -12,10 +12,10 @@ import math
 from collections import deque
 from dataclasses import replace
 from fractions import Fraction
-from itertools import groupby
 import numpy as np
 
-from rig_mesh_precision import exact_coordinates, exact_cross, face_vectors, preserves_face_winding
+from rig_mesh_precision import (exact_coordinates, exact_cross, face_vectors, preserves_face_winding,
+                                weighted_normal_sums)
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_models import Geometry, Mesh, validate_geometry
@@ -177,54 +177,9 @@ def _normals(mesh):
 
 
 def _weighted_normals(mesh, t, count, cross, logs, face_error, *, contacts=None):
-    """Accumulate by source vertex or smooth fan, keeping the original face order."""
-    maximum = np.full(count, -np.inf)
-    for i in range(3):
-        np.maximum.at(maximum, t[:, i], logs)
-    normals = np.zeros((count, 3), dtype=np.float64)
-    total_weight = np.zeros(count, dtype=np.float64)
-    total_error = np.zeros(count, dtype=np.float64)
-    incident_count = np.zeros(count, dtype=np.intp)
-    valid = np.isfinite(logs)
-    eps = np.finfo(np.float64).eps
-    with np.errstate(under='ignore'):
-        for i in range(3):
-            vertices = t[valid, i]
-            log_weight = logs[valid] - maximum[vertices]
-            weight = np.exp(log_weight)
-            np.add.at(normals, vertices, cross[valid] * weight[:, None])
-            np.add.at(total_weight, vertices, weight)
-            np.add.at(total_error, vertices, (face_error[valid] + eps * np.abs(log_weight)) * weight)
-            np.add.at(incident_count, vertices, 1)
-    # Recompute a direction when accumulated face and summation errors could
-    # change it appreciably. The exact sum recovers underflowed weights.
-    # Crease fans use a tighter angular bound than ordinary shading.
-    tolerance = 1e-7 if contacts is None else 5e-9
+    normals = weighted_normal_sums(mesh.positions, mesh.triangles, (cross, logs, face_error),
+                                   groups=t, count=count, contacts=contacts)
     scale = np.max(np.abs(normals), axis=1)
-    rounding = eps * (incident_count + 4) * total_weight
-    uncertain = (total_weight > 0) & (scale * tolerance <= total_error + rounding)
-    if contacts is not None:
-        # Equal directions at vertex-only contacts must compare identically
-        # even when the fans have different areas and accumulation orders.
-        uncertain[contacts] = True
-    if uncertain.any():
-        faces, corners = np.nonzero(valid[:, None] & uncertain[t])
-        vertices = t[faces, corners]
-        # Keep only one vertex's exact sum in memory. Each face is visited at
-        # most three times, once per uncertain corner.
-        order = np.argsort(vertices, kind='stable')
-        for vertex, group in groupby(order, key=vertices.__getitem__):
-            exact = [0, 0, 0]
-            for incidence in group:
-                face = mesh.triangles[faces[incidence]]
-                cross_exact = exact_cross(mesh.positions[face])
-                exact = [a + b for a, b in zip(exact, cross_exact)]
-            magnitude = max(map(abs, exact))
-            if magnitude:
-                normals[vertex] = [float(Fraction(x) / Fraction(magnitude)) for x in exact]
-            else:
-                normals[vertex] = 0
-        scale = np.max(np.abs(normals), axis=1)
     require(np.all(scale > 0), 'MODEL3D_TOPOLOGY_NORMAL',
             'Normals are undefined at isolated, degenerate or exactly cancelling vertices.')
     normals /= scale[:, None]

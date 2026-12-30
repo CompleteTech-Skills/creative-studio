@@ -32,16 +32,26 @@ slerp. Smooth is smoothstep easing. Cubic calls the native rig CUBICSPLINE
 evaluator with explicit incoming/outgoing derivatives in value units per frame;
 this is Hermite interpolation (equivalent to explicitly derived Bézier handles).
 Cubic color curves that leave nonnegative RGB or bounded-alpha semantics reject
-at evaluation rather than silently clamping authored values. Property paths
-must already exist, duplicate/overlapping tracks reject, and
-continuity locks cover exact paths or complete namespaces. Shot locks use
+at evaluation rather than silently clamping authored values.
+
+Track paths must address existing, compatible leaves. Scalar tracks bind to
+integers or floats. Vector, color and quaternion tracks require a numeric
+sequence of matching length and preserve tuple-backed values. Every key in a
+discrete track must match the authored Boolean or string type, even when
+seeking before that key. The state owner reserves the root `schema_version` and
+`sha256` fields. Evaluation rejects duplicate or overlapping bindings.
+
+Continuity locks cover exact paths or complete namespaces. Shot locks use
 strings such as `materials` or `materials.body`, with only the first dot acting
 as a separator. Track locks use key sequences such as `["color", "exposure"]`.
 Both reject unknown locks. Each shot starts from a fresh copy of the base.
 
-Run pure checks with the optional rig Python:
+Run pure checks with the optional rig Python. The focused
+[track tests](../tests/test_rig_lookdev_tracks_color.py) cover binding
+compatibility, seek order and base-state isolation.
 
 ```
+python -m unittest discover -s tests -p 'test_rig_lookdev_tracks_color.py' -v
 python -m unittest discover -s tests -p 'test_lookdev*py' -v
 ```
 

@@ -16,7 +16,11 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import pbr_library_contracts as pbr
 from generate_schemas import build as generated_schemas
 from lookdev_contracts import default_surface, validate_resource
+from pbr_library_arch import presets as arch_presets
 from pbr_library_contracts import PresetRegistry, estimated_fields, luminance, validate_preset
+from pbr_library_material3d import material3d_from_preset
+from pbr_library_metals import metal_presets
+from pbr_library_polymers import polymer_presets
 from rig_errors import RigError, decode_json
 
 EXAMPLES = sorted((ROOT / 'examples/pbr-library').glob('*.json'))
@@ -402,6 +406,89 @@ class ReferencePresetTests(unittest.TestCase):
                             name: preset['transmission'][name]
                             for name in ('attenuation_distance_meters', 'attenuation_color')})
                 validate_resource(dict(material, surface=surface))
+
+
+class Material3DTests(PresetCase):
+    def setUp(self):
+        fixture = json.loads((ROOT / 'examples/lookdev-contracts/ceramic.json').read_text(encoding='utf-8'))
+        self.context = {key: fixture[key] for key in ('provenance', 'render_policy')}
+
+    def convert(self, preset):
+        return material3d_from_preset(preset, **self.context)
+
+    def test_library_surfaces(self):
+        defaults = default_surface()
+        surfaces = {}
+        for preset in metal_presets() + polymer_presets() + arch_presets():
+            with self.subTest(preset=preset['id']):
+                before = deepcopy(preset)
+                material = self.convert(preset)
+                validate_resource(material)
+                self.assertEqual(preset, before)
+                self.assertEqual(material['kind'], 'material3d')
+                for key in ('id', 'version'):
+                    self.assertEqual(material[key], preset[key])
+                for key, value in self.context.items():
+                    self.assertEqual(material[key], value)
+                self.assertEqual(material['validation_status'], 'unvalidated')
+                self.assertEqual(material['capabilities'], [])
+                self.assertEqual(material['dependencies'], [])
+                self.assertEqual(material['texture_slots'], {})
+                self.assertNotIn('graph', material)
+                surface = surfaces[preset['id']] = material['surface']
+                self.assertEqual(surface['base_color'], [*preset['base_color_linear'], 1])
+                for key in ('base_color_space', 'metallic', 'roughness'):
+                    self.assertEqual(surface[key], preset[key])
+                self.assertEqual(surface['ior'], defaults['ior'] if preset['ior'] is None else preset['ior'])
+                self.assertEqual(surface['specular']['strength'], 2 * preset['specular_ior_level'])
+                for key in ('clearcoat', 'subsurface', 'sheen'):
+                    self.assertEqual(surface.get(key), preset[key] or defaults.get(key))
+                self.assertEqual(surface['anisotropy'], {**defaults['anisotropy'], **(preset['anisotropy'] or {})})
+        self.assertEqual(len(surfaces), 18)
+        self.assertGreater(surfaces['brushed_aluminum_6061']['anisotropy']['strength'], 0)
+        self.assertEqual(surfaces['aged_copper_patina']['metallic'], 0)
+        self.assertGreater(surfaces['glossy_acrylic']['clearcoat']['weight'], 0)
+        self.assertGreater(surfaces['translucent_silicone']['subsurface']['weight'], 0)
+        self.assertGreater(surfaces['glazed_ceramic_white']['clearcoat']['weight'], 0)
+
+    def test_nondefault_values_and_nested_copies(self):
+        preset = dielectric(version='2.3.4', specular_ior_level=.2, **dict(FULL, transmission=None))
+        before = deepcopy((preset, self.context))
+        first = self.convert(preset)
+        second = self.convert(preset)
+        validate_resource(first)
+        self.assertEqual(first['version'], preset['version'])
+        surface = first['surface']
+        self.assertEqual(surface['specular']['strength'], 2 * preset['specular_ior_level'])
+        self.assertEqual(surface['sheen'], preset['sheen'])
+        self.assertEqual(surface['anisotropy']['rotation_radians'], preset['anisotropy']['rotation_radians'])
+        expected = deepcopy(first)
+        surface['subsurface']['radius_meters'][0] = 0
+        surface['sheen']['color'][0] = 0
+        surface['clearcoat']['weight'] = 0
+        surface['anisotropy']['direction'].reverse()
+        first['provenance']['license'].clear()
+        first['render_policy']['required_features'].clear()
+        self.assertEqual((preset, self.context), before)
+        self.assertEqual(second, expected)
+
+    def test_unsupported_inputs_are_not_silently_dropped(self):
+        extension = dict(namespace='studio.notes', payload=record('notes.json'))
+        for field, value in (('category', 'soft_optics'), ('transmission', clear(.4)), ('extensions', [extension])):
+            with self.subTest(field=field):
+                preset = validate_preset(dielectric(**{field: value}))
+                with self.assertRaises(RigError) as caught:
+                    self.convert(preset)
+                self.assertTrue(caught.exception.report['code'].startswith('PBR_'), caught.exception.report)
+
+    def test_preset_and_caller_metadata_are_validated(self):
+        self.rejects(edit(dielectric(), 'evidence/roughness', DELETE), 'PBR_EVIDENCE', self.convert)
+        self.rejects(gray(1.), 'PBR_LUMINANCE', self.convert)
+        valid = self.context
+        self.context = edit(valid, 'provenance/created_at', '2026-02-30T00:00:00Z')
+        self.rejects(dielectric(), 'LOOKDEV_TIMESTAMP', self.convert)
+        self.context = edit(valid, 'render_policy/allow_approximations', True)
+        self.rejects(dielectric(), 'LOOKDEV_POLICY', self.convert)
 
 
 class CommandTests(unittest.TestCase):
