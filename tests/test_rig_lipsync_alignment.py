@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -61,6 +62,22 @@ class LipSyncAlignmentTests(unittest.TestCase):
             generate_lipsync(self.rig, self.audio, transcript='x' * 4097)
         with self.assertRaises(ValueError):
             align_transcript('AA1', 1., [(0.8, 0.4)])
+
+    def test_final_frame_activity_does_not_create_empty_window(self):
+        for earlier_speech in (False, True):
+            with self.subTest(earlier_speech=earlier_speech):
+                pcm = np.zeros(8000, dtype='<i2')
+                pcm[-120:] = 24000
+                if earlier_speech:
+                    pcm[:1200] = 24000
+                duration = self.wav(pcm)
+                with patch('rig_lipsync_alignment.align_transcript', wraps=align_transcript) as align:
+                    clip = generate_lipsync(self.rig, self.audio, transcript='M AA P')
+                windows = align.call_args.args[2]
+                self.assertEqual(bool(windows), earlier_speech)
+                self.assertTrue(all(start < end <= duration for start, end in windows))
+                validate_animation(self.rig, clip)
+                self.assertEqual(clip['duration'], duration)
 
     def test_helper_explains_unsupported_and_silent_transcripts(self):
         windows = [(.1, .3), (.3, .6), (.6, .9)]

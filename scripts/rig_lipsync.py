@@ -202,7 +202,9 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
                     windows.append((begin, min(duration, prior + .03)))
                     begin = point
                 prior = point
-            windows.append((begin, min(duration, prior + .03)))
+            # The endpoint can be active without covering any time after it.
+            if begin < duration:
+                windows.append((begin, min(duration, prior + .03)))
         try:
             cues, _warnings = align_transcript(transcript, duration, windows)
         except (TypeError, ValueError) as exc:
