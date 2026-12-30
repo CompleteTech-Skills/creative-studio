@@ -12,6 +12,16 @@ git clone https://github.com/CompleteTech-Skills/creative-studio "${CODEX_HOME:-
 
 Then ask Codex for what you need, starting with `Use $hatch-pet to ...`. Creating a package and installing it into Codex are separate steps. [Workflow commands](../references/workflow.md) cover preparation, resume, repair, review, export, packaging, rollback and cleanup.
 
+### If you see two skills
+
+In a full clone, Codex, Hermes and OpenCode also discover `.agents/skills/agents-sdk/SKILL.md`. This is a separate contributor tool, not a dependency of `hatch-pet`. SkillEvaluator 1.5.0 reports this as `CX-NESTED`, `HM-NESTED` and `OC-NESTED` respectively. These are expected harness exceptions for the full checkout.
+
+To install only `hatch-pet`, run this from a clean checkout **outside** your skills directory. Extract the archive into an empty skills directory. It contains the committed files under `hatch-pet/` except for the contributor skills. Use the full clone for development and Tier 1 scans.
+
+```bash
+git archive --prefix=hatch-pet/ -o hatch-pet.tar HEAD -- . ':(exclude).agents/skills'
+```
+
 ## Check a clone
 
 These are the 2D commands. They call no model and install nothing into Codex.

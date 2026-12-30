@@ -1,6 +1,6 @@
 ---
 name: hatch-pet
-description: Use to create, import, decompose, rig, animate and review characters, Codex pets, 2D casts, 3D meshes, pictograms, research stimuli, cursors and craft grids. Does not install or publish implicitly.
+description: Use to import, decompose, rig, animate or review 2D/3D. Codex pets, pictograms, stimuli, cursors, craft grids. Does not install or publish implicitly.
 metadata:
   author: CompleteTech LLC
   tags: [characters, animation, sprites, 3d-rigging, image-generation]
@@ -14,7 +14,7 @@ Turn a concept, reference or existing asset into reusable characters, scenes, il
 
 Use `profiles/codex-v1.json` for a Codex pet. Its state order, counts, durations, 192×208 cells, 8 columns, transparency rules and package contract are fixed. Existing `examples/*.json` remain supported. For another purpose, use a validated profile or one of the ten [purpose-specific presets](references/additional-uses.md).
 
-For a cast performing in scenes, use `scripts/production.py` and the separate production schema. Read [production contracts](references/production-contracts.md) before constructing characters or clips, [operations](references/production-operations.md) for exact commands, and [rendering](references/production-rendering.md) for compositor, preview and editor handoff behavior. Follow the [production recipe](references/production-pilot.md) for the retained Milo/Luma sources and two-scene demonstration. Keep legacy millisecond timing separate from integer production frames and rational frame rates.
+For 2D casts, use `scripts/production.py` and the separate production schema. Read [production contracts](references/production-contracts.md) before building characters or clips. Keep legacy milliseconds separate from integer production frames and rational frame rates.
 
 ## Choose the source and contract
 
@@ -67,7 +67,16 @@ Read [cast production](references/cast-production.md) for the eight steps from i
 | `scripts/model3d.py` | Validate 3D models; `mesh` creates, imports and exports geometry |
 | `scripts/scene3d_edit.py` | Edit and evaluate 3D scenes |
 
-Run each from this skill's directory: `python scripts/doctor.py`. If the harness has a `run_script` tool, pass it the same script path and arguments. Add `--help` for flags.
+### Examples
+
+From the skill directory, run `python scripts/doctor.py` to check setup or `python scripts/hatch.py styles --search ink` to find presets. Add `--help` for flags.
+
+If your harness provides `run_script`, pass the path and arguments like this (pseudocode):
+
+```text
+run_script("scripts/doctor.py", [])
+run_script("scripts/hatch.py", ["styles", "--search", "ink"])
+```
 
 ## Limitations
 
@@ -95,7 +104,7 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
-- [Character decomposition](references/character-decomposition.md) and [optional foreground proposals](references/decomposition-foreground.md).
+- [Character decomposition](references/character-decomposition.md), [decomposition analysis](references/decomposition-analysis.md), [integration validation](references/decomposition-integration-validation.md) and [optional foreground proposals](references/decomposition-foreground.md).
 - [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
 - [Squash, stretch and bend sprites](references/vfx2d-squash.md) with `scripts/vfx2d_squash.py`.
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.

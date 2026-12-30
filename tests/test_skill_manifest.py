@@ -58,6 +58,14 @@ class SkillManifestTests(unittest.TestCase):
         self.assertEqual(invoked, {self.name})
         self.assertIn(f'`{self.name}`', read('CONTRIBUTING.md'))
 
+    def test_contributor_skills_are_distinct_and_documented_for_nested_discovery(self):
+        setup = read('docs/setup.md')
+        for manifest in (ROOT / '.agents' / 'skills').rglob('SKILL.md'):
+            with self.subTest(manifest=manifest):
+                self.assertIn(manifest.relative_to(ROOT).as_posix(), setup)
+                name = re.search(r'(?m)^name: (\S+)$', read(manifest)).group(1)
+                self.assertNotEqual(name, self.name)
+
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
         for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
