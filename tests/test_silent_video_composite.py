@@ -129,6 +129,14 @@ class SilentVideoCompositeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'transparency|nonopaque'):
             silent_video.build_source(self.source, [name], FPS)
 
+    def test_transparent_preparation_guide_is_linked_from_silent_video_docs(self):
+        repository = Path(__file__).resolve().parents[1]
+        skill = (repository / 'SKILL.md').read_text(encoding='utf-8')
+        silent_video_guide = (repository / 'references' / 'silent-video.md').read_text(encoding='utf-8')
+        link = 'references/silent-video-composite.md'
+        self.assertIn(link, skill)
+        self.assertIn('(silent-video-composite.md)', silent_video_guide)
+
 
 if __name__ == '__main__':
     unittest.main()
