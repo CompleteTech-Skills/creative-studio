@@ -6,7 +6,7 @@ from numbers import Integral, Real
 import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
-from rig_geometry import mesh_edges, vertex_normals
+from rig_geometry import connected_components, mesh_edges, vertex_normals
 from rig_math import transform_points
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights, validate_geometry
 from rig_skeleton import evaluate_fk, validate_skeleton
@@ -71,11 +71,27 @@ def generate_skin_weights(geometry: Geometry, skeleton: dict, *, method='auto',
         dense_parts = []
         heads, tails = np.array([b['head'] for b in bones]), np.array([b['tail'] for b in bones])
         lengths = np.linalg.norm(tails-heads, axis=1)
+        rigid_bones = None
+        if method == 'rigid' and len(bones) > 1:
+            # Discover topology before chunking so components crossing the
+            # distance-work chunks still receive one consistent bone.
+            rigid_bones = np.empty(len(mesh.positions), dtype=np.uint16)
+            for component in connected_components(mesh):
+                centroid = mesh.positions[component].mean(axis=0, keepdims=True)
+                # np.argmin keeps the first bone on ties; `bones` retains the
+                # original deform-bone order after region filtering.
+                bone = int(np.argmin(_distances(centroid, heads, tails)[0]))
+                rigid_bones[component] = bone
         for start in range(0, len(mesh.positions), 4096):
-            distances = _distances(mesh.positions[start:start+4096], heads, tails)
-            if method == 'rigid' or len(bones) == 1:
-                dense = np.zeros_like(distances);dense[np.arange(len(dense)), np.argmin(distances, axis=1)] = 1
+            if rigid_bones is not None:
+                assigned = rigid_bones[start:start+4096]
+                dense = np.zeros((len(assigned), len(bones)))
+                dense[np.arange(len(assigned)), assigned] = 1
             else:
+                distances = _distances(mesh.positions[start:start+4096], heads, tails)
+            if rigid_bones is None and (method == 'rigid' or len(bones) == 1):
+                dense = np.zeros_like(distances);dense[np.arange(len(dense)), np.argmin(distances, axis=1)] = 1
+            elif rigid_bones is None:
                 # Relative distances avoid underflow for vertices far from a thin segment.
                 sigma = max(.015, float(np.median(lengths))*.3)
                 squared = distances**2
