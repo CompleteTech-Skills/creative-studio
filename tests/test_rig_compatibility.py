@@ -116,6 +116,7 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for gate, filename in (
             ('schema-math', 'test_rig_robotics_mjcf_sdf.py'),
+            ('schema-math', 'test_rig_robotics_sim_bridge_acceptance.py'),
             ('skinning', 'test_rig_jpeg_work.py'),
             ('schema-math', 'test_rig_camera3d_vr360_acceptance.py'),
             ('animation-ik', 'test_rig_nla_evaluator.py'),
