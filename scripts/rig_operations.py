@@ -3,13 +3,75 @@ from copy import deepcopy
 from pathlib import Path
 import numpy as np
 from rig_errors import atomic_json, read_json, require, safe_path, sha256
-from rig_jobs import run_step, save_rig, configure_limits, next_version
+from rig_jobs import run_step, save_rig, configure_limits
 from rig_models import load_rig, rig_signature
 
 
 STATUSES={'analyze':'geometry-analyzed','auto':'skeleton-generated','weights':'weights-generated','validate':'structurally-valid',
           'test-motion':'motion-tested','correct':'needs-correction','review':'review-approved','animate':'animation-ready',
           'retarget':'animation-ready','state-map':'animation-ready','configure':'needs-correction'}
+
+
+def _select_installed_templates(operation, parameters, rig):
+    """Validate the request and bind its exact installed template IDs."""
+    from rig_templates import installed_template_paths
+
+    if operation == 'correct':
+        from rig_corrections import validate_correction_binding
+        correction = parameters['correction']
+        validate_correction_binding(rig, correction)
+        identifiers = []
+        for edit in correction['edits']:
+            if edit['operation'] != 'template':
+                continue
+            value = edit['value']
+            require(isinstance(value, dict) and 'template' in value, 'RIG_API_TEMPLATE',
+                    'Template corrections require an exact installed template ID.')
+            require(set(value) <= {'template', 'landmarks'}, 'RIG_TEMPLATE_EDIT',
+                    'Specify a template and optional landmarks.')
+            identifiers.append(value['template'])
+    else:
+        identifiers = [parameters.get('template', 'humanoid')]
+    return installed_template_paths(identifiers).__getitem__
+
+
+def _replace_skeleton(rig, parameters, resolve_template=None):
+    """Fit and persist a replacement while invalidating dependent rig data."""
+    from rig_templates import generate_skeleton
+    from rig_jobs import next_version
+
+    landmarks = parameters.get('landmarks')
+    if 'landmarks' in parameters:
+        require(isinstance(landmarks, dict) and set(landmarks) == {'source_sha256', 'landmarks'}
+                and landmarks['source_sha256'] == rig.manifest['source']['sha256']
+                and isinstance(landmarks['landmarks'], dict),
+                'RIG_LANDMARK_SOURCE', 'Landmarks must be bound to the exact source model hash.')
+        landmarks = landmarks['landmarks']
+    template = parameters.get('template', 'humanoid')
+    if resolve_template is not None:
+        template = resolve_template(template)
+    fitted = generate_skeleton(rig.geometry, template, landmarks=landmarks,
+                               character_id=rig.manifest['id'])
+    old = rig.manifest['skeleton']
+    if old:
+        fitted['skeleton']['version'] = next_version(old['version'])
+    for key in ('skeleton', 'controllers', 'attachments', 'uncertainties'):
+        rig.manifest[key] = fitted[key]
+    rig.manifest['archetype'] = fitted['template_id']
+    rig.weights = {}
+    rig.clips = {}
+    rig.manifest['state_mapping'] = {}
+    rig.manifest['facial']['eyes'] = [b['id'] for b in rig.skeleton['bones']
+                                     if b['role'].startswith('eye.')]
+    if 'eyelids' in rig.manifest['facial']:
+        eyes = set(rig.manifest['facial']['eyes'])
+        rig.manifest['facial']['eyelids'] = [binding for binding in rig.manifest['facial']['eyelids']
+                                             if binding['eye'] in eyes]
+    from rig_facial import validate_eyelid_bindings
+    validate_eyelid_bindings(rig)
+    save_rig(rig, operation='generate-skeleton')
+    return dict(bones=len(rig.skeleton['bones']), uncertainties=len(fitted['uncertainties']),
+                job_status=fitted['status'])
 
 
 def mutate(root,operation,parameters=None):
@@ -28,23 +90,7 @@ def mutate(root,operation,parameters=None):
 
     def admit_templates(rig):
         nonlocal resolve_template
-        from rig_templates import installed_template_paths
-        if operation == 'correct':
-            from rig_corrections import validate_correction_binding
-            correction = parameters['correction']
-            validate_correction_binding(rig, correction)
-            identifiers = []
-            for edit in correction['edits']:
-                if edit['operation'] == 'template':
-                    value = edit['value']
-                    require(isinstance(value, dict) and 'template' in value, 'RIG_API_TEMPLATE',
-                            'Template corrections require an exact installed template ID.')
-                    require(set(value) <= {'template', 'landmarks'}, 'RIG_TEMPLATE_EDIT',
-                            'Specify a template and optional landmarks.')
-                    identifiers.append(value['template'])
-        else:
-            identifiers = [parameters.get('template', 'humanoid')]
-        resolve_template = installed_template_paths(identifiers).__getitem__
+        resolve_template = _select_installed_templates(operation, parameters, rig)
 
     def action(rig):
         artifacts=[];result={}
@@ -52,30 +98,9 @@ def mutate(root,operation,parameters=None):
             from rig_geometry import analyze_geometry
             result=analyze_geometry(rig.geometry,rig.manifest['limits']);atomic_json(rig.root/'validation/geometry.json',result);artifacts=['validation/geometry.json']
         elif operation=='auto':
-            from rig_templates import generate_skeleton
-            from rig_contracts import validate_contract
             if rig.manifest['skeleton'] and not parameters.get('replace',False):
                 return dict(preserved_existing_rig=True,bones=len(rig.skeleton['bones']))
-            landmarks=parameters.get('landmarks')
-            if 'landmarks' in parameters:
-                require(isinstance(landmarks,dict) and set(landmarks)=={'source_sha256','landmarks'} and landmarks['source_sha256']==rig.manifest['source']['sha256']
-                        and isinstance(landmarks['landmarks'],dict),
-                        'RIG_LANDMARK_SOURCE','Landmarks must be bound to the exact source model hash.')
-                landmarks=landmarks['landmarks']
-            template=parameters.get('template','humanoid')
-            if resolve_template is not None:template=resolve_template(template)
-            fitted=generate_skeleton(rig.geometry,template,landmarks=landmarks,character_id=rig.manifest['id'])
-            old=rig.manifest['skeleton']
-            if old:fitted['skeleton']['version']=next_version(old['version'])
-            for key in ('skeleton','controllers','attachments','uncertainties'):rig.manifest[key]=fitted[key]
-            rig.manifest['archetype']=fitted['template_id'];rig.weights={};rig.clips={};rig.manifest['state_mapping']={}
-            rig.manifest['facial']['eyes']=[b['id'] for b in rig.skeleton['bones'] if b['role'].startswith('eye.')]
-            if 'eyelids' in rig.manifest['facial']:
-                eyes=set(rig.manifest['facial']['eyes'])
-                rig.manifest['facial']['eyelids']=[binding for binding in rig.manifest['facial']['eyelids'] if binding['eye'] in eyes]
-            from rig_facial import validate_eyelid_bindings
-            validate_eyelid_bindings(rig)
-            save_rig(rig,operation='generate-skeleton');result=dict(bones=len(rig.skeleton['bones']),uncertainties=len(fitted['uncertainties']),job_status=fitted['status'])
+            result = _replace_skeleton(rig, parameters, resolve_template)
         elif operation=='weights':
             from rig_skinning import generate_skin_weights
             rig.weights=generate_skin_weights(rig.geometry,rig.skeleton,method=parameters.get('method','auto'),
