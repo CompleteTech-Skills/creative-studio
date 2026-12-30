@@ -186,7 +186,7 @@ def _clip_animation(clip, bindings, fps, components, root_name):
                     if prop == 'offset':
                         key.update(x=item['value'][0], y=-item['value'][1])
                     else:
-                        key['angle'] = -item['value']
+                        key['value'] = -item['value']
                     add_curve(key, track); keys.append(key)
                 anim_bones.setdefault(target, {})[name] = keys
             visibility = properties.get('visible')

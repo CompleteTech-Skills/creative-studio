@@ -192,11 +192,11 @@ class SpineExportTests(unittest.TestCase):
             for after in keys[1:]:
                 if time <= after['time']:
                     if time == after['time']:
-                        return after.get(field, after.get('angle'))
+                        return after[field]
                     fraction = (time - before['time']) / (after['time'] - before['time'])
-                    return before.get(field, before.get('angle')) + fraction * (after.get(field, after.get('angle')) - before.get(field, before.get('angle')))
+                    return before[field] + fraction * (after[field] - before[field])
                 before = after
-            return before.get(field, before.get('angle'))
+            return before[field]
 
         for frame in (0, 3, 6, 9, 12):
             state = evaluate_clip(clip, frame)
@@ -205,8 +205,8 @@ class SpineExportTests(unittest.TestCase):
             eye = animation['bones']['eye']
             self.assertAlmostEqual(sample(head['translate'], t, 'x'), state['body']['head']['offset'][0])
             self.assertAlmostEqual(sample(head['translate'], t, 'y'), -state['body']['head']['offset'][1])
-            self.assertAlmostEqual(sample(head['rotate'], t, 'angle'), -state['body']['head']['rotation'])
-            self.assertAlmostEqual(sample(eye['rotate'], t, 'angle'), -state['body']['eyes']['rotation'])
+            self.assertAlmostEqual(sample(head['rotate'], t, 'value'), -state['body']['head']['rotation'])
+            self.assertAlmostEqual(sample(eye['rotate'], t, 'value'), -state['body']['eyes']['rotation'])
         eye_slot = animation['slots']['eye']['attachment']
         def visible_at(frame):
             t = frame / 24
