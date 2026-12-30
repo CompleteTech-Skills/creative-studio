@@ -165,7 +165,7 @@ def pcb_standoff_boss(*, height, wall, through_bore, insert_counterbore,
         rib_width = _number('rib_width', rib_width)
         if rib_width >= 2 * math.pi * outer_radius / rib_count:
             raise ValueError('rib spacing collides at the boss wall')
-        if rib_width < 2 * math.pi * outer_radius / segments:
+        if rib_width < 4 * math.pi * outer_radius / segments:
             raise ValueError('rib_width is below the angular tessellation resolution')
         if segments * (rib_count + 1) > 8192:
             raise ValueError('rib tessellation exceeds limit')

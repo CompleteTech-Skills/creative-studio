@@ -56,6 +56,25 @@ class PcbStandoffBossTests(unittest.TestCase):
         mesh, _ = pcb_standoff_boss(**params)
         self.check_closed_outward_mesh(mesh)
 
+    def test_minimum_rib_width_reaches_every_rib_center(self):
+        params = self.parameters()
+        params.update(through_bore=0.003, wall=0.002, segments=36,
+                      rib_count=8)
+        outer_radius = params['through_bore'] / 2 + params['wall']
+        params['rib_width'] = 4 * np.pi * outer_radius / params['segments']
+
+        mesh, _ = pcb_standoff_boss(**params)
+        lower_ring = mesh.positions[:params['segments']]
+        angles = np.arctan2(lower_ring[:, 2], lower_ring[:, 0]) % (2 * np.pi)
+        radii = np.linalg.norm(lower_ring[:, [0, 2]], axis=1)
+        for rib_index in range(params['rib_count']):
+            center = 2 * np.pi * rib_index / params['rib_count']
+            angular_distance = np.abs((angles - center + np.pi) % (2 * np.pi) - np.pi)
+            nearest_radius = radii[np.argmin(angular_distance)]
+            with self.subTest(rib_index=rib_index):
+                minimum_radius = outer_radius + params['wall'] / 2 - 1e-12
+                self.assertGreaterEqual(nearest_radius, minimum_radius)
+
     def test_invalid_wall_recess_and_rib_spacing_are_rejected(self):
         cases = (
             {'wall': 0}, {'wall': -0.001},
