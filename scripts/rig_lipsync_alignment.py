@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 
 from rig_facial import VISEMES
 
@@ -39,7 +40,7 @@ _CHAR.update(dict.fromkeys('nl', 'nn'))
 _CHAR.update(dict.fromkeys('kcgq', 'kk'))
 _CHAR.update(dict.fromkeys('szx', 'SS'))
 _CHAR.update({'j': 'CH', 'h': 'aa', 'r': 'RR', 'w': 'ou', 'y': 'ih'})
-_TOKEN = re.compile(r"\[[^\]]*\]|[A-Za-z]+(?:'[A-Za-z]+)?|[^\w\s]", re.UNICODE)
+_TOKEN = re.compile(r"\[[^\]]*\]|[^\W\d_]+(?:'[^\W\d_]+)?|[^\w\s]", re.UNICODE)
 
 
 def _phones(token):
@@ -98,11 +99,14 @@ def align_transcript(transcript, duration, speech_windows):
         windows.append((float(start), float(end)))
         previous = end
     diagnostics, slots = [], []
-    for token in _TOKEN.findall(transcript):
+    # Normalize decomposed accents so a letter and its combining mark remain
+    # together in the token and can be reported as one unsupported word.
+    for token in _TOKEN.findall(unicodedata.normalize('NFC', transcript)):
         if not any(char.isalpha() for char in token):
             continue
         phones = _phones(token)
-        if phones:
+        letters = token.lower().replace("'", '')
+        if phones and all(char.isascii() and char.isalpha() for char in letters):
             slots.extend(phones)
         else:
             diagnostics.append(f'Unsupported token {token!r}; no viseme cue was created.')

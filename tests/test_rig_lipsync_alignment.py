@@ -89,6 +89,16 @@ class LipSyncAlignmentTests(unittest.TestCase):
         cues, warnings = align_transcript('M AA P', 1., [])
         self.assertEqual(cues, []); self.assertTrue(warnings)
 
+    def test_unicode_words_are_reported_instead_of_silently_truncated(self):
+        cues, warnings = align_transcript('M Zürich café P', 1., [(.1, .9)])
+        self.assertEqual([cue['viseme'] for cue in cues], ['PP', 'PP'])
+        self.assertEqual(len(warnings), 2)
+        self.assertIn('Zürich', warnings[0])
+        self.assertIn('café', warnings[1])
+        cues, warnings = align_transcript('cafe\u0301', 1., [(.1, .9)])
+        self.assertEqual(cues, [])
+        self.assertEqual(len(warnings), 1)
+
     def test_timed_cues_convert_to_animation_clip(self):
         duration = self.wav(np.ones(8000, dtype='<i2') * 12000)
         cues = [{'start': .1, 'end': .35, 'viseme': 'PP'},

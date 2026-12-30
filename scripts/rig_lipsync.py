@@ -2,9 +2,12 @@
 
 This is an energy, spectral-band and zero-crossing heuristic, not phoneme
 recognition: tones, music, noise, accents and recording levels can be
-misclassified. It does not align words, infer geometry or judge performance.
-Only authored viseme and optional jaw-open morph bindings are used. The caller
-should review and edit the result for the intended character and dialogue.
+misclassified. Word alignment is available only through the optional transcript
+path, which uses a bounded pronunciation approximation rather than speech
+recognition; the audio-only path does not align words. Neither path infers
+geometry or judges performance. Only authored viseme and optional jaw-open
+morph bindings are used. The caller should review and edit the result for the
+intended character and dialogue.
 """
 from __future__ import annotations
 
