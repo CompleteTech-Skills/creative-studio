@@ -449,7 +449,7 @@ def _read_results(root,world,settings,usage):
     return particles,events,report
 
 
-def _verify_snapshot(root):
+def _verify_snapshot(root, *, frame_start=None, frame_end=None, max_samples=100000, include_samples=False):
     root=Path(root)
     with core._Reader(root) as reader:
         manifest_bytes=reader.read('particle-cache.json',1024*1024)
@@ -480,6 +480,16 @@ def _verify_snapshot(root):
     job,fixture=_admit_sources(root/'inputs',world,settings,manifest['project_manifest'],sources)
     core.require(fixture is manifest['fixture'],'PARTICLE_CACHE','Fixture provenance differs.')
     particles,events,report=_read_results(root,world,settings,manifest['usage'])
+    first=world['frame_range']['start'] if frame_start is None else frame_start
+    last=world['frame_range']['end']-1 if frame_end is None else frame_end
+    core.require(type(first) is int and type(last) is int and
+        world['frame_range']['start']<=first<=last<world['frame_range']['end'],
+        'PARTICLE_LIMIT','Requested particle frame range is outside the baked samples.')
+    core.require(type(max_samples) is int and 0<=max_samples<=1000000,
+        'PARTICLE_LIMIT','Diagnostic sample limit must be an integer from 0 to 1000000.')
+    selected=particles['samples'][first:last+1]
+    point_count=sum(len(sample['particles']) for sample in selected)
+    core.require(point_count<=max_samples,'PARTICLE_LIMIT','Diagnostic output exceeds the requested sample limit.')
     from physics_particle_worker import export_obj
     with core._Reader(root) as reader:
         for sample in particles['samples']:
@@ -498,12 +508,16 @@ def _verify_snapshot(root):
                 'PARTICLE_CACHE','Retained collision helper differs from the package helper.')
     core.require(core.canonical(manifest['backend'])==core.canonical(ParticleBackend().capabilities()),'PARTICLE_CACHE','Backend capability identity differs.')
     core.require(core.canonical(report)==core.canonical(manifest['execution']),'PARTICLE_CACHE','Solver execution report differs.')
-    return dict(status='hash-and-state-verified',backend='particles-native',sample_count=len(particles['samples']),
+    result=dict(status='hash-and-state-verified',backend='particles-native',sample_count=len(particles['samples']),
         world_sha256=manifest['world_sha256'],settings_sha256=manifest['settings_sha256'],fixture=manifest['fixture'],review_status='unreviewed',
         evidence_authentication='unsigned consistency evidence, not authenticated provenance')
+    if include_samples:
+        result['samples']=selected
+        result['live_counts']=[len(sample['particles']) for sample in selected]
+    return result
 
 
-def verify(root):
+def _read_snapshot(root, *, frame_start=None, frame_end=None, max_samples=100000, include_samples=False):
     """Verify a detached exact-byte snapshot, never a changing caller directory."""
     root=Path(root)
     with core._Reader(root) as reader:
@@ -554,7 +568,18 @@ def verify(root):
                 core.require(len(data)==item['bytes'] and core.digest(data)==item['sha256'],'PARTICLE_CACHE','Changed or corrupt particle cache payload.')
                 core._write(snapshot/item['path'],data)
             core.require(reader.names()==set(names)|{'particle-cache.json'},'PARTICLE_CACHE','Particle inventory changed during snapshot reads.')
-            return _verify_snapshot(snapshot)
+            return _verify_snapshot(snapshot,frame_start=frame_start,frame_end=frame_end,max_samples=max_samples,
+                include_samples=include_samples)
+
+
+def verify(root):
+    """Verify a detached exact-byte snapshot, never a changing caller directory."""
+    return _read_snapshot(root)
+
+
+def read_samples(root, start_frame=None, end_frame=None, max_samples=100000):
+    """Verify a detached cache and return bounded actual samples for an inclusive frame range."""
+    return _read_snapshot(root,frame_start=start_frame,frame_end=end_frame,max_samples=max_samples,include_samples=True)
 
 
 def read_source_directory(source):
