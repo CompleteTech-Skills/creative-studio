@@ -489,12 +489,26 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale, 
     source_locals = {node: (node_matrix(nodes[node]) if node in parents else units @ node_matrix(nodes[node]))
                      for node in ids}
     source_ranges = {node: np.linalg.svd(local[:3, :3], compute_uv=False) for node, local in source_locals.items()}
+    # A repair can affect its descendants; its ancestors supply the bounds
+    # needed to check that branch. Sibling branches retain their original motion.
+    relevant = set(ids)
+    if repair_nodes is not None:
+        affected = set(repair_nodes) & set(ids)
+        for node in ids:
+            if parents.get(node) in affected:affected.add(node)
+        relevant = affected.copy()
+        for node in list(affected):
+            parent = parents.get(node)
+            while parent in ids:
+                relevant.add(parent)
+                parent = parents.get(parent)
     for name, clip in clips.items():
         tracks = {(t['target'], t['path']): t for t in clip['tracks']}
         axis_bounds, shape_bounds = {}, {}
         moving_axes = set()
         root_shape = (np.ones((3, 3)), 0.)
         for node, bone in ids.items():
+            if node not in relevant:continue
             parent = ids.get(parents.get(node))
             source = source_locals[node]
             scale_track = tracks.get((bone, 'scale'))
@@ -535,6 +549,7 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale, 
 
         displacement = {}
         for node, bone in ids.items():
+            if node not in relevant:continue
             parent = ids.get(parents.get(node))
             translation = tracks.get((bone, 'translation'))
             before = _curve_controls(translation) if translation else source_locals[node][None, :3, 3]

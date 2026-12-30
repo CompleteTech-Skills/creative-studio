@@ -1058,6 +1058,40 @@ class RigImportScaleNoiseTests(unittest.TestCase):
             for world in evaluate_fk(model.skeleton, pose).values():
                 decompose(world)
 
+    def test_repaired_branch_preserves_unrelated_zero_scale_keys(self):
+        for shared_parent in (False, True):
+            for angle in (0., .8):
+                with self.subTest(shared_parent=shared_parent, angle=angle):
+                    builder = GltfBuilder()
+                    nodes = [dict(children=[1, 3]), dict(scale=BLENDER_SCALE, children=[2]),
+                             dict(translation=[0, 1, 0]), dict(children=[4]),
+                             dict(translation=[0, 1, 0]), dict(mesh=0, skin=0)]
+                    if not shared_parent:
+                        nodes[0]['children'] = [1]
+                    positions = builder.accessor(self.positions, 'VEC3', bounds=True)
+                    joints = builder.accessor([[0, 0, 0, 0]]*3, 'VEC4', 5123)
+                    weights = builder.accessor([[1, 0, 0, 0]]*3, 'VEC4')
+                    worlds = [np.eye(4), node_matrix(nodes[1]),
+                              node_matrix(nodes[1]) @ node_matrix(nodes[2]),
+                              np.eye(4), node_matrix(nodes[4])]
+                    builder.json.update(
+                        nodes=nodes, scenes=[dict(nodes=[0, 5] + ([] if shared_parent else [3]))],
+                        meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
+                        skins=[dict(joints=list(range(5)), inverseBindMatrices=builder.accessor([np.linalg.inv(w) for w in worlds], 'MAT4'))])
+                    times = builder.accessor([0., 1.], 'SCALAR', bounds=True)
+                    values = [[1., 1., 1.], [0., 1., 1.]]
+                    builder.json['animations'] = [dict(name='move', samplers=[
+                        dict(input=times, output=builder.accessor([axis_angle([0, 0, 1], a) for a in (0., angle)], 'VEC4')),
+                        dict(input=times, output=builder.accessor(values, 'VEC3'))],
+                        channels=[dict(sampler=0, target=dict(node=2, path='rotation')),
+                                  dict(sampler=1, target=dict(node=3, path='scale'))])]
+                    path = self.root/'unrelated-zero.glb'
+                    builder.write(path)
+                    model = load_character_model(path)
+                    self.assertTrue(any('evened out' in w for w in model.report['warnings']))
+                    track = next(t for t in model.clips['move']['tracks'] if t['path'] == 'scale')
+                    np.testing.assert_array_equal(track['values'], values)
+
     def test_unrelated_scene_scale_noise_does_not_repair_clean_skeleton_animation(self):
         path = self.chain(
             [[1, 1, 1], [1, 1, 1]], turns=[0., 0.],
