@@ -5,7 +5,7 @@ it does not detect geometry or infer manufacturing properties.
 """
 import numpy as np
 
-from opencad_mates_solver import mate_residuals
+from opencad_mates_solver import mate_residuals, _rotation
 from cad_kinematics_contracts import validate_contract
 from rig_errors import require
 from rig_contracts import COORDINATES
@@ -29,6 +29,8 @@ def compile_solved_mates(graph: dict, datum_sets: list[dict], solved: dict, *,
     maps each part ID to a complete cad-assembly link record. ``provenance``
     is caller supplied evidence; ``joint_limits`` supplies ``angular_rad``.
     The returned joint origin and axis are in the grounded parent frame.
+    The child origin must lie on the hinge axis and its solved orientation
+    must match the parent: the CAD joint cannot encode a rest rotation.
     """
     require(isinstance(solved, dict) and solved.get('diagnostic') == 'CONVERGED',
             'RIG_CAD_MATE_UNSOLVED', 'Mate solver did not converge.')
@@ -65,7 +67,19 @@ def compile_solved_mates(graph: dict, datum_sets: list[dict], solved: dict, *,
     plane_normal = _unit_direction(plane_parent['direction'])
     require(abs(float(axis @ plane_normal)) >= 1 - 1e-4,
             'RIG_CAD_MATE_NORMAL', 'Coplanar normal must be parallel to the concentric axis.')
-    origin = np.asarray(axis_parent['point_m'], dtype=float)
+    child = next(iter(parts - {parent}))
+    parent_pose, child_pose = transforms[parent], transforms[child]
+    parent_rotation = _rotation(parent_pose['quaternion'])
+    child_rotation = _rotation(child_pose['quaternion'])
+    relative_rotation = parent_rotation.T @ child_rotation
+    require(np.allclose(relative_rotation, np.eye(3), rtol=0, atol=1e-6),
+            'RIG_CAD_MATE_POSE', 'Child rest orientation cannot be represented by a CAD joint.')
+    origin = parent_rotation.T @ (np.asarray(child_pose['translation'], dtype=float) -
+                                  np.asarray(parent_pose['translation'], dtype=float))
+    axis_point = np.asarray(axis_parent['point_m'], dtype=float)
+    displacement = origin - axis_point
+    require(np.linalg.norm(displacement - axis * (displacement @ axis)) <= 1e-6,
+            'RIG_CAD_MATE_POSE', 'Child origin must lie on the hinge axis.')
 
     require(isinstance(link_metadata, dict) and set(link_metadata) == parts,
             'RIG_CAD_LINK_METADATA', 'Caller must supply metadata for both links.')
@@ -82,7 +96,6 @@ def compile_solved_mates(graph: dict, datum_sets: list[dict], solved: dict, *,
     require(isinstance(joint_limits, dict) and set(joint_limits) == {'angular_rad'},
             'RIG_CAD_JOINT_LIMITS', 'A revolute joint requires angular_rad limits.')
     joint_id = 'flange-shaft-hinge'
-    child = next(iter(parts - {parent}))
     assembly = dict(schema_version=1, kind='cad-assembly', id=assembly_id, name=assembly_name,
                     coordinate_system=COORDINATES, links=links,
                     joints=[dict(schema_version=1, kind='cad-joint', id=joint_id,
