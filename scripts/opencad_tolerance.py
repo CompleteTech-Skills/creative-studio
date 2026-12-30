@@ -18,6 +18,7 @@ from fractions import Fraction
 import numpy as np
 
 from opencad_manifold import solid_measure_report
+from cad_print_support import _slope_test
 from rig_mesh_precision import exact_coordinates
 
 
@@ -222,3 +223,102 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
                 sampled_minimum_mm=minimum['thickness_mm'] if minimum else None,
                 minimum_sample=minimum, samples=samples, unresolved_samples=unresolved,
                 violations=violations, global_minimum_certified=False)
+
+
+def overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45,
+                         *, max_triangles=10000):
+    """Report unsupported downward surface area for a closed indexed solid.
+
+    The plate plane is the mesh's minimum projection onto the build normal.
+    A downward face with any vertex on that plane is a plate contact and is
+    excluded from affected area. This includes partial edge and point contact;
+    the entire face area is treated as supported in that case.
+    """
+    if (isinstance(max_overhang_deg, (bool, np.bool_))
+            or not isinstance(max_overhang_deg, numbers.Real)
+            or not math.isfinite(max_overhang_deg)
+            or not 0 <= max_overhang_deg <= 90):
+        raise ValueError('max_overhang_deg must be finite and in [0, 90]')
+    if (isinstance(max_triangles, bool) or not isinstance(max_triangles, int)
+            or not 0 < max_triangles <= 100000):
+        raise ValueError('invalid triangle work limit')
+    try:
+        count = len(mesh.triangles)
+    except (AttributeError, TypeError):
+        raise ValueError('expected an indexed mesh') from None
+    if count == 0 or count > max_triangles:
+        raise ValueError('triangle work limit exceeded')
+    solid = solid_measure_report(mesh)
+    parts = solid['components']
+    if len(parts) != 1 or parts[0]['signed_volume_m3'] is None or parts[0]['signed_volume_m3'] <= 0:
+        raise ValueError('mesh is not a suitable outward-wound single closed manifold shell')
+    try:
+        raw_normal = list(build_plate_normal)
+    except TypeError:
+        raise ValueError('build_plate_normal must have three finite coordinates') from None
+    if len(raw_normal) != 3:
+        raise ValueError('build_plate_normal must have three finite coordinates')
+    normal = []
+    for value in raw_normal:
+        if (isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real)
+                or not math.isfinite(value)):
+            raise ValueError('build_plate_normal must have three finite coordinates')
+        normal.append(Fraction(value))
+    norm2 = sum(x*x for x in normal)
+    if not norm2:
+        raise ValueError('build_plate_normal must be nonzero')
+    coords = exact_coordinates(mesh.positions)
+    projections = [sum(x*y for x, y in zip(row, normal)) for row in coords]
+    plate = min(projections)
+    # Support-site selection keeps downward normals within the requested
+    # angle of the plate axis. Unsupported area is the strict complement,
+    # expressed as the complementary angle so exact equality remains excluded.
+    slope_test = _slope_test(Fraction(90) - Fraction(max_overhang_deg))
+    affected, buildplate = [], []
+    surface_areas, affected_areas = [], []
+    for face_index, tri in enumerate(mesh.triangles):
+        ids = [int(x) for x in tri]
+        a, b, c = (coords[i] for i in ids)
+        u = tuple(b[i]-a[i] for i in range(3))
+        v = tuple(c[i]-a[i] for i in range(3))
+        cross = (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+        if not any(cross):
+            raise ValueError('degenerate triangle')
+        # Convert each exact component only after scaling by the common
+        # denominator, keeping ordinary meter meshes within float range.
+        try:
+            magnitude = math.hypot(*(float(x) for x in cross)) * 0.5
+        except OverflowError:
+            raise ValueError('triangle area outside finite representable range') from None
+        area = magnitude
+        if not math.isfinite(area) or area == 0:
+            raise ValueError('triangle area outside finite representable range')
+        surface_areas.append(area)
+        dot = sum(cross[i]*normal[i] for i in range(3))
+        if dot >= 0:
+            continue
+        touching = [projections[i] == plate for i in ids]
+        if any(touching):
+            buildplate.append(face_index)
+            continue
+        rise2 = dot*dot
+        run2 = sum(x*x for x in cross)*norm2-rise2
+        # Compare the complementary slope with the same strict predicate used
+        # by cad_print_support; a face exactly on the threshold is excluded.
+        if run2 > 0 and slope_test(rise2, run2):
+            affected.append(face_index)
+            affected_areas.append(area)
+    try:
+        total = math.fsum(surface_areas)
+        affected_area = math.fsum(affected_areas)
+    except OverflowError:
+        raise ValueError('surface area outside finite representable range') from None
+    if not math.isfinite(total) or not math.isfinite(affected_area) or total <= 0:
+        raise ValueError('surface area outside finite representable range')
+    return dict(kind='opencad-overhang-area', schema_version=1,
+                max_overhang_deg=float(max_overhang_deg),
+                build_plate_normal=[float(x) for x in normal],
+                affected_faces=affected, buildplate_faces=buildplate,
+                affected_area_m2=affected_area, total_surface_area_m2=total,
+                area_fraction=affected_area/total,
+                partial_contact_treatment='Any downward face with at least one vertex on the inferred plate plane is listed as a buildplate face and its full area is excluded from affected area.')

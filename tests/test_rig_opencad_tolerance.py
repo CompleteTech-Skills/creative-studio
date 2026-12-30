@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_models import Mesh
-from opencad_tolerance import wall_thickness_report
+from opencad_tolerance import overhang_area_report, wall_thickness_report
 
 
 def box(dimensions):
@@ -239,6 +239,101 @@ class WallTests(unittest.TestCase):
         for value in [0, -1, float('nan'), True]:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 wall_thickness_report(box([.01]*3), min_wall_mm=value)
+
+
+class OverhangAreaTests(unittest.TestCase):
+    def test_plate_contact_and_area_report(self):
+        mesh = box([.01, .02, .03])
+        report = overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+        # Both downward triangles lie on the plate. Contact is reported
+        # separately and does not count as unsupported overhang area.
+        self.assertEqual(report['buildplate_faces'], [0, 1])
+        self.assertEqual(report['affected_faces'], [])
+        self.assertEqual(report['affected_area_m2'], 0)
+        self.assertAlmostEqual(report['total_surface_area_m2'], 2 * (.01*.02 + .01*.03 + .02*.03))
+        self.assertEqual(report['area_fraction'], 0)
+
+    def test_build_axis_rotation_and_scale_preserve_face_classification(self):
+        mesh = box([.01, .02, .03])
+        base = overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+        # Rotate Z-up to Y-up and express that same build axis in the new frame.
+        rotated = box([.01, .03, .02])
+        rotated.positions = mesh.positions @ np.array([[1,0,0], [0,0,-1], [0,1,0]])
+        turned = overhang_area_report(rotated, build_plate_normal=(0, 1, 0), max_overhang_deg=45)
+        self.assertEqual(turned['buildplate_faces'], base['buildplate_faces'])
+        self.assertEqual(turned['affected_faces'], base['affected_faces'])
+        enlarged = box([.02, .04, .06])
+        scaled = overhang_area_report(enlarged, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+        self.assertEqual(scaled['affected_faces'], base['affected_faces'])
+        self.assertAlmostEqual(scaled['area_fraction'], base['area_fraction'])
+        self.assertAlmostEqual(scaled['total_surface_area_m2'], 4 * base['total_surface_area_m2'])
+
+    def test_threshold_equality_and_reversed_winding(self):
+        mesh = box([.01, .02, .03])
+        # A face whose angle is exactly the threshold is not selected: the
+        # support convention is strict rather than inclusive.
+        at_zero = overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=0)
+        self.assertEqual(at_zero['affected_faces'], [])
+        mesh.triangles = mesh.triangles[:, ::-1]
+        with self.assertRaisesRegex(ValueError, 'outward'):
+            overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+
+    def test_different_tessellations_preserve_surface_area_report(self):
+        first = box([.01, .02, .03])
+        second = box([.01, .02, .03])
+        # Flip the top and bottom face diagonals while keeping the same planar
+        # surfaces and outward winding.
+        second.triangles[0:2] = [[0, 3, 1], [1, 3, 2]]
+        second.triangles[2:4] = [[4, 5, 7], [5, 6, 7]]
+        a = overhang_area_report(first, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+        b = overhang_area_report(second, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+        self.assertAlmostEqual(a['total_surface_area_m2'], b['total_surface_area_m2'])
+        self.assertAlmostEqual(a['affected_area_m2'], b['affected_area_m2'])
+        self.assertAlmostEqual(a['area_fraction'], b['area_fraction'])
+
+    def test_sixty_degree_surface_overhang_matches_support_convention(self):
+        # A detached triangle has a downward normal 60 degrees from the
+        # build axis. An unused lower vertex defines the plate plane.
+        from cad_print_support import select_support_sites
+        from math import sqrt
+
+        vertices = np.array([[0, 0, 2], [1, 0, 2], [0, 1, 2-sqrt(3)], [0, 0, 0]])
+        faces = np.array([[0, 2, 1]])
+        mesh = Mesh('sixty-degree-overhang', vertices, faces)
+        with patch('opencad_tolerance.solid_measure_report', return_value={
+                'components': [{'signed_volume_m3': 1.0}]}):
+            report = overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+            at_threshold = overhang_area_report(
+                mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=60)
+        # Rotate Z-up to Y-up for the existing support selector.
+        y_up = vertices @ np.array([[1,0,0], [0,0,-1], [0,1,0]])
+        support = select_support_sites(y_up, faces, overhang_deg=45, buildplate_y=0)
+        self.assertTrue(report['affected_faces'])
+        self.assertEqual(at_threshold['affected_faces'], [])
+        self.assertNotIn(report['affected_faces'][0], [site['face'] for site in support['sites']])
+        self.assertAlmostEqual(report['area_fraction'], report['affected_area_m2'] / report['total_surface_area_m2'])
+
+    def test_matches_y_up_support_plate_classification(self):
+        from cad_print_support import select_support_sites
+
+        mesh = box([.01, .02, .03])
+        # Map Z-up coordinates to the support module's Y-up convention.
+        vertices = mesh.positions @ np.array([[1,0,0], [0,0,-1], [0,1,0]])
+        report = overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45)
+        support = select_support_sites(vertices, mesh.triangles, overhang_deg=45, buildplate_y=0)
+        self.assertEqual(report['buildplate_faces'], support['buildplate_faces'])
+
+    def test_rejects_degenerate_axis_angle_and_work(self):
+        mesh = box([.01, .02, .03])
+        for axis in ((0, 0, 0), (float('nan'), 0, 1), (True, 0, 1)):
+            with self.subTest(axis=axis), self.assertRaises(ValueError):
+                overhang_area_report(mesh, build_plate_normal=axis, max_overhang_deg=45)
+        for angle in (-1, 91, float('inf'), True):
+            with self.subTest(angle=angle), self.assertRaises(ValueError):
+                overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=angle)
+        with self.assertRaisesRegex(ValueError, 'work'):
+            overhang_area_report(mesh, build_plate_normal=(0, 0, 1), max_overhang_deg=45,
+                                 max_triangles=1)
 
 
 if __name__ == '__main__':
