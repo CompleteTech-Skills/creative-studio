@@ -332,10 +332,10 @@ labels the interpolation and extrapolation is rejected. See the timing guide.
 
 ## Trajectory check on a finished Blender bake
 
-Discrete Bullet steps can carry a small body across a thin slab, or return a
-bounce with more energy than the drop had, without reporting an error. After the
-bake, the Blender worker reads its own samples and fails the run with
-`PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
+Discrete Bullet steps can carry a small body across a thin slab, return a
+bounce with more energy than the drop had, or lose a bounce, without reporting an
+error. After the bake, the Blender worker reads its own samples and fails the run with
+`PHYSICS_NUMERICAL_INSTABILITY` in these three cases. The error report includes
 the last valid frame and the complete list of involved `body_ids`. The adapter
 publishes no samples or cache from a refused bake.
 
@@ -364,6 +364,10 @@ error of the positions and half extents as contact.
   overlap. With multiple solver steps per output frame, the check stops ruling
   out detours for all bodies from the first possible push or from an initial
   overlap. Further impacts can relay that energy before the next sample.
+- **Lost bounce:** in a world with gravity and no force, joint or kinematic body, a
+  sphere fell from rest onto a static box and kept less than half of the rebound
+  speed that `restitution` calls for, so it rose less than a quarter as high as it should.
+  Only this first landing is judged, and only while no other body can be in reach.
 - **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
   of bodies that can touch each other gained more than 3% of the energy gravity
   could have released. The budget allows for one solver step of travel,
@@ -378,12 +382,35 @@ error of the positions and half extents as contact.
 For a crossing, use a smaller solver step by raising `substeps`, or make the
 slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies
 the two contact materials' restitution values. Even with both values at 0.9,
-a drop can gain enough energy to be refused. Finer steps can suppress the
-bounce entirely ([#1033](https://github.com/CompleteTech-Skills/creative-studio/issues/1033)).
+a drop can gain enough energy to be refused. For a lost bounce, use a larger solver
+step or lower `restitution`.
+
+### Step rates that keep a bounce
+
+Bullet makes a sphere's contact slightly before the surfaces touch, within about
+3.5% of the radius, and the remaining gap uses up rebound speed. The finer the step,
+the larger the loss. What counts is how far the rebound moves in one solver step:
+the product of both `restitution` values, times the impact speed, divided by the
+solver steps per second. Measured in Blender 4.5.3 on 1,488 drops of spheres with a
+radius of 0.02 to 1 m, at 24 to 2,400 steps per second:
+
+| Rebound travel per step | Rebounds that kept half of their speed |
+| --- | --- |
+| 7% of the radius or more | 662 of 662 |
+| 1.7% to 7% | 240 of 380 |
+| Less than 1.7% | 18 of 446 |
+
+A 0.25 m sphere with both values at 0.9 therefore keeps its bounce up to about 200
+steps per second after a 1 m drop, and up to about 350 after a 3 m drop. Later, lower
+bounces fade earlier, and the check does not judge them. Split impulse, the collision
+margin and more solver iterations made no difference. None of 298 measured box
+drops lost its bounce, so boxes are not checked.
 
 The check sees output samples, not solver steps. It can miss a crossing close to a
 slab's edge or at a low frame rate, where going around was possible, and energy
-that only shows as spin or stays below the limit. Crossings of static spheres,
+that only shows as spin or stays below the limit. It also cannot see a lost bounce
+that would rise less than the sphere falls in one solver step, or end between two
+samples, and it skips landings near a box's edge. Crossings of static spheres,
 kinematic bodies and other dynamic bodies are not checked, and the DIRECT adapter
 does not run it.
 

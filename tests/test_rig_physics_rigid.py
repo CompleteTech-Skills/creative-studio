@@ -141,7 +141,7 @@ def worker_trajectory_checks():
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
     names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','slab_faces','slab_detour','can_reach_slab_side',
            'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','initial_overlaps',
-           'energy_gain','check_trajectories'}
+           'energy_gain','check_trajectories','BOUNCE_SPEED_SHARE','lost_bounce'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
     namespace=vars(physics_rigid).copy()
@@ -187,9 +187,12 @@ class TrajectoryCheckTests(unittest.TestCase):
         return self.worker['initial_overlaps'](bodies)
 
     def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1,
-                           half_extents=None):
+                           half_extents=None,restitution=0,damping=0):
         world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
             solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
+        # One material for all bodies; Bullet multiplies the two restitutions.
+        world['materials']=[dict(id='engineering',restitution=math.sqrt(restitution),linear_damping=damping)]
+        for body in bodies:body['colliders'][0]['material']='engineering'
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
             rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
@@ -781,6 +784,105 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertEqual(failure.body_ids,['ball'])
         self.assertIsNone(self.check(bodies,paths))
 
+    @staticmethod
+    def landing(height,floor,fps,count,share,*,pull=9.81):
+        """Drop from rest whose one rebound keeps this share of the impact speed."""
+        fall=math.sqrt(2*(height-floor)/pull);path=[]
+        for k in range(count):
+            t=k/fps-fall
+            path.append(height-pull*(k/fps)**2/2 if t<=0 else max(floor,floor+share*pull*fall*t-pull*t*t/2))
+        return path
+
+    def test_recorded_fall_without_its_rebound_is_refused(self):
+        # The recorded fall of a .25 m sphere, then at rest on the floor.
+        dead=self.FALL+[.25]*20
+        message,frame=self.drop(dead,restitution=.81)
+        self.assertIn('ball lost over half of its rebound speed on static box floor',message)
+        self.assertIn('use a larger solver step or lower the restitution',message)
+        self.assertEqual(frame,14)
+        self.assertIsNone(self.drop(self.BOUNCE_9,restitution=.81))
+        # Nothing should rebound here, or too little to show between samples.
+        for restitution in (0,.05):
+            self.assertIsNone(self.drop(dead,restitution=restitution))
+
+    def test_rebound_is_accepted_from_half_of_its_speed(self):
+        for height in (.75,2,8):
+            for restitution in (.3,.81,1):
+                for fps,step in [(24,240),(60,240),(60,960),(240,2400)]:
+                    for damping in (0,.04):
+                        for share,refused in [(0,True),(.35,True),(.5,False),(.8,False),(1,False)]:
+                            with self.subTest(height=height,restitution=restitution,fps=fps,step=step,damping=damping,share=share):
+                                path=self.landing(height,.25,fps,2*fps,share*restitution)
+                                result=self.drop(path,fps=fps,step=step,restitution=restitution,damping=damping)
+                                # A low rebound can hide between coarse samples.
+                                if not refused or height*restitution>1.5 or fps==240 and height*restitution>.6:
+                                    self.assertEqual(result is not None,refused,result)
+
+    def test_strong_damping_delays_the_expected_rebound(self):
+        # Bullet's steps with 90% of the speed lost each second.
+        for share,refused in [(0,True),(.6,False)]:
+            height,speed,path,landed=3.,0.,[3.],False
+            for _ in range(480):
+                speed=(speed-9.81/240)*.1**(1/240);height+=speed/240
+                if height<.25:
+                    speed=0. if landed else -share*speed;height=.25;landed=True
+                path.append(height)
+            result=self.drop(path,fps=240,restitution=1,damping=.9)
+            self.assertEqual(result is not None,refused,result)
+            if refused:
+                # Names the landing, not the later sample that proves the loss.
+                self.assertEqual(result[1],next(k for k,y in enumerate(path) if y==.25)-1)
+
+    def test_missing_rebound_from_a_tilted_floor_is_measured_along_its_normal(self):
+        for degrees,share,refused in [(30,0,True),(30,.9,False),(80,0,True),(80,.9,False)]:
+            with self.subTest(degrees=degrees,share=share):
+                angle=math.radians(degrees)
+                normal,down=(-math.sin(angle),math.cos(angle)),(-math.cos(angle),-math.sin(angle))
+                floor=self.body('floor','static',(20,.2,20),(-.1*normal[0],-.1*normal[1],0),
+                                rotation=(0,0,math.sin(angle/2),math.cos(angle/2)))
+                # Falls 1 m to the contact point, then keeps its sliding speed.
+                fall=math.sqrt(2/9.81);touch=(.25*normal[0],.25*normal[1]);path=[]
+                for k in range(16):
+                    t=k/24-fall
+                    if t<=0:path.append((touch[0],touch[1]+1-9.81*(k/24)**2/2,0));continue
+                    along=9.81*(fall*t+t*t/2)*math.sin(angle)
+                    away=max(0,math.cos(angle)*9.81*(share*fall*t-t*t/2))
+                    path.append((touch[0]+along*down[0]+away*normal[0],touch[1]+along*down[1]+away*normal[1],0))
+                ball=self.body('ball','dynamic',.25,path[0])
+                result=self.check([ball,floor],dict(ball=path),restitution=1)
+                self.assertEqual(result is not None and 'lost over half' in result[0],refused,result)
+
+    def test_rebound_is_not_judged_when_something_else_can_stop_it(self):
+        path=[(0,y,0) for y in self.FALL+[.25]*20]
+        ball=self.body('ball','dynamic',.25,path[0])
+        floor=self.body('floor','static',(10,.2,10),(0,-.1,0))
+        def refused(*others,floor=floor,ball=ball,**options):
+            bodies=[ball,floor,*others]
+            fault=self.check(bodies,dict(ball=path),restitution=.81,**options)
+            return fault is not None and 'lost over half' in fault[0]
+        self.assertTrue(refused())
+        self.assertTrue(refused(self.body('wall','static',(.2,4,4),(4,0,0))))
+        self.assertTrue(refused(self.body('far','dynamic',.25,(100,.25,0))))
+        self.assertTrue(refused(self.body('basement','static',(10,.2,10),(0,-5,0))))
+        for name,other in [('ledge',self.body('ledge','static',(4,.2,4),(2.3,.8,0))),
+                           ('static sphere',self.body('post','static',.2,(.5,.2,0))),
+                           ('dynamic sphere',self.body('near','dynamic',.25,(.6,.25,0))),
+                           ('dynamic sphere from the start',self.body('near','dynamic',.25,(.52,2,0)))]:
+            with self.subTest(name):self.assertFalse(refused(other))
+        self.assertFalse(refused(forces=[force(vector=[0,0,0])]))
+        self.assertFalse(refused(floor=self.body('floor','static',(.02,.2,10),(0,-.1,0))))
+        self.assertFalse(refused(floor=self.body('floor','kinematic',(10,.2,10),(0,-.1,0))))
+        self.assertFalse(refused(floor=self.body('floor','static',.1,(0,-.1,0))))
+        # Blender lost no box rebound in the measured drops.
+        self.assertFalse(refused(ball=self.body('ball','dynamic',(.5,)*3,path[0])))
+        # Sinking through is the crossing check's fault to report.
+        message,_=self.drop(self.TUNNEL_240,shape=.001,slab=(4,.002,4),restitution=.81)
+        self.assertIn('passed through',message)
+        sinking=[(0,y,0) for y in self.FALL+[.07121,-.02,-.05]+[-.05]*17]
+        self.assertIsNone(self.check([ball,floor],dict(ball=sinking),restitution=.81))
+        # A sphere that sleeps above the floor has not landed.
+        self.assertIsNone(self.check([ball,floor],dict(ball=[path[0]]*35),restitution=.81))
+
 
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit actual solver gate required')
 class NativeRigidTests(unittest.TestCase):
@@ -1064,6 +1166,25 @@ class NativeRigidTests(unittest.TestCase):
         # The same drops, solved finely enough or with a lossy material.
         self.assertAlmostEqual(self.run_worker(.001,2,[4,.002,4],substeps=10)[-1],.001,delta=1e-4)
         self.assertLess(max(self.run_worker(.25,2,[10,.2,10],restitution=.9)[15:]),2)
+
+    def test_real_missing_bounces_are_refused_at_fine_steps(self):
+        # Material .9 on both sides, so the rebound should keep .81 of the speed.
+        for height in (1,3):
+            for substeps in (1,4,10):
+                with self.subTest(height=height,steps_per_second=240*substeps):
+                    drop=lambda:self.run_worker(.25,height+.25,[10,1,10],restitution=.9,substeps=substeps)
+                    if substeps==1 or (height,substeps)==(3,4):
+                        # At least half of the speed, so a quarter of the height.
+                        heights=drop();impact=heights.index(min(heights[:24]))
+                        self.assertGreater(max(heights[impact:])-.25,.81**2*height/4)
+                        continue
+                    with self.assertRaises(physics.BackendError) as raised:drop()
+                    self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+                    self.assertEqual(raised.exception.report['body_ids'],['ball','floor'])
+                    self.assertEqual(raised.exception.report['last_valid_frame'],int(24*math.sqrt(2*height/9.81)))
+                    self.assertIn('lost over half of its rebound speed',str(raised.exception))
+        # Without restitution the same fine steps are fine.
+        self.assertAlmostEqual(self.run_worker(.25,1.25,[10,1,10],substeps=10)[-1],.25,delta=1e-3)
 
     def test_real_bounce_gain_fails_the_complete_simulation(self):
         world,payloads=build_inputs(frames=49);world['materials'][0]['restitution']=1

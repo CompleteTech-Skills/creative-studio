@@ -20,6 +20,8 @@ from mathutils import Matrix, Quaternion, Vector
 
 PROTOCOL = 1
 LAST_VALID_FRAME = None
+# Least share of the material's rebound speed that a dropped sphere must keep.
+BOUNCE_SPEED_SHARE = .5
 # Energy a gravity-only world may gain, as a share of the energy it released.
 ENERGY_GAIN_LIMIT = .03
 BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
@@ -521,6 +523,115 @@ def energy_gain(world, tracks, dt, periods, overlapping):
     return found
 
 
+def lost_bounce(world, bodies, half_extents, tracks, dt, periods):
+    """First sphere that falls from rest onto a static box without its rebound.
+
+    Bullet makes a sphere's contact slightly before the surfaces touch and
+    takes gap/step from the rebound speed. Fine steps can use up all of it.
+    Each limit below is the lowest path of a sphere that kept
+    BOUNCE_SPEED_SHARE of that speed, so only a weaker rebound stays under it.
+    """
+    gravity = world['gravity']
+    pull = math.hypot(*gravity)
+    if not pull or world['forces'] or world['joints'] or any(body['mode'] == 'kinematic' for body in world['bodies']):
+        return None
+    materials = {item['id']: item for item in world['materials']}
+    material = {body['id']: materials[body['colliders'][0]['material']] for body in world['bodies']}
+    spheres = {body['id'] for body in bodies if body['colliders'][0]['shape']['type'] == 'sphere'}
+    statics = []
+    for body in bodies:
+        if body['mode'] == 'static':
+            half = half_extents[body['id']]
+            # A cube around a static sphere is enough to stay clear of it.
+            statics.append((body['id'], body['transform']['translation'], _axes(body['transform']['rotation']),
+                            half if len(half) == 3 else half*3, len(half) == 3))
+
+    def local(point, origin, axes):
+        relative = tuple(a-b for a, b in zip(point, origin))
+        return tuple(_dot(relative, axis) for axis in axes)
+
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    steps_per_frame = round(dt/step)
+    found = None
+    for start, stop, members in periods:
+        name = members[0]
+        # Another dynamic body may take or stop the rebound once it is in reach.
+        if start or len(members) != 1 or name not in spheres:
+            continue
+        track, radius = tracks[name], half_extents[name][0]
+        # Without initial speed the fall is a straight line along gravity.
+        length = pull*(stop*dt)**2
+        far = tuple(a+g/pull*length for a, g in zip(track[0], gravity))
+        landing = None
+        for identifier, origin, axes, half, is_box in statics:
+            begin, end = local(track[0], origin, axes), local(far, origin, axes)
+            faces = slab_faces(begin, end, tuple(value+radius for value in half))
+            if faces is None:
+                continue
+            entry = faces[0]
+            share = 0.
+            if entry:
+                axis, side = entry[0]
+                share = (side*(half[axis]+radius)-begin[axis])/(end[axis]-begin[axis])
+            if landing is None or share < landing[0]:
+                landing = (share, identifier, entry if is_box else [], begin, end, origin, axes, half)
+        if landing is None or len(landing[2]) != 1:
+            continue
+        share, slab, ((axis, side),), begin, end, origin, axes, half = landing
+
+        # Repeat Bullet's fixed steps, damping included, up to the contact.
+        damping = 1-material[name]['linear_damping']
+        keep = damping**step
+        speed = fallen = 0.
+        for contact in range(1, stop*steps_per_frame+1):
+            speed = (speed+pull*step)*keep
+            fallen += speed*step
+            if fallen >= share*length:
+                break
+        else:
+            continue
+        touch = tuple(a+share*(b-a) for a, b in zip(begin, end))
+        # Near an edge the normal depends on where the last step ended.
+        if any(abs(touch[i])+speed*step > half[i] for i in range(3) if i != axis):
+            continue
+        slope = abs(end[axis]-begin[axis])/length
+        rebound = (BOUNCE_SPEED_SHARE*material[name]['restitution']*material[slab]['restitution'] *
+                   speed*slope)
+        center = tuple(a+share*(b-a) for a, b in zip(track[0], far))
+        clearance = math.inf
+        for identifier, other_origin, other_axes, other_half, _ in statics:
+            if identifier != slab:
+                point = local(center, other_origin, other_axes)
+                clearance = min(clearance, math.hypot(*(max(0., abs(value)-limit) for value, limit in
+                                                        zip(point, other_half)))-radius)
+        # The rebound can start one step early or late, and up to one step of
+        # travel inside the face. Its height is concave in time, so the lower
+        # end of that window bounds every start in it.
+        inside = speed*slope*step+2.**-22*max(1., *map(abs, (*track[0], *center, *origin)))
+        for k in range((contact-1)//steps_per_frame+1, stop+1):
+            elapsed = [(k*steps_per_frame-contact+offset)*step for offset in (-1, 1)]
+            if elapsed[0] <= 0:
+                continue
+            # A gain in speed is judged elsewhere. Allow for one half as fast again.
+            if 1.5*speed*elapsed[1]+pull*elapsed[1]**2/2 >= clearance:
+                break
+            limit = min(rebound*damping**t*t-pull*slope*t*t/2 for t in elapsed)-inside
+            if limit <= 0:
+                continue
+            height = side*local(track[k], origin, axes)[axis]-half[axis]-radius
+            # Sinking further is no lost bounce. The crossing check judges it.
+            if height < -inside:
+                break
+            if height < limit:
+                frame = (contact-1)//steps_per_frame
+                if found is None or frame < found[0]:
+                    found = (frame, 'Sphere '+name+' lost over half of its rebound speed on static box '+slab,
+                             'use a larger solver step or lower the restitution', [name, slab])
+                break
+    return found
+
+
 def check_trajectories(world, states, native):
     """Refuse a completed bake whose samples cannot be a rigid-body motion."""
     global LAST_VALID_FRAME
@@ -532,7 +643,8 @@ def check_trajectories(world, states, native):
     overlapping = initial_overlaps(native)
     dt, travel, periods = trajectory_motion(world, tracks, half_extents, overlapping)
     faults = [fault for fault in (static_box_crossing(native, half_extents, tracks, travel),
-                                  energy_gain(world, tracks, dt, periods, overlapping)) if fault is not None]
+                                  energy_gain(world, tracks, dt, periods, overlapping),
+                                  lost_bounce(world, native, half_extents, tracks, dt, periods)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame
