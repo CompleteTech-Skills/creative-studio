@@ -298,6 +298,71 @@ class AnimationReviewRegressions(unittest.TestCase):
         value['transitions'][0]['exit_time_normalized']=.1
         validate_contract(value)
 
+    def test_state_machine_condition_type_boundaries_are_table_driven(self):
+        cases=(
+            ('trigger-valid', 'trigger', False, dict(operator='triggered'), True),
+            ('trigger-has-value', 'trigger', False, dict(operator='triggered',value=True), False),
+            ('trigger-wrong-operator', 'trigger', False, dict(operator='eq',value=True), False),
+            ('bool-valid', 'bool', False, dict(operator='eq',value=True), True),
+            ('bool-number-is-not-bool', 'bool', False, dict(operator='eq',value=1), False),
+            ('bool-ordering-unsupported', 'bool', False, dict(operator='lt',value=True), False),
+            ('int-valid', 'int', 0, dict(operator='gte',value=-1), True),
+            ('int-fraction-rejected', 'int', 0, dict(operator='eq',value=1.0), False),
+            ('int-bool-rejected', 'int', 0, dict(operator='eq',value=True), False),
+        )
+        for label,ptype,default,condition,accepted in cases:
+            with self.subTest(case=label):
+                value=samples()['state-machine']
+                value['parameters']=[dict(name='p',type=ptype,default=default)]
+                value['transitions']=[dict(id='t',from_state='idle',to_state='idle',
+                    conditions=[dict(parameter='p',**condition)],condition_mode='all',priority=0,
+                    duration_frames=1,blend_curve='linear',interruption_policy='none')]
+                original=deepcopy(value)
+                if accepted:
+                    self.assertEqual(validate_contract(value),original)
+                    self.assertEqual(value,original)
+                else:
+                    with self.assertRaises(RigError) as caught: validate_contract(value)
+                    self.assertEqual(caught.exception.report['code'],'ANIMATION_CONDITION')
+
+    def test_wildcard_and_explicit_priority_collision_is_rejected(self):
+        value=samples()['state-machine']
+        value['states']=[dict(value['states'][0],id='a'),dict(value['states'][0],id='b')]
+        value['initial_state']='a'
+        value['transitions']=[
+            dict(id='wild',from_state='*',to_state='b',conditions=[dict(parameter='go',operator='triggered')],condition_mode='all',priority=4,duration_frames=1,blend_curve='linear',interruption_policy='none'),
+            dict(id='local',from_state='a',to_state='b',conditions=[dict(parameter='go',operator='triggered')],condition_mode='any',priority=4,duration_frames=1,blend_curve='linear',interruption_policy='none'),
+        ]
+        value['parameters']=[dict(name='go',type='trigger',default=False)]
+        with self.assertRaises(RigError) as caught: validate_contract(value)
+        self.assertEqual(caught.exception.report['code'],'ANIMATION_PRIORITY')
+
+    def test_any_conditions_are_alternatives_not_an_intersection(self):
+        for mode,accepted in (('all',False),('any',True)):
+            value=samples()['state-machine']
+            value['parameters']=[dict(name='flag',type='bool',default=False)]
+            value['transitions']=[dict(id='t',from_state='idle',to_state='idle',conditions=[
+                dict(parameter='flag',operator='eq',value=True),dict(parameter='flag',operator='eq',value=False)],
+                condition_mode=mode,priority=0,duration_frames=1,blend_curve='linear',interruption_policy='none')]
+            original=deepcopy(value)
+            if accepted:
+                self.assertEqual(validate_contract(value),original)
+                self.assertEqual(value,original)
+            else:
+                with self.assertRaises(RigError) as caught:validate_contract(value)
+                self.assertEqual(caught.exception.report['code'],'ANIMATION_CONDITION')
+
+    def test_long_reachable_graph_reports_zero_time_cycle_near_end(self):
+        value=samples()['state-machine']
+        count=1200
+        value['states']=[dict(value['states'][0],id=f's{i}') for i in range(count)]
+        value['initial_state']='s0'
+        value['transitions']=[dict(id=f't{i}',from_state=f's{i}',to_state=f's{i+1}',conditions=[dict(parameter='go',operator='triggered')],condition_mode='all',priority=0,duration_frames=0,blend_curve='linear',interruption_policy='none') for i in range(count-1)]
+        value['transitions'].append(dict(id='cycle',from_state=f's{count-1}',to_state=f's{count-1}',conditions=[dict(parameter='go',operator='triggered')],condition_mode='all',priority=0,duration_frames=0,blend_curve='linear',interruption_policy='none'))
+        value['parameters']=[dict(name='go',type='trigger',default=False)]
+        with self.assertRaises(RigError) as caught:validate_contract(value)
+        self.assertEqual(caught.exception.report['code'],'ANIMATION_CYCLE')
+
     def test_typed_reference_sites_reject_wrong_asset_kinds(self):
         for name,field in [('render','project'),('scene','scene_asset'),('retarget','source_rig')]:
             value=samples()[name];validate_contract(value)
