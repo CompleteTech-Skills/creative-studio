@@ -21,7 +21,7 @@ def _numpy():
     return numpy
 
 
-def cumulus_density(dimensions, seed=0, max_density=1.0, *, frequency=3,
+def density_field(dimensions, preset="cumulus_density", seed=0, max_density=1.0, *, frequency=3,
                     octaves=3, persistence=0.5, slab_depth=4,
                     memory_limit=MAX_MEMORY_BYTES):
     """Return a float32 (height, y, x) field with an empty one-voxel border.
@@ -32,6 +32,8 @@ def cumulus_density(dimensions, seed=0, max_density=1.0, *, frequency=3,
     it cannot raise the module's 256 MiB ceiling. Reproducibility is for the
     same NumPy/platform implementation, independent of slab depth.
     """
+    require(type(preset) is str and preset in ("cumulus_density", "stratiform_mist", "nebula_plume", "dust_cloud"),
+            'VOLUME_PRESET', 'Unknown density preset.')
     require(isinstance(dimensions, (tuple, list)) and len(dimensions) == 3
             and all(type(n) is int and 3 <= n <= MAX_DIMENSION for n in dimensions),
             'VOLUME_DIMENSIONS', 'Dimensions must be three integers from 3 to 8192.')
@@ -59,7 +61,18 @@ def cumulus_density(dimensions, seed=0, max_density=1.0, *, frequency=3,
     result = np.zeros((h, y, x), dtype=np.float32)
     yy = np.arange(1, y - 1, dtype=np.float64)[None, :, None] / (y - 1)
     xx = np.arange(1, x - 1, dtype=np.float64)[None, None, :] / (x - 1)
-    radial = np.maximum(0.0, 1.0 - ((yy - 0.5) * 2)**2 - ((xx - 0.5) * 2)**2)
+    # Axes are (height, y, x); all outer voxel faces remain zero padding.
+    radial_distance = ((yy - 0.5) * 2)**2 + ((xx - 0.5) * 2)**2
+    if preset == "cumulus_density":
+        radial = np.maximum(0.0, 1.0 - ((yy - 0.5) * 2)**2 - ((xx - 0.5) * 2)**2)
+    elif preset == "stratiform_mist":
+        radial = np.exp(-radial_distance * 1.35)
+    elif preset == "nebula_plume":
+        radial = np.exp(-((yy - 0.5) * 2)**2 * 1.15 - ((xx - 0.5) * 2)**2 * 2.8)
+    elif preset == "dust_cloud":
+        radial = np.exp(-radial_distance * 0.8)
+    else:
+        require(False, 'VOLUME_PRESET', 'Unknown density preset.')
     cap = np.float32(max_density)
     if float(cap) > max_density:
         cap = np.nextafter(cap, np.float32(0))
@@ -80,7 +93,14 @@ def cumulus_density(dimensions, seed=0, max_density=1.0, *, frequency=3,
     for start in range(1, h - 1, slab_depth):
         end = min(start + slab_depth, h - 1)
         zz = np.arange(start, end, dtype=np.float64)[:, None, None] / (h - 1)
-        height = 4 * zz * (1 - zz)
+        if preset == "cumulus_density":
+            height = 4 * zz * (1 - zz)
+        elif preset == "stratiform_mist":
+            height = np.exp(-((zz - 0.42) / 0.16)**2)
+        elif preset == "nebula_plume":
+            height = np.sin(np.pi * zz) ** 0.7
+        else:  # dust_cloud
+            height = np.exp(-zz / 0.28)
         total = np.zeros((end - start, y - 2, x - 2), dtype=np.float64)
         weight = 1.0
         weights = 0.0
@@ -107,3 +127,25 @@ def cumulus_density(dimensions, seed=0, max_density=1.0, *, frequency=3,
         total *= height * radial / weights * float(cap)
         result[start:end, 1:-1, 1:-1] = np.clip(total, 0, float(cap)).astype(np.float32)
     return result
+
+
+def cumulus_density(dimensions, seed=0, max_density=1.0, *, frequency=3,
+                    octaves=3, persistence=0.5, slab_depth=4,
+                    memory_limit=MAX_MEMORY_BYTES):
+    """Return a float32 cumulus field in (height, y, x) order."""
+    return density_field(dimensions, "cumulus_density", seed, max_density,
+                         frequency=frequency, octaves=octaves, persistence=persistence,
+                         slab_depth=slab_depth, memory_limit=memory_limit)
+
+
+def stratiform_mist_density(dimensions, seed=0, max_density=1.0, **kwargs):
+    """Broad radial sheet centered at 42% height, in (height, y, x) order."""
+    return density_field(dimensions, "stratiform_mist", seed, max_density, **kwargs)
+
+def nebula_plume_density(dimensions, seed=0, max_density=1.0, **kwargs):
+    """Full-height plume, narrow in x and broad in y, in (height, y, x) order."""
+    return density_field(dimensions, "nebula_plume", seed, max_density, **kwargs)
+
+def dust_cloud_density(dimensions, seed=0, max_density=1.0, **kwargs):
+    """Low broad cloud, in (height, y, x) order."""
+    return density_field(dimensions, "dust_cloud", seed, max_density, **kwargs)
