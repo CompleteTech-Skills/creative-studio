@@ -326,6 +326,102 @@ class AnimationReviewRegressions(unittest.TestCase):
             track['keys'][0]['value']=-2.1
             with self.assertRaises(RigError):sample_track(track,dict(frame=5),registry)
 
+    def test_native_catmull_rom_uses_four_keys_and_exact_local_fraction(self):
+        from animation3d_registry import TargetRegistry,sample_track
+        from rig_test_helpers import fixture
+        with tempfile.TemporaryDirectory() as directory:
+            rig=fixture(directory,animated=False);registry=TargetRegistry.from_rig(rig.root,'actor')
+            target=next(e['target'] for e in registry.document['entries']
+                        if e['target']['kind']=='bone' and e['target']['property']=='translation')
+            # The four controls are deliberately unevenly spaced and far from
+            # zero. Fractions must use exact frame positions before conversion.
+            base=8_999_900
+            keys=[
+                dict(time=dict(frame=base),value=[0,0,0],interpolation='linear'),
+                dict(time=dict(frame=base+1,subframe_ticks=100),value=[2,0,0],interpolation='catmull-rom'),
+                dict(time=dict(frame=base+8,subframe_ticks=900),value=[10,0,0],interpolation='step'),
+                dict(time=dict(frame=base+40),value=[4,0,0],interpolation='linear'),
+            ]
+            track=dict(id='catmull',target=target,value_type='vec3',default_value=[0,0,0],keys=keys,
+                       extrapolation_before='hold',extrapolation_after='hold',enabled=True)
+            registry.validate_track(track)
+            # Uniform Catmull-Rom at t=.5: (-p0 + 9p1 + 9p2 - p3) / 16 = 6.5.
+            self.assertEqual(sample_track(track,dict(frame=base+4,subframe_ticks=500_500),registry),[6.5,0.0,0.0])
+
+            # Endpoint convention repeats the closest endpoint control when
+            # the segment has no key on that side.
+            two=dict(track,id='endpoints',keys=[
+                dict(time=dict(frame=base),value=[2,0,0],interpolation='catmull-rom'),
+                dict(time=dict(frame=base+10),value=[10,0,0],interpolation='linear')])
+            registry.validate_track(two)
+            self.assertEqual(sample_track(two,dict(frame=base+5),registry),[6.0,0.0,0.0])
+            self.assertEqual(sample_track(two,dict(frame=base-1),registry),[2,0,0])
+            self.assertEqual(sample_track(two,dict(frame=base+11),registry),[10,0,0])
+
+            # Existing linear and step segments keep their prior semantics.
+            linear=deepcopy(track)
+            linear['keys'][1]['interpolation']='linear'
+            self.assertEqual(sample_track(linear,dict(frame=base+4,subframe_ticks=500_500),registry),[6.0,0.0,0.0])
+            stepped=deepcopy(track)
+            stepped['keys'][1]['interpolation']='step'
+            self.assertEqual(sample_track(stepped,dict(frame=base+4,subframe_ticks=500_000),registry),[2,0,0])
+            hermite=dict(track,id='hermite',keys=[
+                dict(time=dict(frame=base),value=[2,0,0],interpolation='hermite',out_tangent=[0,0,0]),
+                dict(time=dict(frame=base+10),value=[10,0,0],interpolation='linear',in_tangent=[0,0,0])])
+            self.assertEqual(sample_track(hermite,dict(frame=base+5),registry),[6.0,0.0,0.0])
+
+            scale_target=next(e['target'] for e in registry.document['entries']
+                              if e['target']['kind']=='bone' and e['target']['property']=='scale')
+            scale=dict(id='scale-cat',target=scale_target,value_type='vec3',default_value=[1,1,1],
+                keys=[dict(time=dict(frame=base),value=[1,1,1],interpolation='linear'),
+                      dict(time=dict(frame=base+2),value=[2,2,2],interpolation='catmull-rom'),
+                      dict(time=dict(frame=base+9),value=[4,4,4],interpolation='step'),
+                      dict(time=dict(frame=base+30),value=[3,3,3],interpolation='linear')],
+                extrapolation_before='hold',extrapolation_after='hold',enabled=True)
+            registry.validate_track(scale)
+            self.assertEqual(sample_track(scale,dict(frame=base+5,subframe_ticks=500_000),registry),[3.125]*3)
+
+            rotation_target=next(e['target'] for e in registry.document['entries']
+                                 if e['target']['kind']=='bone' and e['target']['property']=='rotation')
+            rotation=dict(id='rotation-cat',target=rotation_target,value_type='quaternion',default_value=[0,0,0,1],
+                keys=[dict(time=dict(frame=base),value=[0,0,0,1],interpolation='catmull-rom'),
+                      dict(time=dict(frame=base+10),value=[0,0,0,1],interpolation='linear')],
+                extrapolation_before='hold',extrapolation_after='hold',enabled=True)
+            with self.assertRaises(RigError):registry.validate_track(rotation)
+
+            from animation3d_contracts import validate_track
+            visibility=dict(id='visibility-cat',target=dict(kind='node',node_id='node',property='visibility'),
+                value_type='boolean',default_value=False,
+                keys=[dict(time=dict(frame=base),value=False,interpolation='catmull-rom'),
+                      dict(time=dict(frame=base+10),value=True,interpolation='linear')],
+                extrapolation_before='hold',extrapolation_after='hold',enabled=True)
+            with self.assertRaises(RigError):validate_track(visibility)
+            meaningless=deepcopy(track)
+            meaningless['keys'][1]['tension']=0
+            with self.assertRaises(RigError):registry.validate_track(meaningless)
+
+    def test_native_catmull_rom_morph_overshoot_keeps_registered_bounds(self):
+        from animation3d_registry import TargetRegistry,sample_track
+        from rig_test_helpers import fixture
+        with tempfile.TemporaryDirectory() as directory:
+            rig=fixture(directory,animated=False);native_registry=TargetRegistry.from_rig(rig.root,'actor')
+            document=deepcopy(native_registry.document)
+            entry=next(e for e in document['entries'] if e['target']['kind']=='morph')
+            target=entry['target'];entry['minimum']=-1.9;entry['maximum']=1.9
+            registry=TargetRegistry(rig.root,document)
+            base=20
+            track=dict(id='morph-cat',target=target,value_type='float',default_value=0,
+                keys=[dict(time=dict(frame=base),value=-1,interpolation='linear'),
+                      dict(time=dict(frame=base+2),value=1.8,interpolation='catmull-rom'),
+                      dict(time=dict(frame=base+9),value=1.8,interpolation='step'),
+                      dict(time=dict(frame=base+30),value=1.8,interpolation='linear')],
+                extrapolation_before='hold',extrapolation_after='hold',enabled=True)
+            registry.validate_track(track)
+            # Controls fit the narrower registered range and native [-2,2],
+            # but the midpoint is 1.975, above the registered maximum of 1.9.
+            with self.assertRaises(RigError):
+                sample_track(track,dict(frame=base+5,subframe_ticks=500_000),registry)
+
     def test_hermite_overshoot_cannot_exceed_numeric_contract(self):
         from animation3d_registry import TargetRegistry,sample_track
         from rig_test_helpers import fixture

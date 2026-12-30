@@ -72,7 +72,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Animate with FK, spatial IK, contacts and expressions, retarget proportions and map available clips to states with explicit gaps. | Works | `rig.py animate`, `retarget`, `state-map` | [Rig workflow](../references/rig-workflow.md) |
 | Render rigs, export animated GLB and reopen Blender files. [Evidence](../examples/rig-3d/acceptance.json) covers three procedural characters with six motions each, a mechanical fixture and two retargets. Art approval is pending. | Works | `rig.py render`, `export`, `demo` | [Acceptance](../references/3d-rigging-acceptance.md) |
 | Render transparent 3D frames into a 2D run for normal extraction and review. | Works | `rig_2d_bridge.py` | [Import](../references/rig-2d-bridge.md) |
-| Validate versioned Animation3D documents and sample bone and morph channels at exact rational times. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
+| Validate versioned Animation3D documents and sample supported bone translation/scale and scalar morph channels at exact rational times, including declared Catmull-Rom segments. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
 
 ## 3D models, scenes, materials, cameras

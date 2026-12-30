@@ -17,7 +17,7 @@ ROOTS = ('project', 'clip', 'track', 'target', 'layer', 'state-machine', 'retarg
          'constraint', 'interaction', 'scene', 'sequence', 'render', 'registry')
 KINDS = {name: 'animation_' + name.replace('-', '_') + '_3d' for name in ROOTS}
 MAX_STATE_TRANSITION_EXPANSIONS = 65536
-SUPPORTED_INTERPOLATION = {'step', 'linear', 'hermite', 'quaternion-slerp'}
+SUPPORTED_INTERPOLATION = {'step', 'linear', 'hermite', 'catmull-rom', 'quaternion-slerp'}
 TARGET_PROPERTIES = {
     'node': {'translation':'vec3', 'rotation':'quaternion', 'scale':'vec3', 'visibility':'boolean'},
     'bone': {'translation':'vec3', 'rotation':'quaternion', 'scale':'vec3'},
@@ -224,6 +224,10 @@ def validate_track(track, duration_frames=None):
             (track['value_type']!='quaternion' or interpolation in ('step','quaternion-slerp')) and
             (interpolation!='quaternion-slerp' or track['value_type']=='quaternion'),
             'ANIMATION_INTERPOLATION','Interpolation/value combination unsupported.',stage='animation3d')
+        require(interpolation!='catmull-rom' or
+            (kind=='bone' and prop in ('translation','scale')) or
+            (kind=='morph' and prop=='weight'),
+            'ANIMATION_INTERPOLATION','Catmull-Rom is supported only for native bone translation/scale and morph weight.',stage='animation3d')
         curve_fields=set(key)&{'ease_in','ease_out','in_handle','out_handle','tension','continuity','bias'}
         require(not curve_fields,'ANIMATION_INTERPOLATION','Unused curve controls cannot be silently ignored.',stage='animation3d')
         tangents=set(key)&{'in_tangent','out_tangent'}

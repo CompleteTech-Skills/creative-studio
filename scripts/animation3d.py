@@ -21,7 +21,7 @@ def main(argv=None):
         if args.command=='capabilities':
             result=dict(schema_version=1,contracts=True,exact_frame_time=True,
                 target_adapters=['native-rig-bone','native-rig-morph'],
-                interpolation=['step','linear','hermite','quaternion-slerp'],
+                interpolation=['step','linear','hermite','catmull-rom','quaternion-slerp'],
                 constraints_executed=False,scene_evaluation=False,rendering=False,visual_approval=False)
         else:
             document=read_json(args.file);validate_contract(document)
