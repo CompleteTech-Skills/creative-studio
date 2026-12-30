@@ -1,4 +1,6 @@
 """Offline tests for the deterministic MIDI pluck and drum voices."""
+import math
+import random
 import sys
 from pathlib import Path
 import unittest
@@ -7,6 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import midi_synth_percussion as synth
+import midi_contracts
 
 
 def pluck_patch(ring_s=1.0, brightness=.5):
@@ -56,6 +59,10 @@ class MidiSynthPercussionTest(unittest.TestCase):
         self.assertGreater(early, 0)
         self.assertLess(late, early)
 
+    def test_pluck_preserves_unclipped_ideal_overshoot(self):
+        samples = synth.render_pluck(pluck_patch(), 57, 8000, 800, seed=17)
+        self.assertGreater(max(abs(value) for value in samples), 1.0)
+
     def test_pluck_is_invariant_to_render_block_size(self):
         rate, total = 8000, 2400
         expected = synth.PluckedString(pluck_patch(), 57, rate, seed=17).render(total)
@@ -80,6 +87,39 @@ class MidiSynthPercussionTest(unittest.TestCase):
         full = synth.render_drum(drum_patch([kick(gain_db=0)]), 36, rate, 400, seed=13)
         index = next(i for i, value in enumerate(full) if value != 0)
         self.assertAlmostEqual(quiet[index] / full[index], 10 ** (-6 / 20), places=12)
+
+    def test_drum_tone_continues_at_end_frequency_after_fall_sweep(self):
+        rate = 8000
+        drum = kick(decay_s=.3)
+        drum['tone']['sweep_s'] = .08
+        seed = 1
+        samples = synth.DrumVoice(drum, rate, seed=seed).render(rate // 8)
+        index = int(drum['tone']['sweep_s'] * rate) + 30
+        rng = random.Random(seed)
+        noise = [rng.uniform(-1.0, 1.0) * .35 for _ in range(index + 1)]
+        phase = sum(2 * math.pi * (drum['tone']['end_hz'] +
+                     (drum['tone']['start_hz'] - drum['tone']['end_hz']) *
+                     midi_contracts.fall(i / rate / drum['tone']['sweep_s'])) / rate
+                    for i in range(index + 1))
+        expected = (noise[index] + math.sin(phase)) / 1.35 * midi_contracts.fall(index / (rate * .3))
+        self.assertAlmostEqual(samples[index], expected, places=12)
+
+    def test_drum_uses_60_db_fall_and_keeps_ideal_peak_in_range(self):
+        rate = 8000
+        drum = kick(decay_s=.4)
+        drum['tone']['sweep_s'] = .4
+        samples = synth.DrumVoice(drum, rate, seed=23).render(rate // 2)
+        self.assertLessEqual(max(abs(value) for value in samples), 1.0)
+        # At half decay, both tone and noise are multiplied by the contract's fall.
+        index = rate // 5
+        rng = random.Random(23)
+        raw_noise = [rng.uniform(-1.0, 1.0) * .35 for _ in range(index + 1)][index]
+        phase = sum(2 * 3.141592653589793 * (drum['tone']['end_hz'] +
+                     (drum['tone']['start_hz'] - drum['tone']['end_hz']) *
+                     midi_contracts.fall(i / rate / drum['tone']['sweep_s'])) / rate
+                    for i in range(index + 1))
+        expected = (raw_noise + math.sin(phase)) / 1.35 * midi_contracts.fall(.5)
+        self.assertAlmostEqual(samples[index], expected, places=12)
 
     def test_drum_pitch_assignment_is_exact(self):
         with self.assertRaises(ValueError):

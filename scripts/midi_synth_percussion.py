@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import random
 
-from midi_contracts import note_frequency_hz, sample_count
+from midi_contracts import fall, note_frequency_hz, sample_count
 
 MAX_DELAY_SAMPLES = 1_000_000
 MAX_RENDER_SAMPLES = 10_000_000
@@ -67,7 +67,7 @@ class PluckedString:
             self._buffer[self._position] = next_value
             self._position = (self._position + 1) % size
             envelope = 10 ** (-3 * self._age / max(1, self._ring_samples))
-            result.append(max(-1.0, min(1.0, next_value * envelope)))
+            result.append(next_value * envelope)
             self._age += 1
         return result
 
@@ -94,19 +94,19 @@ class DrumVoice:
                 output.append(0.0)
                 continue
             t = self._age / self._rate
-            decay = max(0.0, 1.0 - self._age / max(1, self._length))
-            decay *= decay
+            decay = fall(self._age / max(1, self._length))
             tone_value = 0.0
             tone = self._drum['tone']
-            if tone is not None and t < tone['sweep_s']:
-                sweep = min(1.0, t / tone['sweep_s'])
-                hz = tone['start_hz'] * (tone['end_hz'] / tone['start_hz']) ** sweep
+            if tone is not None:
+                sweep = fall(t / tone['sweep_s'])
+                hz = tone['end_hz'] + (tone['start_hz'] - tone['end_hz']) * sweep
                 self._phase += 2 * math.pi * hz / self._rate
                 tone_value = math.sin(self._phase)
             noise_level = .8 if self._drum['sound'] == 'hihat' else .35
             noise = self._random.uniform(-1.0, 1.0) * noise_level
-            value = (noise + tone_value) * decay * self._gain * self._velocity
-            output.append(max(-1.0, min(1.0, value)))
+            scale = 1.0 if tone is None else 1.0 / (1.0 + noise_level)
+            value = (noise + tone_value) * scale * decay * self._gain * self._velocity
+            output.append(value)
             self._age += 1
         return output
 
