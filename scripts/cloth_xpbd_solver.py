@@ -37,8 +37,8 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
     """Advance a mesh through bounded XPBD edge stretch and seam constraints.
 
     ``grain_angles_deg`` optionally maps panel ids to their warp direction in
-    the panel's pattern coordinates. A mesh may instead carry this as each
-    panel's ``grain_angle_degrees`` field. Explicit ``masses`` are per-vertex
+    the panel's pattern coordinates. Otherwise each panel must carry the
+    pattern contract's ``grain_angle_deg`` field. Explicit ``masses`` are per-vertex
     kilograms; otherwise masses are accumulated from triangle areas and the
     material's areal density (defaulting to 1 kg/m² when omitted).
     """
@@ -77,7 +77,9 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
     for panel_id, panel in panels.items():
         if not isinstance(panel, dict) or not isinstance(panel.get('triangles'), (list, tuple)):
             raise ValueError('invalid panel')
-        angle = grain_angles_deg.get(panel_id, panel.get('grain_angle_degrees', 0.0))
+        angle = grain_angles_deg.get(panel_id, panel.get('grain_angle_deg'))
+        if angle is None:
+            raise ValueError('missing panel grain angle')
         angle = _finite_scalar(angle, 'grain angle')
         radians = math.radians(angle)
         grain = np.array((math.cos(radians), math.sin(radians)))

@@ -22,9 +22,9 @@ def mesh_pair(*, coincident=False):
         'pattern_coordinates': [(x, y) for x, y, _ in positions],
         'panels': {
             'left': {'offset': 0, 'count': 4, 'triangles': [(0, 1, 2), (0, 2, 3)],
-                     'grain_angle_degrees': 0.0},
+                     'grain_angle_deg': 0.0},
             'right': {'offset': 4, 'count': 4, 'triangles': [(4, 5, 6), (4, 6, 7)],
-                      'grain_angle_degrees': 0.0},
+                      'grain_angle_deg': 0.0},
         },
         'stitch_pairs': [(1, 4, 0.0), (2, 7, 0.0)],
     }
@@ -49,13 +49,14 @@ class ClothXPBDSolverTests(unittest.TestCase):
         self.assertTrue(np.array_equal(np.asarray(result['positions'])[list(anchors)], initial[list(anchors)]))
         self.assertTrue(np.isfinite(result['max_strain']))
 
-    def test_directional_compliance_uses_panel_grain(self):
-        # Anisotropic material should produce unequal reported compliances for
-        # horizontal warp and vertical weft structural edges.
+    def test_contract_grain_angle_rotates_warp_to_panel_y(self):
+        # At 90 degrees vertical edges follow warp and horizontal edges follow weft.
         source = mesh_pair(coincident=True)
+        for panel in source['panels'].values():
+            panel['grain_angle_deg'] = 90.0
         result = solve_cloth(source, material(warp=0.001, weft=0.08),
                              gravity=(0.0, 0.0, 0.0), dt=1 / 60,
-                             grain_angles_deg={'left': 0.0, 'right': 0.0}, substeps=1, iterations=1, seam_ramp_interval=0.0)
+                             substeps=1, iterations=1, seam_ramp_interval=0.0)
         edges = result['structural_edges']
         coordinates = np.asarray(source['pattern_coordinates'], dtype=float)
         horizontal, vertical = [], []
@@ -67,14 +68,14 @@ class ClothXPBDSolverTests(unittest.TestCase):
             elif delta[0] <= 1e-12:
                 vertical.append(edge['compliance'])
         self.assertTrue(horizontal and vertical)
-        self.assertAlmostEqual(np.mean(horizontal), 0.0005)
-        self.assertAlmostEqual(np.mean(vertical), 0.16)
+        self.assertAlmostEqual(np.mean(horizontal), 0.04)
+        self.assertAlmostEqual(np.mean(vertical), 0.002)
 
     def test_edge_compliance_scales_with_strip_length_over_width(self):
         source = {
             'positions': [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.05, 0.0)],
             'pattern_coordinates': [(0.0, 0.0), (0.5, 0.0), (0.0, 0.05)],
-            'panels': {'narrow': {'triangles': [(0, 1, 2)], 'grain_angle_degrees': 0.0}},
+            'panels': {'narrow': {'triangles': [(0, 1, 2)], 'grain_angle_deg': 0.0}},
             'stitch_pairs': [],
         }
         result = solve_cloth(source, material(warp=0.02, weft=0.02), gravity=(0, 0, 0),
@@ -133,6 +134,13 @@ class ClothXPBDSolverTests(unittest.TestCase):
     def test_rejects_unbounded_iterations(self):
         with self.assertRaises(ValueError):
             solve_cloth(mesh_pair(), material(), iterations=1000000)
+
+    def test_rejects_panel_without_grain_angle(self):
+        source = mesh_pair()
+        for panel in source['panels'].values():
+            del panel['grain_angle_deg']
+        with self.assertRaisesRegex(ValueError, 'missing panel grain angle'):
+            solve_cloth(source, material())
 
 
 if __name__ == '__main__':
