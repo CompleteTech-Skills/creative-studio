@@ -42,6 +42,27 @@ class KerfNestingTests(unittest.TestCase):
         dx, dy = placement['translation']
         self.assertEqual({(x - dx, y - dy) for x, y in placement['polygon']}, expected)
 
+    def test_sharp_bevel_keeps_previous_edge_end_and_contains_nominal_ring(self):
+        triangle = [(0, 0), (10, 0), (10, 1)]
+        offset = cad_sheet_nest._offset_ring(triangle, 0.5)
+        self.assertEqual(len(offset), 4)
+        self.assertAlmostEqual(offset[0][0], -0.049751859510498875)
+        self.assertAlmostEqual(offset[0][1], 0.4975185951049945)
+        self.assertEqual(offset[1], (0.0, -0.5))
+        self.assertEqual(offset[2], (10.5, -0.5))
+        self.assertAlmostEqual(offset[3][0], 10.5)
+        self.assertAlmostEqual(offset[3][1], 1.5524937810560445)
+
+        spike = [(0, 0), (10, 0), (10, 10), (5.5, 10),
+                 (5, 20), (4.5, 10), (0, 10)]
+        for nominal in (triangle, spike):
+            placement = nest_kerf([{'id': 'sharp', 'outer': nominal}],
+                                  30, 30, kerf=1)['placements'][0]
+            dx, dy = placement['translation']
+            compensated = [(x - dx, y - dy) for x, y in placement['polygon']]
+            self.assertTrue(all(cad_sheet_nest._point_in_ring(point, compensated)
+                                for point in nominal))
+
     def test_reversed_outer_and_hole_winding_gives_same_compensation(self):
         outer = rect(0, 0, 10, 8)
         hole = rect(2, 2, 4, 3)

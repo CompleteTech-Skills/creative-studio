@@ -386,7 +386,8 @@ def _offset_ring(ring, distance):
         if math.dist(corner, (vertex_x, vertex_y)) <= limit:
             result.append(corner)
         else:
-            result.extend((pa, ca))
+            pb = (pa[0] + pd[0], pa[1] + pd[1])
+            result.extend((pb, ca))
     return result
 
 
