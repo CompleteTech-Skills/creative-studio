@@ -330,6 +330,11 @@ def build_support_pillars(vertices, triangles, *, buildplate_y=None, tip_gap=0,
     if segments < 3:
         raise ValueError('segments must be at least 3')
 
+    outer_radius = radius / math.cos(math.pi / segments)
+    # Keep radius exact where possible; the conservative expansion is rounded
+    # outward by one float ulp before conversion to a rational.
+    outer_radius = Fraction.from_float(math.nextafter(float(outer_radius), math.inf))
+
     # Reserve worst-case geometry space before selecting or allocating output.
     # Each support uses 2*N+2 vertices and 4*N triangles.
     if segments > max_segments:
@@ -344,7 +349,7 @@ def build_support_pillars(vertices, triangles, *, buildplate_y=None, tip_gap=0,
 
     selection = select_support_sites(
         tracked_vertices(), triangles, overhang_deg=overhang_deg,
-        buildplate_y=buildplate_y, tip_gap=tip_gap, pillar_radius=radius,
+        buildplate_y=buildplate_y, tip_gap=tip_gap, pillar_radius=outer_radius,
         max_samples=max_samples, max_checks=max_checks,
         max_vertices=max_vertices)
     clear = [site for site in selection['sites'] if site['status'] == 'clear']
@@ -355,10 +360,6 @@ def build_support_pillars(vertices, triangles, *, buildplate_y=None, tip_gap=0,
 
     plate = minimum_y if buildplate_y is None else _height_parameter(buildplate_y, 'buildplate_y')
     gap = _height_parameter(tip_gap, 'tip_gap')
-    outer_radius = radius / math.cos(math.pi / segments)
-    # Keep radius exact where possible; the conservative expansion is rounded
-    # outward by one float ulp before conversion to a rational.
-    outer_radius = Fraction.from_float(math.nextafter(float(outer_radius), math.inf))
     supports, skipped, unresolved = [], [], []
     candidates = []
     for site in selection['sites']:
