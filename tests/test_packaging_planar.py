@@ -61,6 +61,26 @@ class PackagingPlanarTests(unittest.TestCase):
 
         self.assertEqual(validate_layout(panels), [])
 
+    def test_collinear_overlaps_and_boundary_contacts(self):
+        square = ((0, 0), (2, 0), (2, 2), (0, 2))
+        cases = [
+            (((1, 0), (3, 0), (3, 2), (1, 2)), True),
+            (((0, 0), (1, 0), (2, 0), (2, 2), (0, 2)), True),
+            (((2, 0), (3, 0), (3, 2), (2, 2)), False),
+            (((2, 2), (3, 2), (3, 3), (2, 3)), False),
+        ]
+        expected = {'code': 'PANEL_INTERSECTION', 'panel_ids': ('a', 'b'),
+                    'segment_ids': ()}
+        for other, overlaps in cases:
+            for a in (square, tuple(reversed(square))):
+                for b in (other, tuple(reversed(other))):
+                    with self.subTest(other=other, a=a, b=b):
+                        result = validate_layout({'b': b, 'a': a})
+                        if overlaps:
+                            self.assertIn(expected, result)
+                        else:
+                            self.assertEqual(result, [])
+
     def test_partially_coincident_cuts_report_overlap_with_both_ids(self):
         diagnostics = validate_layout({}, {
             'cut-a': ((0, 0), (2, 0)),

@@ -67,10 +67,11 @@ def _segment_relation(a, b, c, d):
     return 'none'
 
 
-def _inside(point, polygon):
+def _inside(point, polygon, charge):
     """Strict point-in-polygon test; boundary points are not inside."""
     inside = False
     for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+        charge()
         eps = _epsilon(point, a, b)
         if _on_segment(point, a, b, eps):
             return False
@@ -99,7 +100,8 @@ def validate_layout(panels, cuts=(), creases=(), *, max_candidate_pairs=MAX_CAND
     """Return stable diagnostics for panel and cut/crease geometry.
 
     Candidate work is charged before each panel, edge, or named-segment pair
-    is examined. Exceeding the caller's positive budget raises ``ValueError``.
+    and each point-in-polygon edge check. Exceeding the caller's positive
+    budget raises ``ValueError``.
     Panels map IDs to polygon vertices; cuts and creases map IDs to two points.
     """
     if type(max_candidate_pairs) is not int or not 1 <= max_candidate_pairs <= MAX_CANDIDATE_PAIRS:
@@ -173,18 +175,51 @@ def validate_layout(panels, cuts=(), creases=(), *, max_candidate_pairs=MAX_CAND
                 continue
             charge()
             proper_crossing = False
-            for a, b in zip(left, left[1:] + left[:1]):
-                for c, d in zip(right, right[1:] + right[:1]):
+            left_edges = list(zip(left, left[1:] + left[:1]))
+            right_edges = list(zip(right, right[1:] + right[:1]))
+            left_splits = [[a, b] for a, b in left_edges]
+            right_splits = [[a, b] for a, b in right_edges]
+            same_side_overlap = False
+            def signed_area(polygon):
+                origin = polygon[0]
+                return sum(_cross(origin, a, b) for a, b in
+                           zip(polygon[1:-1], polygon[2:]))
+
+            left_area, right_area = signed_area(left), signed_area(right)
+            for i, (a, b) in enumerate(left_edges):
+                for j, (c, d) in enumerate(right_edges):
                     charge()
                     relation = _segment_relation(a, b, c, d)
                     proper_crossing |= relation == 'cross'
-            left_inside = any(_inside(point, right) for point in left)
-            right_inside = any(_inside(point, left) for point in right)
+                    if relation in ('touch', 'overlap'):
+                        eps = _epsilon(a, b, c, d)
+                        left_splits[i].extend(p for p in (c, d) if _on_segment(p, a, b, eps))
+                        right_splits[j].extend(p for p in (a, b) if _on_segment(p, c, d, eps))
+                    if relation == 'overlap':
+                        # Polygon winding determines which side of each directed
+                        # edge is interior, even when an outline is subdivided.
+                        dot = (b[0] - a[0]) * (d[0] - c[0]) + (b[1] - a[1]) * (d[1] - c[1])
+                        same_side_overlap |= left_area * right_area * dot > 0
+            left_inside = any(_inside(point, right, charge) for point in left)
+            right_inside = any(_inside(point, left, charge) for point in right)
             coincident = len(left) == len(right) and set(left) == set(right)
+            def piece_inside(edges, splits, polygon):
+                for (a, b), points in zip(edges, splits):
+                    axis = 0 if abs(b[0] - a[0]) >= abs(b[1] - a[1]) else 1
+                    points = sorted(set(points), key=lambda p: p[axis])
+                    for start, end in zip(points, points[1:]):
+                        midpoint = (start[0] / 2 + end[0] / 2, start[1] / 2 + end[1] / 2)
+                        if _inside(midpoint, polygon, charge):
+                            return True
+                return False
+
             if proper_crossing or coincident:
                 diagnostics.append(_diagnostic('PANEL_INTERSECTION', (left_name, right_name)))
             elif left_inside or right_inside:
                 diagnostics.append(_diagnostic('PANEL_CONTAINMENT', (left_name, right_name)))
+            elif (same_side_overlap or piece_inside(left_edges, left_splits, right)
+                  or piece_inside(right_edges, right_splits, left)):
+                diagnostics.append(_diagnostic('PANEL_INTERSECTION', (left_name, right_name)))
 
     segment_names = sorted(normalized_segments)
     for name in segment_names:
