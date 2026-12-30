@@ -40,6 +40,14 @@ const stillArc = createMotionArc({root: stationary, clip: stationaryClip, boneId
 assert.ok(stillArc.points.every(point => point.distanceTo(stillArc.points[0]) === 0), 'stationary bone remains stationary');
 assert.ok(Array.from(stillArc.object.geometry.getAttribute('color').array).every(Number.isFinite));
 assert.throws(() => createMotionArc({root: stationary, clip: stationaryClip, boneId: 'absent'}), /bone/i);
+const overLimitClip = new THREE.AnimationClip('too-long', 2.1, [
+  new THREE.NumberKeyframeTrack('.userData.unused', [0, 2.1], [0, 0]),
+]);
+assert.throws(
+  () => createMotionArc({root: stationary, clip: overLimitClip, boneId: 'still', sampleRate: 2, maxSamples: 5}),
+  RangeError,
+  'clips needing more than maxSamples points are rejected instead of skipping motion',
+);
 
 const large = new THREE.Group(), selected = new THREE.Bone(); selected.name = 'selected'; large.add(selected);
 for (let i = 0; i < 59; i++) { const bone = new THREE.Bone(); bone.name = `bone-${i}`; large.add(bone); }

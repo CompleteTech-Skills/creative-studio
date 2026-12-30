@@ -25,12 +25,15 @@ export function createMotionArc({root, clip, boneId, sampleRate = 30, maxSamples
       maxSamples < 2 || maxSamples > MAX_MOTION_ARC_SAMPLES)
     throw new RangeError('Invalid motion arc sampling limits.');
   const duration = clip.duration;
+  const regularSampleCount = duration > 0 ? Math.max(1, Math.ceil(duration * sampleRate)) : 0;
+  if (!Number.isFinite(regularSampleCount) ||
+      (duration > 0 && regularSampleCount + 1 > maxSamples))
+    throw new RangeError('The clip exceeds the motion arc sample limit.');
   const times = [];
-  for (let i = 0; i * (1 / sampleRate) < duration && times.length < maxSamples - 1; i++)
+  for (let i = 0; i < regularSampleCount; i++)
     times.push(i / sampleRate);
-  if (!times.length) times.push(0);
-  if (times.length < maxSamples) times.push(duration);
-  else times[times.length - 1] = duration;
+  if (duration > 0) times.push(duration);
+  else times.push(0);
   // Mixer evaluation only touches this separate hierarchy, never the live scene.
   const sampleRoot = root.clone(true);
   const bone = findBone(sampleRoot, boneId);
