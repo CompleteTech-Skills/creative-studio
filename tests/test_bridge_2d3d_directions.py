@@ -1,10 +1,10 @@
 """Offline packing of supplied directional cells against shared turntable framing."""
 import unittest
 import io
+import math
 import sys
 from pathlib import Path
 
-import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,11 +55,13 @@ class DirectionalSheetTests(unittest.TestCase):
     @staticmethod
     def project_pivot(framing, direction, world):
         view = next(v for v in framing['views'] if v['direction'] == direction)
-        matrix = np.asarray(view['world_to_camera'], dtype=float)
-        local = matrix[:2] @ np.array([*world, 1.0])
+        matrix = view['world_to_camera']
+        point = (*world, 1.0)
+        local_x = sum(matrix[0][i] * point[i] for i in range(4))
+        local_y = sum(matrix[1][i] * point[i] for i in range(4))
         width, height = framing['cell_size']
-        return [width / 2 + local[0] * framing['pixels_per_unit'],
-                height / 2 - local[1] * framing['pixels_per_unit']]
+        return [width / 2 + local_x * framing['pixels_per_unit'],
+                height / 2 - local_y * framing['pixels_per_unit']]
 
     def test_four_and_eight_direction_pack_reopens_all_rects_and_pivots(self):
         for count in (4, 8):
@@ -89,15 +91,16 @@ class DirectionalSheetTests(unittest.TestCase):
                             self.assertEqual(reopened.crop((x, y, x + width, y + height)).tobytes(),
                                              source.convert('RGBA').tobytes())
                         view = next(v for v in framing['views'] if v['direction'] == direction)
-                        matrix = np.asarray(view['world_to_camera'], dtype=float)
-                        world = np.array([0.31, 0.0, -0.22, 1.0])
-                        local = matrix[:2] @ world
+                        matrix = view['world_to_camera']
+                        world = (0.31, 0.0, -0.22, 1.0)
+                        local_x = sum(matrix[0][i] * world[i] for i in range(4))
+                        local_y = sum(matrix[1][i] * world[i] for i in range(4))
                         independently_projected = [
-                            width / 2 + local[0] * framing['pixels_per_unit'],
-                            height / 2 - local[1] * framing['pixels_per_unit'],
+                            width / 2 + local_x * framing['pixels_per_unit'],
+                            height / 2 - local_y * framing['pixels_per_unit'],
                         ]
-                        np.testing.assert_allclose(record['pivot_px'], independently_projected,
-                                                   rtol=0, atol=1e-9)
+                        for actual, expected in zip(record['pivot_px'], independently_projected):
+                            self.assertTrue(math.isclose(actual, expected, rel_tol=0, abs_tol=1e-9))
                         self.assertEqual(record['cell_size'], list(framing['cell_size']))
                         self.assertEqual(record['fixture_status'], clip == 'short')
 

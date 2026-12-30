@@ -20,7 +20,7 @@ DEFAULT_MAX_PIXELS = MAX_PIVOT_PIXELS
 
 def _tokens(record):
     text = ' '.join(str(record.get(key, '')) for key in ('id', 'name', 'category')).lower()
-    return set(value for value in re.split(r'[^a-z0-9]+', text) if value)
+    return set(value for value in re.split(r'[^a-z0-9-]+', text) if value)
 
 
 def _semantic_score(parent, child):

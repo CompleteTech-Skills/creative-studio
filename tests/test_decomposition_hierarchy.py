@@ -70,6 +70,21 @@ class DecompositionHierarchyTests(unittest.TestCase):
         self.assertEqual(by_id['manual-hand']['pivot'], [18, 8])
         self.assertEqual(by_id['manual-hand']['proposed_pivot'], [18, 8])
 
+    def test_hyphenated_lower_arm_prefers_contacting_upper_arm_over_torso(self):
+        records = [component('torso', 'robot/torso'),
+                   component('upper-arm', 'robot/upper-arm'),
+                   component('lower-arm', 'robot/lower-arm')]
+        masks = {'torso': mask({(x, 8) for x in range(4, 13)}),
+                 'upper-arm': mask({(x, 9) for x in range(9, 13)}),
+                 'lower-arm': mask({(13, 8), (14, 8), (15, 8)})}
+        result = self.propose(records, masks)
+        lower_arm = next(row for row in result['components'] if row['id'] == 'lower-arm')
+        self.assertEqual(lower_arm['proposed_parent_id'], 'upper-arm')
+        self.assertFalse(lower_arm['uncertainty'])
+        self.assertTrue(any(item['kind'] == 'semantic-contact' and
+                            item['parent_id'] == 'upper-arm'
+                            for item in lower_arm['observations']))
+
     def test_manual_pivot_does_not_hide_parent_contact(self):
         records = [component('body', 'anatomy/torso'),
                    component('head', 'anatomy/head', pivot=[6, 5])]
