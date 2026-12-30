@@ -51,6 +51,10 @@ PROFILES = {
     'vp9-webm': {'container': 'webm', 'codec': 'vp9', 'encoder': 'libvpx-vp9',
                  'extension': '.webm', 'pixel_format': 'yuv420p', 'alpha': 'opaque',
                  'color': 'untagged-sdr', 'precision': 8, 'crf': 30, 'preset': 'good'},
+    'webm-av1-sdr': {'container': 'webm', 'codec': 'av1', 'encoder': 'libaom-av1',
+                     'extension': '.webm', 'pixel_format': 'yuv420p', 'alpha': 'opaque',
+                     'color': 'untagged-sdr', 'precision': 8, 'crf': 32,
+                     'bitrate': 0, 'cpu_used': 6},
 }
 VERIFY_INPUT_OPTIONS = ('-format_whitelist', 'mov,matroska,webm', '-protocol_whitelist', 'file')
 
@@ -650,6 +654,12 @@ def _advertised_names(transcript, flags):
     return names
 
 
+def _option_range(transcript, option):
+    match = re.search(r'(?m)^\s*-' + re.escape(option) +
+                      r'\s+.*?\(from\s+(-?\d+)\s+to\s+(-?\d+)\)', transcript)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
 def capabilities(*, ffmpeg=None, ffprobe=None):
     result = {'schema_version': 1, 'kind': 'silent-video-capabilities', 'platform': os.name,
               'profiles': {}, 'audio_policy': 'forbidden'}
@@ -659,16 +669,45 @@ def capabilities(*, ffmpeg=None, ffprobe=None):
                     for name, binary in [('ffmpeg', encoder), ('ffprobe', probe)]}
         lists = {flag: _run([encoder, '-hide_banner', flag], DEFAULT_LIMITS)['stdout']
                  for flag in ['-encoders', '-muxers', '-pix_fmts']}
+        try:
+            lists['-decoders'] = _run(
+                [encoder, '-hide_banner', '-decoders'], DEFAULT_LIMITS)['stdout']
+        except (ValueError, OSError) as exc:
+            # Decoder discovery gates only AV1; a missing diagnostic must not
+            # disable the established H.264 and VP9 profiles.
+            lists['-decoders'] = ''
+            lists['decoder_probe_error'] = str(exc)
+        encoder_names = _advertised_names(lists['-encoders'], r'V[A-Z.]{5}')
+        if 'libaom-av1' in encoder_names:
+            try:
+                lists['encoder:libaom-av1'] = _run(
+                    [encoder, '-hide_banner', '-h', 'encoder=libaom-av1'], DEFAULT_LIMITS)['stdout']
+            except (ValueError, OSError) as exc:
+                lists['encoder:libaom-av1'] = ''
+                lists['encoder_help_probe_error'] = str(exc)
     except (ValueError, OSError) as exc:
         result.update(status='unavailable', reason=str(exc))
         return result
     publication_supported = secure_publication_supported()
     encoders = _advertised_names(lists['-encoders'], r'V[A-Z.]{5}')
+    decoders = _advertised_names(lists['-decoders'], r'V[A-Z.]{5}')
     muxers = _advertised_names(lists['-muxers'], r'(?:D|[.])?E')
     pixels = _advertised_names(lists['-pix_fmts'], r'[I.]O[H.][P.][B.]')
     for name, profile in PROFILES.items():
         supported = (publication_supported and profile['encoder'] in encoders and
                      profile['container'] in muxers and 'yuv420p' in pixels)
+        if name == 'webm-av1-sdr':
+            help_text = lists.get('encoder:libaom-av1', '')
+            advertised_pixel_formats = re.search(
+                r'(?m)^\s*Supported pixel formats:\s*(.*?)\s*$', help_text)
+            crf_range = _option_range(help_text, 'crf')
+            cpu_used_range = _option_range(help_text, 'cpu-used')
+            supported = (supported and 'av1' in decoders and
+                         crf_range is not None and crf_range[0] <= profile['crf'] <= crf_range[1] and
+                         cpu_used_range is not None and
+                         cpu_used_range[0] <= profile['cpu_used'] <= cpu_used_range[1] and
+                         advertised_pixel_formats is not None and
+                         profile['pixel_format'] in advertised_pixel_formats.group(1).split())
         result['profiles'][name] = {**profile, 'status': 'supported' if supported else 'unsupported'}
     result.update(status='available', evidence=evidence, raw_capabilities=lists,
                   secure_publication_supported=publication_supported)
@@ -1534,8 +1573,10 @@ def _encode_pinned(request, root, destination, parent_fd, *, ffmpeg=None, ffprob
                    '-threads', '1']
         if request['profile'] == 'h264-mp4':
             command += ['-preset', profile['preset'], '-g', str(max(1, round(fps*2))), '-movflags', '+faststart']
-        else:
+        elif request['profile'] == 'vp9-webm':
             command += ['-deadline', 'good', '-b:v', '0']
+        else:
+            command += ['-b:v', str(profile['bitrate']), '-cpu-used', str(profile['cpu_used'])]
         command += [str(output)]
         if progress is not None:
             progress({'phase': 'encode', 'total_frames': len(request['source']['frames'])})
