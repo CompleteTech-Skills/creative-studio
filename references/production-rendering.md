@@ -35,9 +35,17 @@ python scripts/production.py render \
   --project examples/production-pilot/project.json \
   --shot exchange \
   --destination work/exchange --max-frames 24
+
+python scripts/production.py render \
+  --project examples/production-pilot/project.json \
+  --scene seed-exchange \
+  --destination work/seed-exchange-mastered \
+  --master-audio --target-lufs -16 --ceiling-dbfs -1
 ```
 
-The last command limits newly rendered shot frames per invocation. Repeat it to continue; omit `--max-frames` to finish. A cache hit does not consume this work allowance. Partial output is explicitly marked, and a partial shot cannot be accepted as a complete audiovisual master. Scene rendering proceeds shot by shot; interruption leaves owned shot checkpoints that the same command can resume.
+The `--master-audio` option opts into whole-program loudness normalization and sample-domain limiting. `--target-lufs` and `--ceiling-dbfs` tune that pass and require the opt-in; defaults are −16 and −1 dBFS. Mastering buffers the mixed float program up to its checked 480,000 sample-frame limit (10 seconds at 48 kHz), then processes it once, so gain does not jump at block boundaries. Loudness is an ungated K-weighted whole-program approximation, and the ceiling is sample-domain rather than true peak. Settings participate in audio reuse, so changing either setting remixes the WAV. The option is off by default and leaves existing PCM output unchanged.
+
+The shot command above limits newly rendered shot frames per invocation. Repeat it to continue; omit `--max-frames` to finish. A cache hit does not consume this work allowance. Partial output is explicitly marked, and a partial shot cannot be accepted as a complete audiovisual master. Scene rendering proceeds shot by shot; interruption leaves owned shot checkpoints that the same command can resume.
 
 The default retains separate screen-space raster layers for visibility review and OpenRaster export. `--no-layers` reduces output storage and supplies flattened frames only. Choose the default when a layered editor handoff is needed. It is safe to rerun the same destination with layers enabled; entries missing required layers are regenerated.
 
