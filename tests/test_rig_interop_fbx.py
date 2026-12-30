@@ -30,6 +30,7 @@ class FbxInteropTests(unittest.TestCase):
         export_geometry(fixture(self.root).geometry, self.template)
         self.helper = self.root / 'fake_blender.py'
         self.observed = self.root / 'snapshot.bin'
+        self.calls = []
         self.write_helper()
 
     def test_live_round_trip_uses_the_shared_blender_switch(self):
@@ -45,8 +46,7 @@ class FbxInteropTests(unittest.TestCase):
 
     def write_helper(self, *, fail=False, delay=0, vertex_count=4):
         """A subprocess stand-in for Blender that consumes the worker CLI."""
-        body = f'''#!{sys.executable}
-import json
+        body = f'''import json
 from pathlib import Path
 import shutil
 import sys
@@ -65,11 +65,23 @@ shutil.copyfile({str(self.template)!r}, output)
 report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"mesh_count": 1}}}}))
 '''
         self.helper.write_text(body, encoding='utf-8')
-        self.helper.chmod(0o755)
+
+    def run_helper(self, command, **kwargs):
+        """Run the fake worker with Python while recording the Blender invocation."""
+        self.calls.append((command, kwargs.copy()))
+        return subprocess.run([sys.executable, str(self.helper), *command[1:]], **kwargs)
 
     def test_snapshot_is_byte_exact_and_report_has_digest(self):
         output = self.root / 'converted.glb'
-        result = convert_fbx(self.source, output, blender=str(self.helper))
+        result = convert_fbx(self.source, output, blender=sys.executable, runner=self.run_helper)
+        self.assertEqual(len(self.calls), 1)
+        command, options = self.calls[0]
+        self.assertEqual(Path(command[0]).resolve(), Path(sys.executable).resolve())
+        self.assertEqual(command[1:7], ['--background', '--factory-startup', '--disable-autoexec',
+                                         '--python-exit-code', '1', '--python'])
+        self.assertEqual(Path(command[7]).name, 'interop_fbx_worker.py')
+        self.assertEqual(command[8], '--')
+        self.assertEqual(options['timeout'], 120)
         self.assertEqual(self.observed.read_bytes(), self.source_bytes)
         self.assertEqual(result['source_bytes'], len(self.source_bytes))
         self.assertEqual(result['source_sha256'], hashlib.sha256(self.source_bytes).hexdigest())
@@ -82,22 +94,24 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
     def test_input_byte_bound_is_checked_before_starting_blender(self):
         with self.assertRaises(RigError):
             convert_fbx(self.source, self.root / 'too-large.glb',
-                        blender=str(self.helper), max_input_bytes=len(self.source_bytes) - 1)
+                        blender=sys.executable, runner=self.run_helper,
+                        max_input_bytes=len(self.source_bytes) - 1)
         self.assertFalse(self.observed.exists())
 
     def test_vertex_bound_rejects_report_and_does_not_publish_output(self):
         output = self.root / 'too-many.glb'
-        with self.assertRaises(RigError):
-            convert_fbx(self.source, output, blender=str(self.helper), max_vertices=3)
+        with self.assertRaises(RigError) as caught:
+            convert_fbx(self.source, output, blender=sys.executable, runner=self.run_helper, max_vertices=3)
+        self.assertEqual(caught.exception.report['code'], 'INTEROP_VERTEX_LIMIT')
         self.assertFalse(output.exists())
 
     def test_unsafe_or_nonfresh_destinations_are_rejected(self):
         with self.assertRaises(RigError):
-            convert_fbx(self.source, self.source, blender=str(self.helper))
+            convert_fbx(self.source, self.source, blender=sys.executable, runner=self.run_helper)
         existing = self.root / 'existing.glb'
         existing.write_bytes(b'keep me')
         with self.assertRaises(RigError):
-            convert_fbx(self.source, existing, blender=str(self.helper))
+            convert_fbx(self.source, existing, blender=sys.executable, runner=self.run_helper)
         self.assertEqual(existing.read_bytes(), b'keep me')
 
     def test_symlink_input_and_output_are_rejected(self):
@@ -109,9 +123,9 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
         except (NotImplementedError, OSError) as exc:
             self.skipTest(f'symlinks unavailable: {type(exc).__name__}')
         with self.assertRaises(RigError):
-            convert_fbx(linked_input, self.root / 'symlink-input.glb', blender=str(self.helper))
+            convert_fbx(linked_input, self.root / 'symlink-input.glb', blender=sys.executable, runner=self.run_helper)
         with self.assertRaises(RigError):
-            convert_fbx(self.source, linked_output, blender=str(self.helper))
+            convert_fbx(self.source, linked_output, blender=sys.executable, runner=self.run_helper)
         self.assertFalse((self.root / 'not-created.glb').exists())
 
     def test_actual_glb_vertices_are_bounded_even_if_worker_underreports(self):
@@ -120,7 +134,7 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
         self.write_helper(vertex_count=1)
         with self.assertRaises(RigError) as caught:
             convert_fbx(self.source, self.root / 'actual-over-limit.glb',
-                        blender=str(self.helper), max_vertices=3)
+                        blender=sys.executable, runner=self.run_helper, max_vertices=3)
         self.assertIn('VERTEX', caught.exception.report['code'])
         self.assertFalse((self.root / 'actual-over-limit.glb').exists())
 
@@ -128,8 +142,9 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
         self.write_helper(delay=1)
         output = self.root / 'timeout.glb'
         with self.assertRaises(RigError) as caught:
-            convert_fbx(self.source, output, blender=str(self.helper), timeout=0.05)
+            convert_fbx(self.source, output, blender=sys.executable, runner=self.run_helper, timeout=0.05)
         self.assertIn('TIMEOUT', caught.exception.report['code'])
+        self.assertEqual(self.calls[0][1]['timeout'], 0.05)
         self.assertFalse(output.exists())
 
     def test_missing_blender_has_stable_error_code(self):
@@ -140,8 +155,9 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
     def test_failed_conversion_cleans_partial_stage_and_keeps_destination_absent(self):
         self.write_helper(fail=True)
         output = self.root / 'failed.glb'
-        with self.assertRaises(RigError):
-            convert_fbx(self.source, output, blender=str(self.helper))
+        with self.assertRaises(RigError) as caught:
+            convert_fbx(self.source, output, blender=sys.executable, runner=self.run_helper)
+        self.assertEqual(caught.exception.report['code'], 'INTEROP_CONVERSION')
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob('.failed.glb*')), [])
 
