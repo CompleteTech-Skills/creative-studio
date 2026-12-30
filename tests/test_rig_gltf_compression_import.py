@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -169,6 +170,15 @@ class QuantizationPredecodeTests(unittest.TestCase):
         doc['accessors'] = [dict(bufferView=0, componentType=5122, count=3, type='VEC3')]
         with self.assertRaises(RigError):
             self.convert(_glb(doc, binary), limits={'vertices': 2})
+
+    def test_rejects_oversized_source_before_reading_bytes(self):
+        source = self.root / 'source.glb'
+        source.write_bytes(b'oversized source')
+        output = self.root / 'decoded.glb'
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('source read exceeded its limit')):
+            with self.assertRaises(RigError) as caught:
+                predecode_quantization(source, output, limits={'source_bytes': 4})
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_SOURCE')
 
 
 if __name__ == '__main__':

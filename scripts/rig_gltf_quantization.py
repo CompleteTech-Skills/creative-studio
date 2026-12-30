@@ -83,8 +83,9 @@ def predecode_quantization(source: str | Path, destination: str | Path, limits: 
     require(source.suffix.lower() == '.glb' and destination.suffix.lower() == '.glb',
             'RIG_FORMAT', 'Expected source and destination .glb files.')
     require(source.is_file() and not source.is_symlink(), 'RIG_SOURCE', 'Model must be a regular local file.')
+    require(source.stat().st_size <= limits['source_bytes'],
+            'RIG_LIMIT_SOURCE', 'Encoded model exceeds the source byte limit.')
     source_bytes = source.read_bytes()
-    require(len(source_bytes) <= limits['source_bytes'], 'RIG_LIMIT_SOURCE', 'Encoded model exceeds the source byte limit.')
     digest = hashlib.sha256(source_bytes).hexdigest()
     json_doc, binary = _glb(source_bytes)
     require(_EXTENSION in json_doc.get('extensionsUsed', []) or _EXTENSION in json_doc.get('extensionsRequired', []),
