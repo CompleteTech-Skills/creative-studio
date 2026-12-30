@@ -41,7 +41,8 @@ class NativeBudgetTests(unittest.TestCase):
         self.owner = Path(self.temporary.name).resolve()
         self.ledger = BudgetLedger.create(self.owner / 'ledger',
             quantities(provider_calls=6, amount=12),
-            provider_limits={'imagegen': quantities(provider_calls=6, amount=12)}, currency='USD')
+            provider_limits={'imagegen': quantities(provider_calls=6, amount=12),
+                             'other-provider': quantities(provider_calls=6, amount=12)}, currency='USD')
         evidence = self.owner / 'evidence.json'
         evidence.write_text('{"fixture":true,"source":"offline accounting scenario"}')
         self.proof = [self.ledger.retain_evidence(evidence)]
@@ -632,6 +633,147 @@ class NativeBudgetTests(unittest.TestCase):
         self.bind(root)
         self.assertIn('budget_reservation_id', self.claim(root))
         self.assertEqual(len(self.ledger.snapshot()['state']['reservations']), 1)
+
+    def test_interrupted_enrollment_replay_requires_identical_complete_policy(self):
+        root = self.prepare('interrupted-policy-enrollment')
+        original_atomic = hatch.atomic
+
+        def fail_after_owner_write(path, value):
+            result = original_atomic(path, value)
+            if Path(path).name == NATIVE_OWNER_FILE:
+                raise RuntimeError('synthetic crash after owner enrollment')
+            return result
+
+        with patch.object(hatch, 'atomic', side_effect=fail_after_owner_write), self.assertRaises(RuntimeError):
+            self.bind(root)
+        self.assertNotIn('director_budget', hatch.manifest(root))
+        before = self.ledger.snapshot()
+
+        alternate_evidence = self.owner / 'alternate-evidence.json'
+        alternate_evidence.write_text('{"fixture":true,"source":"changed offline policy"}')
+        changed = (
+            {'estimate': quantities(provider_calls=2, amount=2)},
+            {'provider': 'other-provider'},
+            {'evidence': [self.ledger.retain_evidence(alternate_evidence)]},
+            {'retry_allowance': 3},
+        )
+        before = self.ledger.snapshot()
+        for override in changed:
+            with self.subTest(override=tuple(override)):
+                with self.assertRaises(RigError):
+                    self.bind(root, **override)
+                self.assertNotIn('director_budget', hatch.manifest(root))
+                self.assertEqual(self.ledger.snapshot(), before)
+                self.assertEqual(hatch.job_for(hatch.manifest(root), 'base')['attempts'], 0)
+
+        replay = self.bind(root)
+        self.assertEqual(replay['retry_allowance'], 2)
+        self.assertEqual(self.ledger.snapshot(), before)
+        self.assertEqual(hatch.job_for(hatch.manifest(root), 'base')['attempts'], 0)
+
+    def test_run_write_interruption_reopens_as_same_enrollment_without_reservation(self):
+        root = self.prepare('run-write-interruption')
+        original_save = hatch.save
+
+        def fail_after_run_write(path, data):
+            result = original_save(path, data)
+            if Path(path) == root and 'director_budget' in data:
+                raise RuntimeError('synthetic crash after run enrollment')
+            return result
+
+        with patch.object(hatch, 'save', side_effect=fail_after_run_write), self.assertRaises(RuntimeError):
+            self.bind(root)
+        self.assertIn('director_budget', hatch.manifest(root))
+        before = self.ledger.snapshot()
+        replay = self.bind(root)
+        self.assertEqual(replay, hatch.manifest(root)['director_budget'])
+        self.assertEqual(self.ledger.snapshot(), before)
+        self.assertEqual(len(before['state']['reservations']), 0)
+        self.assertEqual(hatch.job_for(hatch.manifest(root), 'base')['attempts'], 0)
+
+    def test_project_write_interruption_reopens_before_run_publication(self):
+        project = self.owner / 'project-interruption'
+        build_fixture_project(project)
+        value = hatch.read(project / 'project.json')
+        value['limits']['max_generation_calls'] = 3
+        hatch.atomic(project / 'project.json', value)
+        ledger = BudgetLedger.create(project / 'ledger',
+            quantities(provider_calls=6, amount=12),
+            provider_limits={'imagegen': quantities(provider_calls=6, amount=12)}, currency='USD')
+        proof = [ledger.retain_evidence(self.owner / 'evidence.json')]
+        root = self.prepare('project-interruption/acquisition/run')
+        options = dict(owner_root=project, provider='imagegen', estimate=quantities(provider_calls=1, amount=2),
+                       retry_allowance=2, evidence=proof)
+        original_save = workflow._save
+
+        def fail_after_project_write(directory, state):
+            result = original_save(directory, state)
+            if Path(directory) == project and 'director_budget' in state:
+                raise RuntimeError('synthetic crash after project enrollment')
+            return result
+
+        with patch.object(workflow, '_save', side_effect=fail_after_project_write), self.assertRaises(RuntimeError):
+            bind_native_budget(root, ledger.root, **options)
+        self.assertIn('director_budget', workflow._state(project))
+        self.assertNotIn('director_budget', hatch.manifest(root))
+        before = ledger.snapshot()
+        replay = bind_native_budget(root, ledger.root, **options)
+        self.assertEqual(replay, hatch.manifest(root)['director_budget'])
+        self.assertEqual(ledger.snapshot(), before)
+        self.assertEqual(len(before['state']['reservations']), 0)
+        self.assertEqual(hatch.job_for(hatch.manifest(root), 'base')['attempts'], 0)
+
+    def test_replay_preserves_prior_expenditure_and_cannot_claim_past_limit(self):
+        root = self.prepare('expenditure-before-replay')
+        original_atomic = hatch.atomic
+
+        def fail_after_owner_write(path, value):
+            result = original_atomic(path, value)
+            if Path(path).name == NATIVE_OWNER_FILE:
+                raise RuntimeError('synthetic crash after owner enrollment')
+            return result
+
+        with patch.object(hatch, 'atomic', side_effect=fail_after_owner_write), self.assertRaises(RuntimeError):
+            self.bind(root)
+        # A distinct already-enrolled run consumes all remaining capacity while
+        # the interrupted run is offline. Replaying enrollment must not erase it.
+        prior = self.claim(self.root)
+        self.fail(prior['token'], self.observe('prior-expenditure', 'failed', calls=6, amount='12'))
+        before = self.ledger.snapshot()
+        self.bind(root)
+        self.assertEqual(self.ledger.snapshot(), before)
+        with self.assertRaises(RigError):
+            self.claim(root)
+        self.assertEqual(self.ledger.snapshot(), before)
+        self.assertEqual(hatch.job_for(hatch.manifest(root), 'base')['attempts'], 0)
+
+    def test_complete_legacy_owner_enrollment_is_readable_but_not_recoverable(self):
+        root = self.prepare('legacy-enrollment')
+        original_atomic = hatch.atomic
+
+        def fail_after_owner_write(path, value):
+            result = original_atomic(path, value)
+            if Path(path).name == NATIVE_OWNER_FILE:
+                raise RuntimeError('synthetic crash after owner enrollment')
+            return result
+
+        with patch.object(hatch, 'atomic', side_effect=fail_after_owner_write), self.assertRaises(RuntimeError):
+            self.bind(root)
+        owner_path = self.owner / NATIVE_OWNER_FILE
+        owner = json.loads(owner_path.read_text())
+        run_id = hatch.manifest(root)['run_id']
+        owner['enrollments'] = [
+            ({key: value for key, value in entry.items()
+             if key in ('run_id', 'run_location_sha256', 'request_sha256')}
+             if entry['run_id'] == run_id else entry)
+            for entry in owner['enrollments']]
+        original_atomic(owner_path, owner)
+        self.assertEqual(director_budget._read_native_owner(owner_path)['enrollments'], owner['enrollments'])
+        before = self.ledger.snapshot()
+        with self.assertRaises(RigError):
+            self.bind(root)
+        self.assertEqual(self.ledger.snapshot(), before)
+        self.assertNotIn('director_budget', hatch.manifest(root))
 
     def test_command_line_report_of_lost_evidence_shows_no_local_path(self):
         (self.ledger.root / self.proof[0]['path']).unlink()

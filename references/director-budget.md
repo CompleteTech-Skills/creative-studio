@@ -198,13 +198,23 @@ PYTHONPATH=scripts python -m unittest discover -s tests -p 'test_production_work
 ### Enrollment survives an older run manifest
 
 The existing owner association retains a bounded, append-only enrollment inventory
-of run identities, canonical-location digests and original-request digests. It is
-written under the existing owner and run locks before the run policy is saved.
-It does not own tokens, reserve capacity or create another acquisition controller.
-Native claims cannot enter the legacy path when that retained owner inventory
-already identifies the run or location, including an archive captured before
-enrollment. Interrupted enrollment fails closed and can replay the same binding.
-Unrelated, never-enrolled legacy runs retain their existing restore/claim behavior.
+of run identities, canonical-location digests, original-request digests and a
+canonical digest of the entire validated enrollment configuration. The policy
+digest is published in the retained owner entry before project or run changes,
+under the existing owner and run locks. Ordinary admission and interrupted
+enrollment replay both compare the complete current configuration with that
+digest. A replay of the original binding is idempotent; changed estimates,
+provider, evidence or retry allowance cannot be admitted as the same enrollment.
+Replay does not create a claim or reservation, and it leaves prior ledger
+expenditure authoritative for subsequent admission.
+
+Readable complete enrollments written before the policy digest was added remain
+usable with their saved policy. If recovery finds an incomplete or ambiguous
+enrollment, it fails closed: it does not infer the missing policy from current
+inputs or fill in a partial owner entry. Native claims cannot enter the legacy
+path when the retained owner inventory already identifies the run or location,
+including an archive captured before enrollment. Unrelated, never-enrolled legacy
+runs retain their existing restore/claim behavior.
 
 This check depends on the current authoritative owner association and ledger being
 preserved. It is not an off-host or global rollback detector for replacement of an
