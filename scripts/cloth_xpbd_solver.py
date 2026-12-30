@@ -92,6 +92,11 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
             if not math.isfinite(area) or area <= 1e-15:
                 raise ValueError('degenerate triangle')
             area_mass[list(ids)] += area * density / 3.0
+            pattern_points = coordinates[list(ids)]
+            u, v = pattern_points[1] - pattern_points[0], pattern_points[2] - pattern_points[0]
+            pattern_area = abs(float(u[0] * v[1] - u[1] * v[0])) * 0.5
+            if not math.isfinite(pattern_area) or pattern_area <= 1e-15:
+                raise ValueError('degenerate pattern triangle')
             for i, j in ((ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])):
                 edge = tuple(sorted((i, j)))
                 delta = coordinates[j] - coordinates[i]
@@ -100,7 +105,8 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
                     raise ValueError('degenerate pattern edge')
                 direction = delta / length
                 along = float(np.dot(direction, grain))
-                compliance = warp * along * along + weft * (1.0 - along * along)
+                strip_width = 2.0 * pattern_area / length
+                compliance = (warp * along * along + weft * (1.0 - along * along)) * length / strip_width
                 previous = edge_panels.get(edge)
                 if previous is None:
                     edge_panels[edge] = [compliance, 1]
@@ -142,7 +148,7 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
     for substep in range(int(substeps)):
         previous = x.copy()
         free = inverse_mass > 0
-        x[free] += velocity[free] * h + 0.5 * h * h * gravity
+        x[free] += velocity[free] * h + h * h * gravity
         stretch_lambda = np.zeros(len(structural), dtype=np.float64)
         seam_lambda = np.zeros(len(rests), dtype=np.float64)
         elapsed = (substep + 1) * h

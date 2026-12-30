@@ -45,7 +45,7 @@ class ClothXPBDSolverTests(unittest.TestCase):
         result = solve_cloth(source, material(), pinned_vertices=anchors,
                              gravity=(0.0, -9.81, 0.0), dt=1 / 30,
                              substeps=4, iterations=24, seam_ramp_interval=0.5)
-        self.assertLess(result['max_seam_gap'], 0.8)
+        self.assertLess(result['max_seam_gap'], 0.005)
         self.assertTrue(np.array_equal(np.asarray(result['positions'])[list(anchors)], initial[list(anchors)]))
         self.assertTrue(np.isfinite(result['max_strain']))
 
@@ -67,8 +67,42 @@ class ClothXPBDSolverTests(unittest.TestCase):
             elif delta[0] <= 1e-12:
                 vertical.append(edge['compliance'])
         self.assertTrue(horizontal and vertical)
-        self.assertAlmostEqual(np.mean(horizontal), 0.001)
-        self.assertAlmostEqual(np.mean(vertical), 0.08)
+        self.assertAlmostEqual(np.mean(horizontal), 0.0005)
+        self.assertAlmostEqual(np.mean(vertical), 0.16)
+
+    def test_edge_compliance_scales_with_strip_length_over_width(self):
+        source = {
+            'positions': [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.05, 0.0)],
+            'pattern_coordinates': [(0.0, 0.0), (0.5, 0.0), (0.0, 0.05)],
+            'panels': {'narrow': {'triangles': [(0, 1, 2)], 'grain_angle_degrees': 0.0}},
+            'stitch_pairs': [],
+        }
+        result = solve_cloth(source, material(warp=0.02, weft=0.02), gravity=(0, 0, 0),
+                             substeps=1, iterations=1)
+        edge = next(item for item in result['structural_edges'] if item['vertices'] == (0, 1))
+        self.assertAlmostEqual(edge['compliance'], 0.2)
+
+    def test_free_vertex_receives_full_gravity_acceleration(self):
+        source = {'positions': [(0.0, 0.0, 0.0)], 'pattern_coordinates': [(0.0, 0.0)],
+                  'panels': {}, 'stitch_pairs': []}
+        gravity = np.array((0.0, -9.81, 0.0))
+        duration = 1.0
+        result = solve_cloth(source, material(), masses=(1.0,), gravity=gravity,
+                             dt=duration, substeps=128, iterations=1)
+        final = np.asarray(result['positions'])[0]
+        self.assertAlmostEqual(final[1], 0.5 * gravity[1] * duration ** 2, delta=0.05)
+
+    def test_nonzero_stitch_rest_length_is_preserved_during_ramp(self):
+        source = mesh_pair()
+        source['stitch_pairs'] = [(1, 4, 0.1), (2, 7, 0.1)]
+        duration = 1 / 30
+        fraction = duration / 1.0
+        result = solve_cloth(source, material(), gravity=(0, 0, 0), dt=duration,
+                             substeps=4, iterations=24, seam_ramp_interval=1.0)
+        positions = np.asarray(result['positions'])
+        target = 0.1 * (1.0 - fraction)
+        for a, b, _ in source['stitch_pairs']:
+            self.assertAlmostEqual(np.linalg.norm(positions[b] - positions[a]), target, delta=0.002)
 
     def test_repeatable_and_coincident_stitches_remain_finite(self):
         source = mesh_pair(coincident=True)
