@@ -1,4 +1,5 @@
 """Tests for bounded, single-mesh collision proxy generation."""
+import os
 import sys
 import unittest
 from collections import defaultdict
@@ -56,14 +57,12 @@ class Model3DColliderTests(unittest.TestCase):
         self.assertIn('assumption', result['inertia_approx'])
         self.assertIn('unit', result['inertia_approx']['assumption'].lower())
 
-    def test_explicit_scipy_reports_the_method_that_ran(self):
-        try:
+    if os.environ.get('HATCH_MODEL3D_SCIPY_TEST') == '1':
+        def test_explicit_scipy_reports_the_method_that_ran(self):
             import scipy.spatial  # noqa: F401
-        except ImportError:
-            self.skipTest('SciPy is not installed')
-        result = build_convex_collider(self.source(), method='scipy')
-        self.assertEqual(result['method'], 'scipy-convex-hull')
-        self.assertGreater(solid_measure_report(result['mesh'])['signed_volume_m3'], 0)
+            result = build_convex_collider(self.source(), method='scipy')
+            self.assertEqual(result['method'], 'scipy-convex-hull')
+            self.assertGreater(solid_measure_report(result['mesh'])['signed_volume_m3'], 0)
 
     def test_explicit_scipy_fails_when_optional_dependency_is_missing(self):
         with patch.dict(sys.modules, {'scipy': None, 'scipy.spatial': None}):

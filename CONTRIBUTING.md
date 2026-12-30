@@ -80,6 +80,7 @@ Some tests stay off until a switch is set to `1`:
 | --- | --- | --- |
 | `HATCH_DECOMPOSITION_BROWSER_TEST` | Component editor in Chromium; the delivery command sets it itself | |
 | `HATCH_RIG_INTEROP_TEST` | Khronos glTF Validator | |
+| `HATCH_MODEL3D_SCIPY_TEST` | Explicit SciPy convex-hull collider test in `tests/test_model3d_colliders.py` | Install `requirements-model3d-scipy-test.txt` |
 | `HATCH_RIG_BROWSER_TEST` | Three.js playback in Chromium | |
 | `HATCH_RIG_BLENDER_TEST` | Rig and scene round trips in Blender | `HATCH_BLENDER` |
 | `HATCH_CAMERA3D_BLENDER_TEST` | [Camera optics](references/camera3d-optics.md) in Blender | `HATCH_BLENDER`, `HATCH_CAMERA_TEST_SITE` |
