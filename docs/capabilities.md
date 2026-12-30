@@ -74,6 +74,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Render transparent 3D frames into a 2D run for normal extraction and review. | Works | `rig_2d_bridge.py` | [Import](../references/rig-2d-bridge.md) |
 | Validate versioned Animation3D documents and sample supported bone translation/scale and scalar morph channels at exact rational times, including declared Catmull-Rom segments. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
+| Store immutable named Animation3D clips in memory with exact version and content-digest lookup. | Works | `animation3d_clip_library` | [Clip library](../references/3d-animation-clip-library.md) |
 
 ## 3D models, scenes, materials, cameras
 
