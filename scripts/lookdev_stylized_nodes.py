@@ -1,10 +1,11 @@
-"""Offline settings and Blender 4.5 builders for tactile shader presets.
+"""Offline settings and Blender 4.5 builders for stylized shader presets.
 
 ``normalize_settings(preset, settings)`` returns a fresh JSON-compatible dict.
-Base color is linear-sRGB RGBA. Color channels, roughness and named surface
-strengths are dimensionless factors, clamped to [0, 1]; finite numbers only.
-Procedural scale is a frequency in inverse object-coordinate units and must be
-within [0.001, 1000], inclusive: invalid scales are rejected, not clamped.
+Colors are linear-sRGB channels and bounded surface factors are clamped to
+[0, 1]. Procedural scales are frequencies in inverse object-coordinate units
+and must be within [0.001, 1000], inclusive. Crystal IOR is in [1.5, 2.4], and
+crosshatch stroke angles are in [0, 180] degrees. These dimensional values are
+rejected outside their ranges rather than clamped; all numbers must be finite.
 The builders import no Blender modules until called in a Blender process.
 """
 import math
@@ -24,7 +25,16 @@ _DEFAULTS = {
         'base_color': (0.8, 0.8, 0.8, 1.0), 'roughness': 0.65,
         'scale': 8.0, 'grain': 0.35, 'clearcoat': 0.2, 'edge_wear': 0.1,
     },
+    'frosted_glass': {'absorption_color': (0.82, 0.94, 1.0), 'micro_frost_roughness': 0.22},
+    'crystal': {'ior': 1.8, 'edge_tint': (0.72, 0.88, 1.0)},
+    'metallic_foil': {'crinkle': 0.28, 'anisotropy': 0.65},
+    'halftone_dots': {'pattern_scale': 24.0, 'paper_grain': 0.18, 'edge_darkening': 0.12},
+    'crosshatch_ink': {'pattern_scale': 18.0, 'stroke_angle': 45.0, 'paper_grain': 0.16, 'edge_darkening': 0.1},
+    'watercolor_wash': {'pattern_scale': 7.0, 'paper_grain': 0.32, 'edge_darkening': 0.24},
 }
+
+_FACTOR_FIELDS = {'micro_frost_roughness', 'crinkle', 'anisotropy', 'paper_grain', 'edge_darkening'}
+_SCALE_FIELDS = {'scale', 'pattern_scale'}
 
 
 def _number(value, field):
@@ -61,11 +71,28 @@ def normalize_settings(preset, settings=None):
             if not isinstance(value, (list, tuple)) or len(value) != 4:
                 raise ValueError('base_color must be linear-sRGB RGBA')
             result[name] = [_factor(channel, name) for channel in value]
-        elif name == 'scale':
+        elif name in ('absorption_color', 'edge_tint'):
+            channels = 3
+            if not isinstance(value, (list, tuple)) or len(value) != channels:
+                raise ValueError(f'{name} must have {channels} color channels')
+            result[name] = [_factor(channel, name) for channel in value]
+        elif name in _SCALE_FIELDS:
             value = _number(value, name)
             if not 0.001 <= value <= 1000.0:
-                raise ValueError('scale must be in [0.001, 1000]')
+                raise ValueError(f'{name} must be in [0.001, 1000]')
             result[name] = value
+        elif name == 'ior':
+            value = _number(value, name)
+            if not 1.5 <= value <= 2.4:
+                raise ValueError('ior must be in [1.5, 2.4]')
+            result[name] = value
+        elif name == 'stroke_angle':
+            value = _number(value, name)
+            if not 0.0 <= value <= 180.0:
+                raise ValueError('stroke_angle must be in [0, 180] degrees')
+            result[name] = value
+        elif name in _FACTOR_FIELDS:
+            result[name] = _factor(value, name)
         else:
             result[name] = _factor(value, name)
     return result
