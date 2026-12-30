@@ -70,6 +70,13 @@ class StudioOfflineBundleTests(unittest.TestCase):
         self.assertFalse(any(path.is_file() for path in output.parent.iterdir()
                              if path != output and path.name.startswith('generated')))
 
+    def test_minified_three_import_is_embedded_and_rewritten(self):
+        output = self.root / 'modules.html'
+        self.bundle(output)
+        content = output.read_text()
+        self.assertIn('vendor/build/three.core.min.js', content)
+        self.assertNotIn('from"./three.core.min.js"', content)
+
     def test_mismatched_review_and_external_gltf_resources_are_rejected(self):
         review_path = self.viewer / 'review.json'
         original_review = review_path.read_bytes()

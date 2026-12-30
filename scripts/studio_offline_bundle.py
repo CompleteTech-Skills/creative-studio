@@ -15,7 +15,10 @@ MAX_REVIEW_BYTES = 8 * 1024 * 1024
 MAX_MODULE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_MODULE_BYTES = 32 * 1024 * 1024
 _ASSETS = Path(__file__).resolve().parents[1] / 'assets' / 'rig-viewer'
-_IMPORT = re.compile(r'(?:(?:import|export)\s+(?:[^;]*?\s+from\s*)?|import\s*)["\']([^"\']+)["\']')
+_IMPORT = re.compile(r'(?:(?:import|export)\b[^;]*?\bfrom\s*|import\s*)["\']([^"\']+)["\']')
+_UNRESOLVED_RELATIVE_IMPORT = re.compile(
+    r'\b(?:from\s*|import\s*)["\'](?:\./|\.\./)[^"\']+["\']'
+)
 
 
 def _safe_json(value: object) -> str:
@@ -150,6 +153,8 @@ def bundle_review_ui(viewer_dir: str | os.PathLike[str], destination: str | os.P
         for spec, dep_index in links:
             quoted = re.compile(r'(["\'])' + re.escape(spec) + r'\1')
             rewritten = quoted.sub(lambda match: match.group(1) + f'__HATCH_DEP_{dep_index}__' + match.group(1), rewritten)
+        if _UNRESOLVED_RELATIVE_IMPORT.search(rewritten):
+            raise ValueError(f'Viewer module has an unresolved relative import: {name}')
         module_payload.append({'name': name, 'source': rewritten})
     vendor_license = (_ASSETS / 'vendor/LICENSE').read_text(encoding='utf-8')
     glb64 = base64.b64encode(glb).decode('ascii')
