@@ -105,6 +105,15 @@ establishes structure; runtime semantic checks additionally enforce referential
 integrity, geometry measurements and payload evidence. A JSON Schema-only consumer
 must not claim to have run those semantic or filesystem checks.
 
+The separate `mesh-repair-spec` and `mesh-repair-report` v1 contracts describe a
+bounded ordered operation request and its pre/post topology metrics. They bound
+operation count, vertex/triangle budgets and voxel-grid work; grid dimensions and
+their product are checked before any geometry work. Referenced mesh paths must be
+portable and relative. Structural validation checks the reference shape, while
+full validation also checks the referenced file's byte count and SHA-256. These
+contracts do not execute repairs, infer report-to-spec semantics or register the
+schemas in the central Model3D registry.
+
 ### Coordinates, timing and annotations
 
 Reuse `rig_contracts.COORDINATES`: right-handed, +X right, +Y up, +Z character
