@@ -3,6 +3,8 @@
 The caller resolves inheritance and owns extension registration and geometry. A
 transmissive surface without volume is thin-walled; a supplied volume describes
 an explicitly thick, transmissive object in meters. No textures are resolved.
+Specular translation covers only constant strength and color factors; textures,
+maps, and other surface lobes remain outside this boundary.
 """
 from copy import deepcopy
 import math
@@ -12,7 +14,7 @@ from lookdev_contracts import _policy_checks, _surface_checks, definitions
 from rig_errors import RigError, finite_json, require
 
 
-SUPPORTED_FEATURES = frozenset({'metallic-roughness', 'ior', 'clearcoat',
+SUPPORTED_FEATURES = frozenset({'metallic-roughness', 'ior', 'specular', 'clearcoat',
                                 'transmission', 'volume', 'alpha-mask',
                                 'alpha-blend', 'double-sided'})
 
@@ -61,9 +63,7 @@ def translate_material(effective, *, mesh_to_world=None):
     require(not any(key in s for key in ('normal', 'height', 'occlusion')) and
             not s.get('displacement', {}).get('enabled'),
             'LOOKDEV_GLTF_UNSUPPORTED', 'Surface maps and displacement are unsupported.')
-    require(s.get('specular', {'strength': 1, 'color': [1, 1, 1]}) ==
-            {'strength': 1, 'color': [1, 1, 1]} and
-            not s.get('emission', {}).get('strength_watts_per_square_meter', 0) and
+    require(not s.get('emission', {}).get('strength_watts_per_square_meter', 0) and
             not s.get('subsurface', {}).get('weight', 0) and
             not s.get('sheen', {}).get('weight', 0) and
             not s.get('anisotropy', {}).get('strength', 0) and
@@ -97,6 +97,24 @@ def translate_material(effective, *, mesh_to_world=None):
     extensions = {}
     if s['ior'] != 1.5:
         extensions['KHR_materials_ior'] = {'ior': s['ior']}
+    specular = s.get('specular', {'strength': 1, 'color': [1, 1, 1]})
+    # The KHR extension defines both fields in [0, 1]. The Surface schema
+    # normally enforces this, but keep the interchange boundary explicit so
+    # this adapter never relies on a consumer clipping an out-of-range value.
+    require(type(specular.get('strength')) in (int, float) and
+            0 <= specular['strength'] <= 1 and
+            isinstance(specular.get('color'), list) and len(specular['color']) == 3 and
+            all(type(channel) in (int, float) and 0 <= channel <= 1
+                for channel in specular['color']),
+            'LOOKDEV_GLTF_UNSUPPORTED',
+            'Specular factors must fit the KHR_materials_specular ranges without clipping.')
+    specular_extension = {}
+    if specular['strength'] != 1:
+        specular_extension['specularFactor'] = specular['strength']
+    if specular['color'] != [1, 1, 1]:
+        specular_extension['specularColorFactor'] = deepcopy(specular['color'])
+    if specular_extension:
+        extensions['KHR_materials_specular'] = specular_extension
     coat = s.get('clearcoat', {})
     if coat.get('weight', 0):
         extensions['KHR_materials_clearcoat'] = {'clearcoatFactor': coat['weight'],

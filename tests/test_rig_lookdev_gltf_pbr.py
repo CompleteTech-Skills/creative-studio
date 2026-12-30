@@ -2,6 +2,7 @@
 import copy
 import pathlib
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
@@ -118,7 +119,6 @@ class GltfPbrTests(unittest.TestCase):
             {'transmission': 1, 'volume': {'thickness_meters': 0, 'attenuation_distance_meters': 1, 'attenuation_color': [1, 1, 1]}},
             {'clearcoat': {'weight': 1.1, 'roughness': 0}},
             {'sheen': {'weight': 0.5, 'color': [1, 1, 1], 'roughness': 0.5}},
-            {'specular': {'strength': 0.5, 'color': [1, 1, 1]}},
             {'emission': {'color': [1, 1, 1], 'strength_watts_per_square_meter': 1}},
             {'normal': {'texture': {}, 'strength': 1, 'orientation': 'opengl-positive-y'}},
         ):
@@ -129,6 +129,44 @@ class GltfPbrTests(unittest.TestCase):
         for item in cases:
             with self.subTest(item=item), self.assertRaises(RigError):
                 translate_material(item)
+
+    def test_real_glb_export_and_independent_pygltflib_readback(self):
+        """The translated subset survives the existing exporter as a real GLB."""
+        try:
+            from pygltflib import GLTF2
+        except ImportError:
+            self.skipTest('pygltflib is optional outside the rig test environment')
+        from rig_gltf import export_geometry, read_gltf
+        from rig_test_helpers import fixture
+
+        base = resource_material()
+        base['surface'].update(specular={'strength': 0.65, 'color': [0.2, 0.45, 0.9]},
+                               ior=1.42, clearcoat={'weight': 0.25, 'roughness': 0.3})
+        instance = dict(**common('material-instance3d', 'instance'), base_material=reference(base),
+                        overrides={}, render_policy=policy())
+        instance['dependencies'] = [instance['base_material']]
+        registry = Registry([('ceramic.json', canonical_bytes(base)),
+                             ('instance.json', canonical_bytes(instance))])
+        resolved = registry.effective_material(reference(instance))
+        translated, used = translate_material(resolved)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rig = fixture(tmp, animated=False)
+            rig.geometry.materials = [translated]
+            rig.geometry.meshes[0].material = 0
+            path = pathlib.Path(tmp) / 'specular.glb'
+            export_geometry(rig.geometry, path)
+            native = read_gltf(path).json
+            self.assertIn('KHR_materials_specular', native['extensionsUsed'])
+            self.assertEqual(native['materials'][0], translated)
+
+            independent = GLTF2().load(str(path))
+            self.assertEqual(independent.materials[0].extensions['KHR_materials_specular'], {
+                'specularFactor': 0.65, 'specularColorFactor': [0.2, 0.45, 0.9]})
+            self.assertIn('KHR_materials_ior', independent.materials[0].extensions)
+            self.assertIn('KHR_materials_clearcoat', independent.materials[0].extensions)
+            self.assertEqual(used, ['KHR_materials_clearcoat', 'KHR_materials_ior',
+                                    'KHR_materials_specular'])
 
     def test_thin_transmission_and_disabled_extensions(self):
         s = default_surface(); s['transmission'] = 1
