@@ -32,6 +32,17 @@ class FbxInteropTests(unittest.TestCase):
         self.observed = self.root / 'snapshot.bin'
         self.write_helper()
 
+    def test_live_round_trip_uses_the_shared_blender_switch(self):
+        code = ("import test_rig_interop_fbx as m; "
+                "print(getattr(m.FbxInteropLiveTests, '__unittest_skip__', False))")
+        for enabled in ('0', '1'):
+            with self.subTest(enabled=enabled):
+                env = dict(os.environ, HATCH_RIG_BLENDER_TEST=enabled)
+                env.pop('HATCH_RIG_FBX_BLENDER_TEST', None)
+                result = subprocess.run([sys.executable, '-c', code], cwd=ROOT / 'tests',
+                                        env=env, check=True, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), str(enabled != '1'))
+
     def write_helper(self, *, fail=False, delay=0, vertex_count=4):
         """A subprocess stand-in for Blender that consumes the worker CLI."""
         body = f'''#!{sys.executable}
@@ -135,8 +146,8 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
         self.assertEqual(list(self.root.glob('.failed.glb*')), [])
 
 
-@unittest.skipUnless(os.environ.get('HATCH_RIG_FBX_BLENDER_TEST') == '1',
-                     'set HATCH_RIG_FBX_BLENDER_TEST=1 to run the live Blender round trip')
+@unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1',
+                     'set HATCH_RIG_BLENDER_TEST=1 to run the live Blender round trip')
 class FbxInteropLiveTests(unittest.TestCase):
     def test_blender_round_trip_fixture(self):
         blender = os.environ.get('HATCH_BLENDER', 'blender')
