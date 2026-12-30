@@ -72,8 +72,9 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Animate with FK, spatial IK, contacts and expressions, retarget proportions and map available clips to states with explicit gaps. | Works | `rig.py animate`, `retarget`, `state-map` | [Rig workflow](../references/rig-workflow.md) |
 | Render rigs, export animated GLB and reopen Blender files. [Evidence](../examples/rig-3d/acceptance.json) covers three procedural characters with six motions each, a mechanical fixture and two retargets. Art approval is pending. | Works | `rig.py render`, `export`, `demo` | [Acceptance](../references/3d-rigging-acceptance.md) |
 | Render transparent 3D frames into a 2D run for normal extraction and review. | Works | `rig_2d_bridge.py` | [Import](../references/rig-2d-bridge.md) |
-| Validate versioned Animation3D documents and sample bone and morph channels at exact rational times. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
+| Validate versioned Animation3D documents and sample supported bone translation/scale and scalar morph channels at exact rational times, including declared Catmull-Rom segments. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
+| Store immutable named Animation3D clips in memory with exact version and content-digest lookup. | Works | `animation3d_clip_library` | [Clip library](../references/3d-animation-clip-library.md) |
 
 ## 3D models, scenes, materials, cameras
 
@@ -132,7 +133,8 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Build two procedural robots, a lab and a key as test assets. | Works | `director_assets.py` | [Assets](../references/director-assets.md) |
 | Track identity revisions, migrate bindings and compare actual geometry, materials and landmarks. | Works | `continuity_registry.py`, `continuity_inspection.py` | [Identities](../references/continuity-contracts.md), [inspection](../references/continuity-inspection.md), [checks](../references/continuity-capability-admission.md) |
 | Describe continuity events and snapshots. | Contract only | `continuity_contracts.py` | [Records](../references/continuity-contracts.md) |
-| Replay continuity across shots. | Planned | None | [Timelines](../references/continuity-temporal.md) |
+| Map exact shot frame boundaries to presentation and independently authored story time, retaining world, timeline and branch identity. | Partial | `continuity_time.py` | [Time mapping](../references/continuity-time.md) |
+| Replay continuity events across shots. | Planned | None | [Timelines](../references/continuity-temporal.md) |
 | Direct an entire 3D film from an unrestricted request. | Planned | None | [Director audit for issue #23](../references/director-baseline.md), [remaining work](../references/director-requirements-map.md) |
 | Draw manifest dependencies as Mermaid or Graphviz DOT. | Works | `studio_graph_viz.py` | [Graphs](../references/3d-foundations.md) |
 | Store finished outputs locally and restore them under size and entry limits. | Works | `studio_artifact_cache.ArtifactCache` | [Cache](../references/studio-artifact-cache.md) |

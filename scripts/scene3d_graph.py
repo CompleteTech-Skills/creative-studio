@@ -519,6 +519,62 @@ class SceneGraph:
                                                        pivot=node['transform'].get('pivot'))
         return self._commit(candidate, expected_revision=expected_revision)
 
+    def attach_to_socket(self, identifier, owner_id, socket_id, *, offset=None,
+                         keep_world=True, expected_revision=None):
+        """Attach a node to its owner's socket through a revisioned edit.
+
+        Omitting ``offset`` preserves the evaluated world pose. A supplied
+        offset deliberately aligns the existing local transform at that socket.
+        """
+        node = self._editable(identifier)
+        nodes = self._nodes()
+        require(isinstance(owner_id, str) and owner_id in nodes, 'Unknown socket owner.')
+        require(isinstance(socket_id, str) and socket_id in nodes, 'Unknown socket node.')
+        self._editable(owner_id)
+        socket = self._editable(socket_id)
+        require(socket['type'] == 'socket' and socket['parent'] == owner_id,
+                'Socket must belong to the specified owner.', 'SCENE3D_SOCKET')
+        require(identifier != owner_id and identifier != socket_id,
+                'A socket owner or socket cannot be attached to itself.', 'SCENE3D_SOCKET')
+        require(type(keep_world) is bool, 'keep_world must be a boolean.')
+        require(not node['constraints'] and 'attachment' not in node,
+                'Constrained or attached nodes must be released before socket attachment.', 'SCENE3D_DRIVEN')
+        preserve_pose = offset is None and keep_world
+        if offset is None:
+            offset = {'translation': [0, 0, 0], 'rotation': [0, 0, 0, 1], 'scale': [1, 1, 1]}
+        else:
+            finite_json(offset)
+            offset = deepcopy(offset)
+            local_matrix(offset)  # Validate before any candidate is committed.
+        previous = np.asarray(self.evaluate_base(identifier)['world_matrix'])
+        socket_world = np.asarray(self.evaluate_base(socket_id)['world_matrix'])
+        candidate = self.document()
+        target = next(n for n in candidate['nodes'] if n['id'] == identifier)
+        target['attachment'] = {'owner': owner_id, 'socket': socket_id, 'offset': offset}
+        if preserve_pose:
+            target['transform'] = transform_for_matrix(
+                _inverse(socket_world @ local_matrix(offset)) @ previous,
+                pivot=node['transform'].get('pivot'))
+        else:
+            # Reject an alignment that introduces unsupported shear/reflection.
+            transform_for_matrix(socket_world @ local_matrix(offset) @ local_matrix(target['transform']))
+        return self._commit(candidate, expected_revision=expected_revision)
+
+    def release_from_socket(self, identifier, *, expected_revision=None):
+        """Release an attached node while retaining its evaluated world pose."""
+        node = self._editable(identifier)
+        require('attachment' in node, 'Node is not attached to a socket.', 'SCENE3D_SOCKET')
+        require(not node['constraints'], 'A constrained attachment cannot be released.', 'SCENE3D_DRIVEN')
+        previous = np.asarray(self.evaluate_base(identifier)['world_matrix'])
+        parent_world = (np.eye(4) if node['parent'] is None else
+                        np.asarray(self.evaluate_base(node['parent'])['world_matrix']))
+        candidate = self.document()
+        target = next(n for n in candidate['nodes'] if n['id'] == identifier)
+        del target['attachment']
+        target['transform'] = transform_for_matrix(
+            _inverse(parent_world) @ previous, pivot=node['transform'].get('pivot'))
+        return self._commit(candidate, expected_revision=expected_revision)
+
     def reorder(self, identifier, index):
         self._editable(identifier)
         nodes = self._nodes()
