@@ -662,6 +662,11 @@ def slug(text: str) -> str:
     return value or 'character'
 
 
+def job_lock_name(root: Path) -> str:
+    """Return the sibling filename used by every writer of this root."""
+    return '.' + root.name + '.rig.lock'
+
+
 @contextmanager
 def job_lock(root: str | Path) -> Iterator[None]:
     """OS locks release on process exit; the lock inode is never replaced."""
@@ -671,7 +676,7 @@ def job_lock(root: str | Path) -> Iterator[None]:
             'Activate the parent directory capability when writing an existing rig root.')
     root = normalize_root(root)
     root.parent.mkdir(parents=True, exist_ok=True)
-    lock = root.parent / ('.' + root.name + '.rig.lock')
+    lock = root.parent / job_lock_name(root)
     require(not lock.is_symlink(), 'RIG_SYMLINK', 'Lock path cannot be a symbolic link.')
     with lock.open('a+b') as stream:
         stream.seek(0)
