@@ -40,8 +40,9 @@ def calculate_fit(nominal_mm, designation):
 
     ``nominal_mm`` must be in [1, 500]. Results include deviations and sizes
     in micrometers and millimeters. Clearance is shaft-to-hole: positive means
-    clearance; negative means interference. A zero minimum is classified as
-    transition because line contact remains possible.
+    clearance; negative means interference. A nonnegative minimum is a
+    clearance fit; a negative maximum is an interference fit. Otherwise the
+    fit is transition, including when its maximum clearance is zero.
     """
     if not _finite_number(nominal_mm) or not 1 <= nominal_mm <= 500:
         raise ValueError('nominal diameter must be finite and between 1 and 500 mm')
@@ -67,7 +68,7 @@ def calculate_fit(nominal_mm, designation):
     shaft_max_mm = nominal_mm + shaft_upper_um / 1000
     min_clearance_um = hole_lower_um - shaft_upper_um
     max_clearance_um = hole_upper_um - shaft_lower_um
-    if min_clearance_um > 0:
+    if min_clearance_um >= 0:
         classification = 'clearance'
     elif max_clearance_um < 0:
         classification = 'interference'

@@ -74,6 +74,14 @@ class ISO286FitTests(unittest.TestCase):
         self.assertEqual(fit['maximum_clearance_um'], -1)
         self.assertEqual(fit['classification'], 'interference')
 
+    def test_h6_zero_minimum_is_clearance(self):
+        for nominal in (1, 3, 6, 10, 18, 25, 30, 50, 80, 120, 180, 250, 315, 400, 500):
+            with self.subTest(nominal=nominal):
+                fit = calculate_fit(nominal, 'H7/h6')
+                self.assertEqual(fit['minimum_clearance_um'], 0)
+                self.assertGreater(fit['maximum_clearance_um'], 0)
+                self.assertEqual(fit['classification'], 'clearance')
+
     def test_standard_step_boundary_endpoint_convention(self):
         for edge, previous_step, next_step, previous_it, next_it in (
                 (3, [1, 3], [3, 6], 10, 12),
