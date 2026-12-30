@@ -47,6 +47,25 @@ class StudioCliTests(unittest.TestCase):
         self.assertIn(f'CWD:{caller}', result.stdout)
         self.assertEqual(result.stderr.strip(), 'ERR')
 
+    def test_forwarded_help_reaches_target_script_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            dispatcher = scripts / 'studio.py'
+            dispatcher.write_text(DISPATCHER.read_text(encoding='utf-8'), encoding='utf-8')
+            for command, script_name, help_flag in (
+                    ('rig', 'rig.py', '--help'), ('doctor', 'studio_doctor.py', '--help')):
+                with self.subTest(command=command):
+                    (scripts / script_name).write_text(
+                        'import sys\nprint("TARGET:" + repr(sys.argv[1:]))\n', encoding='utf-8')
+                    result = subprocess.run(
+                        [sys.executable, str(dispatcher), command, help_flag],
+                        cwd=root, capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), f"TARGET:{[help_flag]!r}")
+                    self.assertEqual(result.stderr, '')
+
     def test_doctor_json_matches_authoritative_script(self):
         command = [sys.executable, str(ROOT / 'scripts' / 'studio_doctor.py'), '--json']
         expected = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)

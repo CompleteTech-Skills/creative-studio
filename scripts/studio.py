@@ -47,6 +47,16 @@ def _parser():
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in _COMMANDS:
+        command = args[0]
+        filename = _COMMANDS[command][0]
+        script = _SCRIPTS / filename
+        if not script.is_file():
+            print(f"studio: command '{command}' is unavailable: {filename} was not found", file=sys.stderr)
+            return 127
+        completed = subprocess.run([sys.executable, str(script), *args[1:]], check=False)
+        return completed.returncode
+
     parser = _parser()
     if not args or args[0] in ('-h', '--help'):
         parser.print_help()
@@ -58,13 +68,7 @@ def main(argv=None):
         print(json.dumps(_capabilities(), indent=2, sort_keys=True))
         return 0
 
-    filename = _COMMANDS[namespace.command][0]
-    script = _SCRIPTS / filename
-    if not script.is_file():
-        print(f"studio: command '{namespace.command}' is unavailable: {filename} was not found", file=sys.stderr)
-        return 127
-    completed = subprocess.run([sys.executable, str(script), *forwarded], check=False)
-    return completed.returncode
+    parser.error(f"unexpected command: {namespace.command}")
 
 
 if __name__ == '__main__':
