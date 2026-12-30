@@ -100,7 +100,7 @@ def _write_stage(root, source, stage, records, manifest):
                 raise ValueError('source frame changed during sequence publication at index ' +
                                  str(record['index']))
             name = '%06d.png' % record['index']
-            _copy_frame(payload, name, dir_fd=frames if isinstance(frames, int) else None)
+            _write_bytes(frames, name, payload)
             actual = _read_staged(frames, name)
             if len(actual) != record['bytes'] or hashlib.sha256(actual).hexdigest() != record['sha256']:
                 raise ValueError('staged PNG verification failed at index ' + str(record['index']))
@@ -120,15 +120,6 @@ def _write_stage(root, source, stage, records, manifest):
     finally:
         if isinstance(frames, int):
             os.close(frames)
-
-
-def _copy_frame(payload, destination, *, dir_fd=None):
-    """Copy one already-validated PNG byte string into private staging."""
-    if dir_fd is None:
-        with Path(destination).open('xb') as stream:
-            stream.write(payload)
-    else:
-        _write_bytes(dir_fd, destination, payload)
 
 
 def publish_sequence(root, source, destination):

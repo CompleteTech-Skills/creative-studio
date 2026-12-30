@@ -38,6 +38,20 @@ class SilentPngSequenceTests(unittest.TestCase):
     def publish(self):
         return sequence.publish_sequence(self.root, self.source, self.destination)
 
+    def test_path_stage_writes_and_verifies_frames_inside_frames_directory(self):
+        stage = Path(self.temp.name) / 'plain-path-stage'
+        stage.mkdir()
+        records = sequence._validated_records(self.root, self.source)
+        manifest = sequence._manifest(self.source, records)
+
+        sequence._write_stage(self.root, self.source, stage, records, manifest)
+
+        self.assertEqual(sorted(path.name for path in (stage / 'frames').iterdir()),
+                         ['000000.png', '000001.png', '000002.png'])
+        for index, original in enumerate(self.bytes):
+            self.assertEqual((stage / 'frames' / f'{index:06d}.png').read_bytes(), original)
+        self.assertEqual(json.loads((stage / 'manifest.json').read_text()), manifest)
+
     def test_copies_original_bytes_and_writes_deterministic_manifest(self):
         manifest = self.publish()
         self.assertEqual(sorted(p.name for p in (self.destination / 'frames').iterdir()),
@@ -74,7 +88,7 @@ class SilentPngSequenceTests(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
     def test_partial_copy_failure_leaves_no_published_destination(self):
-        original = sequence._copy_frame
+        original = sequence._write_bytes
         calls = 0
 
         def fail_after_one(*args, **kwargs):
@@ -84,7 +98,7 @@ class SilentPngSequenceTests(unittest.TestCase):
                 raise OSError('injected copy interruption')
             return original(*args, **kwargs)
 
-        with patch.object(sequence, '_copy_frame', side_effect=fail_after_one):
+        with patch.object(sequence, '_write_bytes', side_effect=fail_after_one):
             with self.assertRaises((OSError, ValueError)):
                 self.publish()
         self.assertFalse(self.destination.exists())
@@ -93,19 +107,19 @@ class SilentPngSequenceTests(unittest.TestCase):
         self.assertTrue(all(not list(stage.iterdir()) for stage in stages))
 
     def test_reopen_rejects_swapped_frames(self):
-        original = sequence._copy_frame
+        original = sequence._write_bytes
         copied = 0
 
-        def swap(payload, destination, **kwargs):
+        def swap(directory, destination, payload):
             nonlocal copied
             copied += 1
             if copied == 1:
                 payload = self.bytes[1]
             elif copied == 2:
                 payload = self.bytes[0]
-            return original(payload, destination, **kwargs)
+            return original(directory, destination, payload)
 
-        with patch.object(sequence, '_copy_frame', side_effect=swap):
+        with patch.object(sequence, '_write_bytes', side_effect=swap):
             with self.assertRaisesRegex(ValueError, 'staged PNG verification failed'):
                 self.publish()
         self.assertFalse(self.destination.exists())
