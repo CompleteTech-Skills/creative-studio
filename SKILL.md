@@ -127,7 +127,7 @@ Read [3D foundations](references/3d-foundations.md) before writing versioned 3D 
 - **Materials** — Validate [PBR presets](references/pbr-material-presets.md) with `python scripts/pbr_library_contracts.py validate --file FILE`. See [procedural textures](references/lookdev-procedural-textures.md).
 - [Plant contracts](references/botany-contracts.md) — `python scripts/botany.py validate --file FILE`.
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).
-- [Stereo rigs and 360 panoramas](references/camera3d-stereo-contracts.md) — `python scripts/camera3d_stereo.py validate --file FILE`.
+- [Stereo/360 contracts](references/camera3d-stereo-contracts.md).
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - [Studio gaffer rigs](references/lookdev-gaffer.md) size and power lights from world bounds.
 - [Generate HDR environments](references/lookdev-hdri.md).
