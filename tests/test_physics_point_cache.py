@@ -1,5 +1,6 @@
 """Tests for the deliberately narrow, fixed-topology USDA cache."""
 from ctypes import c_float
+from fractions import Fraction
 import hashlib
 import math
 from pathlib import Path
@@ -10,6 +11,121 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from physics_point_cache import encode_cache, decode_cache, frame_hash
+
+
+TIMED_CACHE = b'''#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1
+    timeCodesPerSecond = 37.5
+)
+
+def Mesh "Cache"
+{
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    uniform token subdivisionScheme = "none"
+    point3f[] points.timeSamples = {
+        9.375: [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+        28.125: [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.5)],
+    }
+}
+'''
+RATE_LINE = b'    timeCodesPerSecond = 37.5\n'
+LEGACY_CACHE = TIMED_CACHE.replace(RATE_LINE, b'')
+
+
+class PointCacheTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.triangles = [(0, 1, 2)]
+        self.samples = [
+            (9.375, [(0, 0, 0), (1, 0, 0), (0, 1, 0)]),
+            (28.125, [(0, 0, 0), (1, 0, 0), (0, 1, 0.5)]),
+        ]
+        self.identities = {
+            9.375: hashlib.sha256(b'(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)').hexdigest(),
+            28.125: hashlib.sha256(b'(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.5)').hexdigest(),
+        }
+
+    def test_authored_rate_preserves_deformation_playback_seconds(self):
+        self.assertEqual(encode_cache(self.triangles, self.samples, time_codes_per_second=37.5),
+                         TIMED_CACHE)
+        text = TIMED_CACHE.decode('ascii')
+        rate, = re.findall(r'^    timeCodesPerSecond = (\S+)$', text, re.M)
+        labels = re.findall(r'^        (\S+): \[', text, re.M)
+        self.assertEqual([Fraction(label) / Fraction(rate) for label in labels],
+                         [Fraction(1, 4), Fraction(3, 4)])
+        self.assertEqual(decode_cache(TIMED_CACHE, self.triangles, self.identities,
+                                      expected_time_codes_per_second=37.5),
+                         (self.triangles, self.samples))
+
+    def test_legacy_bytes_and_explicit_default_rate(self):
+        self.assertEqual(encode_cache(self.triangles, self.samples), LEGACY_CACHE)
+        self.assertEqual(decode_cache(LEGACY_CACHE, self.triangles, self.identities),
+                         (self.triangles, self.samples))
+        explicit_default = TIMED_CACHE.replace(RATE_LINE, b'    timeCodesPerSecond = 24.0\n')
+        self.assertEqual(encode_cache(self.triangles, self.samples, time_codes_per_second=24),
+                         explicit_default)
+        self.assertEqual(decode_cache(explicit_default, self.triangles, self.identities),
+                         (self.triangles, self.samples))
+
+    def test_rate_mismatch_rejected(self):
+        with self.assertRaises(ValueError):
+            decode_cache(TIMED_CACHE, self.triangles, self.identities)
+        explicit_default = TIMED_CACHE.replace(RATE_LINE, b'    timeCodesPerSecond = 24.0\n')
+        for data, expected in ((LEGACY_CACHE, 37.5), (explicit_default, 37.5),
+                               (TIMED_CACHE, math.nextafter(37.5, math.inf))):
+            with self.subTest(data=data, expected=expected), self.assertRaises(ValueError):
+                decode_cache(data, self.triangles, self.identities,
+                             expected_time_codes_per_second=expected)
+
+    def test_invalid_requested_rates_rejected(self):
+        for rate in (False, True, '37.5', 0, -0.0, -37.5, float('nan'), float('inf'),
+                     -float('inf'), 2**53 + 1, 10**400):
+            with self.subTest(writer_rate=rate), self.assertRaises(ValueError):
+                encode_cache(self.triangles, self.samples, time_codes_per_second=rate)
+            with self.subTest(expected_rate=rate), self.assertRaises(ValueError):
+                decode_cache(TIMED_CACHE, self.triangles, self.identities,
+                             expected_time_codes_per_second=rate)
+        with self.assertRaises(ValueError):
+            decode_cache(LEGACY_CACHE, self.triangles, self.identities,
+                         expected_time_codes_per_second=None)
+
+    def test_canonical_scientific_rate_and_exact_integer_rate(self):
+        for rate, token in ((5e-324, b'5e-324'), (2**53 + 2, b'9007199254740994.0')):
+            with self.subTest(rate=rate):
+                expected = TIMED_CACHE.replace(RATE_LINE, b'    timeCodesPerSecond = ' + token + b'\n')
+                self.assertEqual(encode_cache(self.triangles, self.samples, time_codes_per_second=rate),
+                                 expected)
+                self.assertEqual(decode_cache(expected, self.triangles, self.identities,
+                                              expected_time_codes_per_second=rate),
+                                 (self.triangles, self.samples))
+
+    def test_malformed_rate_metadata_rejected(self):
+        for token, expected in ((b'37.50', 37.5), (b'3.75e1', 37.5), (b'"37.5"', 37.5),
+                                (b'37.5 # extra', 37.5), (b'nan', 37.5), (b'inf', 37.5),
+                                (b'1e+999', 37.5), (b'0.0', 37.5), (b'-37.5', 37.5),
+                                (b'9007199254740993.0', 2**53), (b'24', 24.0)):
+            data = TIMED_CACHE.replace(RATE_LINE, b'    timeCodesPerSecond = ' + token + b'\n')
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                decode_cache(data, self.triangles, self.identities,
+                             expected_time_codes_per_second=expected)
+
+    def test_duplicate_rate_metadata_rejected(self):
+        for second_rate in (RATE_LINE, b'    timeCodesPerSecond = 24.0\n'):
+            data = TIMED_CACHE.replace(RATE_LINE, RATE_LINE + second_rate)
+            with self.subTest(second_rate=second_rate), self.assertRaises(ValueError):
+                decode_cache(data, self.triangles, self.identities,
+                             expected_time_codes_per_second=37.5)
+
+    def test_timed_cache_verifies_original_ordered_point_hashes(self):
+        for time, points in self.samples:
+            self.assertEqual(frame_hash(points), self.identities[time])
+        reordered = TIMED_CACHE.replace(b'(1.0, 0.0, 0.0), (0.0, 1.0, 0.5)',
+                                       b'(0.0, 1.0, 0.5), (1.0, 0.0, 0.0)')
+        with self.assertRaisesRegex(ValueError, 'Frame identity mismatch'):
+            decode_cache(reordered, self.triangles, self.identities,
+                         expected_time_codes_per_second=37.5)
 
 
 class PointCacheTests(unittest.TestCase):

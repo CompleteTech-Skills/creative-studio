@@ -13,9 +13,10 @@ from pathlib import Path
 import tempfile
 
 from rig_errors import RigError
+from vector_rig2d_bind import _world_matrices
 from vector_rig2d_contracts import LIMITS, RIG, validate_contract
-from vector_svg import (IDENTITY, LIMITS as SVG_LIMITS, Layer, Paint, Shape, Stroke,
-                        Subpath, SvgDocument, _multiply, rasterize)
+from vector_svg import (LIMITS as SVG_LIMITS, Layer, Paint, Shape, Stroke,
+                        Subpath, SvgDocument, rasterize)
 
 MAX_TOTAL_PIXELS = LIMITS['pixels']
 
@@ -25,19 +26,7 @@ def _fail(message):
 
 
 def _document(rig, width, height):
-    bones = {bone['id']: bone for bone in rig['bones']}
-    matrices = {}
-    for bone in rig['bones']:
-        chain, current = [], bone['id']
-        while current is not None and current not in matrices:
-            chain.append(current)
-            current = bones[current]['parent']
-        matrix = matrices[current] if current is not None else IDENTITY
-        for name in reversed(chain):
-            matrix = _multiply(matrix, bones[name]['matrix'])
-            if not all(math.isfinite(x) and abs(x) <= 1e12 for x in matrix):
-                _fail('The combined bone transform is too large.')
-            matrices[name] = matrix
+    matrices = _world_matrices(rig['bones'], {}, fail=_fail)
 
     layers = []
     for path in rig['paths']:

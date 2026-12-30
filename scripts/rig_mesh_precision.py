@@ -1,6 +1,7 @@
 """Precision checks for indexed triangle geometry."""
 import math
 from fractions import Fraction
+from itertools import groupby
 
 import numpy as np
 
@@ -13,15 +14,18 @@ def exact_coordinates(points):
     return [[Fraction(*x.as_integer_ratio()) for x in row] for row in points]
 
 
-def exact_cross(points):
+def exact_cross(points, offsets=None):
     p = exact_coordinates(points)
+    if offsets is not None:
+        p = [[x + dx for x, dx in zip(row, step)]
+             for row, step in zip(p, exact_coordinates(offsets))]
     a = [p[1][i] - p[0][i] for i in range(3)]
     b = [p[2][i] - p[0][i] for i in range(3)]
     return [a[i] * b[j] - a[j] * b[i] for i, j in ((1, 2), (2, 0), (0, 1))]
 
 
-def face_vectors(positions, triangles, *, with_errors=False):
-    """Return scaled crosses, log scales, and optionally their rounding error."""
+def face_vectors(positions, triangles, *, with_errors=False, offsets=None):
+    """Return scaled crosses and log scales for positions plus optional vertex offsets."""
     p = positions[triangles]
     wide = p.astype(np.longdouble)
     eps = np.finfo(wide.dtype).eps
@@ -29,6 +33,17 @@ def face_vectors(positions, triangles, *, with_errors=False):
     with np.errstate(over='ignore', invalid='ignore', divide='ignore', under='ignore'):
         a, b = wide[:, 1] - wide[:, 0], wide[:, 2] - wide[:, 0]
         sa, sb = np.max(np.abs(a), axis=1), np.max(np.abs(b), axis=1)
+        if offsets is not None:
+            # Small morphs can vanish if added to distant world positions.
+            # Form the two edge differences separately and account for
+            # cancellation when a morph shortens either edge.
+            delta = offsets[triangles].astype(np.longdouble)
+            a += delta[:, 1] - delta[:, 0]
+            b += delta[:, 2] - delta[:, 0]
+            base_a, base_b = sa, sb
+            sa, sb = np.max(np.abs(a), axis=1), np.max(np.abs(b), axis=1)
+            amplification = np.maximum(1, np.maximum(base_a / sa, base_b / sb))
+            eps = eps * amplification
         a /= np.where(sa, sa, 1)[:, None]
         b /= np.where(sb, sb, 1)[:, None]
         cross = np.cross(a, b)
@@ -44,10 +59,13 @@ def face_vectors(positions, triangles, *, with_errors=False):
                 1 + np.abs(log_a) + np.abs(log_b) + np.abs(log_cross)), dtype=np.float64)
         cross /= np.where(magnitude, magnitude, 1)[:, None]
     uncertain = ~np.isfinite(logs) | (magnitude <= eps * 64)
-    if positions.dtype.kind in 'iu':
+    if offsets is not None:
+        # Recover edges that lost more than five digits in the sum.
+        uncertain |= amplification > 1e5
+    if positions.dtype.kind in 'iu' or (offsets is not None and offsets.dtype.kind in 'iu'):
         uncertain[:] = True
     for face in np.flatnonzero(uncertain):
-        exact = exact_cross(p[face])
+        exact = exact_cross(p[face], None if offsets is None else offsets[triangles[face]])
         scale = max(map(abs, exact))
         if scale:
             ratio = Fraction(scale)
@@ -62,6 +80,67 @@ def face_vectors(positions, triangles, *, with_errors=False):
                 errors[face] = 0
     vectors = np.asarray(cross, dtype=np.float64)
     return (vectors, logs, errors) if with_errors else (vectors, logs)
+
+
+def weighted_normal_sums(positions, triangles, face_data, *, offsets=None, groups=None,
+                         count=None, contacts=None):
+    """Return scaled area sums per vertex, or per smooth fan given groups and count.
+
+    Pass face_vectors(..., with_errors=True) for the same positions and offsets.
+    Exactly cancelling sums stay zero so callers can handle undefined normals.
+    """
+    cross, logs, face_error = face_data
+    if groups is None:
+        groups, count = triangles, len(positions)
+    maximum = np.full(count, -np.inf)
+    for i in range(3):
+        np.maximum.at(maximum, groups[:, i], logs)
+    normals = np.zeros((count, 3), dtype=np.float64)
+    total_weight = np.zeros(count, dtype=np.float64)
+    total_error = np.zeros(count, dtype=np.float64)
+    incident_count = np.zeros(count, dtype=np.intp)
+    valid = np.isfinite(logs)
+    eps = np.finfo(np.float64).eps
+    with np.errstate(under='ignore'):
+        for i in range(3):
+            vertices = groups[valid, i]
+            log_weight = logs[valid] - maximum[vertices]
+            weight = np.exp(log_weight)
+            np.add.at(normals, vertices, cross[valid] * weight[:, None])
+            np.add.at(total_weight, vertices, weight)
+            np.add.at(total_error, vertices, (face_error[valid] + eps * np.abs(log_weight)) * weight)
+            np.add.at(incident_count, vertices, 1)
+    # Recompute a direction when accumulated face and summation errors could
+    # change it appreciably. The exact sum recovers underflowed weights.
+    # Crease fans use a tighter angular bound than ordinary shading.
+    tolerance = 1e-7 if contacts is None else 5e-9
+    scale = np.max(np.abs(normals), axis=1)
+    rounding = eps * (incident_count + 4) * total_weight
+    with np.errstate(under='ignore'):
+        uncertain = (total_weight > 0) & (scale * tolerance <= total_error + rounding)
+    if contacts is not None:
+        # Equal directions at vertex-only contacts must compare identically
+        # even when the fans have different areas and accumulation orders.
+        uncertain[contacts] = True
+    if uncertain.any():
+        faces, corners = np.nonzero(valid[:, None] & uncertain[groups])
+        vertices = groups[faces, corners]
+        # Keep only one vertex's exact sum in memory. Each face is visited at
+        # most three times, once per uncertain corner.
+        order = np.argsort(vertices, kind='stable')
+        for vertex, group in groupby(order, key=vertices.__getitem__):
+            exact = [0, 0, 0]
+            for incidence in group:
+                face = triangles[faces[incidence]]
+                step = None if offsets is None else offsets[face]
+                cross_exact = exact_cross(positions[face], step)
+                exact = [a + b for a, b in zip(exact, cross_exact)]
+            magnitude = max(map(abs, exact))
+            if magnitude:
+                normals[vertex] = [float(Fraction(x) / Fraction(magnitude)) for x in exact]
+            else:
+                normals[vertex] = 0
+    return normals
 
 
 def preserves_face_winding(source_positions, source_triangles, target_positions, target_triangles,

@@ -520,13 +520,8 @@ def validate_handoff(destination):
             "application_integration": "not-performed", "handoff_sha256": file_hash(destination/"handoff.json")}
 
 
-class _KritaCleanupError(Exception):
-    def __init__(self, error_number):
-        self.error_number = error_number
-
-
 @contextmanager
-def _krita_temporary_directory():
+def _krita_temporary_directory(reasons):
     temporary = tempfile.TemporaryDirectory(prefix="hatch-krita-")
     try:
         yield temporary.name
@@ -534,7 +529,49 @@ def _krita_temporary_directory():
         try:
             temporary.cleanup()
         except OSError as exc:
-            raise _KritaCleanupError(exc.errno) from None
+            reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
+            reasons.append("Krita temporary cleanup failed: " + reason)
+
+
+def _detach_krita_error(exc):
+    # Formatting a retained exception also includes chained errors and notes.
+    exc.__traceback__ = None
+    exc.__cause__ = None
+    exc.__context__ = None
+    if hasattr(exc, "__notes__"):
+        del exc.__notes__
+
+
+def _run_krita(command, environment, timeout):
+    try:
+        return subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
+        exc.filename = None
+        exc.filename2 = None
+        exc.strerror = reason
+        exc.args = (exc.errno, reason)
+        _detach_krita_error(exc)
+        message = "Krita invocation failed: " + reason
+    except subprocess.TimeoutExpired as exc:
+        exc.cmd = ["krita"]
+        exc.args = (exc.cmd, exc.timeout)
+        exc.output = exc.stderr = None
+        _detach_krita_error(exc)
+        message = "Krita invocation timed out."
+    except (UnicodeDecodeError, UnicodeEncodeError) as exc:
+        # Codec errors retain the full output stream or argument, including paths.
+        if isinstance(exc, UnicodeDecodeError):
+            exc.object = b""
+            message = "Krita invocation failed: could not decode process output."
+        else:
+            exc.object = ""
+            message = "Krita invocation failed: could not encode process arguments."
+        exc.start = exc.end = 0
+        exc.reason = "invalid character"
+        exc.args = (exc.encoding, exc.object, exc.start, exc.end, exc.reason)
+        _detach_krita_error(exc)
+    raise ValueError(message) from None
 
 
 def exercise_krita(destination, *, executable=None, timeout=60):
@@ -561,21 +598,19 @@ def exercise_krita(destination, *, executable=None, timeout=60):
     evidence.mkdir(exist_ok=True)
     source = safe_path(destination, manifest["drawings"][0]["path"])
     commands = []
+    reasons = []
     stage = "temporary setup"
     try:
-        with _krita_temporary_directory() as temporary:
+        with _krita_temporary_directory(reasons) as temporary:
             environment = dict(os.environ)
             environment.update({"QT_QPA_PLATFORM": "offscreen", "XDG_CONFIG_HOME": temporary+"/config",
                                 "XDG_CACHE_HOME": temporary+"/cache", "XDG_DATA_HOME": temporary+"/data"})
-            stage = "invocation"
-            version = subprocess.run([str(executable), "--version"], env=environment, capture_output=True,
-                                     text=True, timeout=timeout)
+            version = _run_krita([str(executable), "--version"], environment, timeout)
             report["version"] = (version.stdout+version.stderr).strip()[:1000]
             for suffix in ("png", "ora"):
                 output = output_paths[suffix]
                 command = [str(executable), str(source), "--export", "--export-filename", str(output)]
-                stage = "invocation"
-                run = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
+                run = _run_krita(command, environment, timeout)
                 commands.append({"arguments": ["krita", source.name, "--export", "--export-filename", output.name],
                                  "returncode": run.returncode, "diagnostics": (run.stdout+run.stderr)[-4000:]})
                 stage = "output verification"
@@ -597,19 +632,22 @@ def exercise_krita(destination, *, executable=None, timeout=60):
             stage = "output verification"
             layers_preserved = restored_info["layer_count"] == original_info["layer_count"]
             report.update(application_integration="verified" if same_size and maximum <= 1 and restored_delta <= 1 and layers_preserved else "failed",
-                          commands=commands, maximum_png_channel_difference=maximum,
+                          maximum_png_channel_difference=maximum,
                           maximum_ora_channel_difference=restored_delta, layers_preserved=layers_preserved)
-    except _KritaCleanupError as exc:
-        reason = os.strerror(exc.error_number) if isinstance(exc.error_number, int) else "system error"
-        report.update(application_integration="failed", commands=commands, reason="Krita temporary cleanup failed: " + reason)
     except OSError as exc:
         reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
         if stage == "PNG verification" and exc.errno is None:
             reason = "unreadable PNG output"
-        report.update(application_integration="failed", commands=commands, reason="Krita " + stage + " failed: " + reason)
-    except subprocess.TimeoutExpired:
-        report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
+        reasons.insert(0, "Krita " + stage + " failed: " + reason)
     except ValueError as exc:
-        report.update(application_integration="failed", commands=commands, reason=str(exc))
+        reasons.insert(0, str(exc))
+    if reasons:
+        report.update(application_integration="failed", reason=" ".join(reasons))
+    report["commands"] = commands
+    if report["application_integration"] == "failed":
+        # Even earlier successful commands may have printed local paths.
+        report.pop("version", None)
+        for command in commands:
+            command["diagnostics"] = ""
     atomic_json(report_path, report)
     return report
