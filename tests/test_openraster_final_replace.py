@@ -68,8 +68,9 @@ class OpenRasterFinalReplaceTests(unittest.TestCase):
                         self.assertEqual(archive.read("mimetype"), b"image/openraster")
                         self.assertEqual(archive.read("data/layer0000.png"), layer_file.read_bytes())
                         self.assertEqual(archive.read("mergedimage.png"), frame_file.read_bytes())
-                        with Image.open(archive.open("mergedimage.png")) as merged:
-                            self.assertEqual(merged.convert("RGBA").tobytes(), layer_pixels)
+                        with archive.open("mergedimage.png") as member:
+                            with Image.open(member) as merged:
+                                self.assertEqual(merged.convert("RGBA").tobytes(), layer_pixels)
                     raise host_error
                 return original_replace(path, target)
 
@@ -99,10 +100,12 @@ class OpenRasterFinalReplaceTests(unittest.TestCase):
             receipt = export_openraster(render, 0, destination)
             self.assertTrue(receipt["roundtrip"]["pixel_exact"])
             with zipfile.ZipFile(destination) as archive:
-                with Image.open(archive.open("mergedimage.png")) as merged:
-                    self.assertEqual(merged.convert("RGBA").tobytes(), layer_pixels)
-                with Image.open(archive.open("data/layer0000.png")) as layer:
-                    self.assertEqual(layer.convert("RGBA").tobytes(), layer_pixels)
+                with archive.open("mergedimage.png") as member:
+                    with Image.open(member) as merged:
+                        self.assertEqual(merged.convert("RGBA").tobytes(), layer_pixels)
+                with archive.open("data/layer0000.png") as member:
+                    with Image.open(member) as layer:
+                        self.assertEqual(layer.convert("RGBA").tobytes(), layer_pixels)
             expected_image.close()
 
 
