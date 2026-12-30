@@ -54,6 +54,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Recolor, hide, move or reorder layers and keep inferred areas separate. Hidden-area reconstruction needs opt-in and an external handoff. | Works | `decomposition_layers.py`, `decomposition_assisted.py` | [Reconstruction](../references/character-decomposition.md) |
 | Check `decomposition.json`, `identity.json`, deterministic comparisons, coverage and overlap. Measure semantic labels against independent evidence. | Works | `hatch.py decompose-validate`, `decomposition_quality.py` | [Quality protocol](../references/decomposition-quality-protocol.md) |
 | Export and reload portable layers and prepare a forward run. The creature fixture imports the base and leaves animation pending. | Works | `hatch.py decompose-prepare`, `python examples/decomposition/build_fixture.py --case creature --output-dir DIR` | [Reuse](../references/character-decomposition.md#export-reload-and-forward-reuse), [integration](../references/decomposition-integration-validation.md) |
+| Export a decomposition and optional production clips as Spine-compatible 2D skeleton JSON, part images and a loss report. | Works | `export_spine_json.py` | [Export and loss report](../references/character-decomposition.md#export-to-spine-compatible-json) |
 
 ## Casts and scenes
 

@@ -54,6 +54,7 @@ def build():
     from style_registry import catalog_schema
     from botany_contracts import schemas as botany_schemas
     from decomposition_spec import schemas as decomposition_schemas
+    from spine_contracts import schemas as spine_schemas
     from decomposition_foreground import RECEIPT as foreground_receipt
     from rig_contracts import schemas as rig_schemas
     from model3d_contracts import schemas as model3d_schemas
@@ -79,6 +80,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in botany_schemas().items()},
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
             **{ROOT / 'profiles' / name: value for name, value in decomposition_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in spine_schemas().items()},
             ROOT / 'profiles/decomposition-foreground.schema.json': {
                 '$schema': 'https://json-schema.org/draft/2020-12/schema',
                 **foreground_receipt,

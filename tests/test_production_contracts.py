@@ -45,6 +45,18 @@ class ProductionContractTests(unittest.TestCase):
     def validate_shot(self):
         return validate_shot(self.shot, self.bundle['characters'], self.bundle['clips'], self.bundle['props'], True)
 
+    def test_explicit_manifest_retains_parsed_digest_and_diagnostic_mode(self):
+        manifest = self.root / 'project.json'
+        manifest.write_bytes(manifest.read_bytes() + b'\n')
+        cast = self.root / self.bundle['project']['cast']['path']
+        cast.write_bytes(cast.read_bytes() + b'\n')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch') as caught:
+            load_project(manifest, manifest_only=True)
+        self.assertNotIn(self.root.name, str(caught.exception))
+        bundle = load_project(manifest, manifest_only=True, verify_hashes=False)
+        self.assertEqual(bundle['project_sha256'], file_sha(manifest))
+        self.assertEqual([item['path'] for item in bundle['stale']], [cast.name])
+
     def test_schema_documents_match_the_runtime_contract_and_validate_the_fixture(self):
         import jsonschema
         root = Path(__file__).resolve().parents[1]
