@@ -58,7 +58,9 @@ class StudioParamPreviewTests(unittest.TestCase):
             geometry = decode(preview, directory)
         measured = analyze_geometry(geometry)
         np.testing.assert_allclose(measured['dimensions_m'], [0.01, 0.03, 0.02], atol=1e-7)
-        self.assertEqual(preview['dimensions'], measured['dimensions_m'])
+        self.assertEqual(preview['unit'], 'mm')
+        self.assertEqual(preview['dimensions_m'], measured['dimensions_m'])
+        self.assertNotIn('dimensions', preview)
         self.assertEqual(preview['triangles'], geometry.triangle_count)
         self.assertEqual(preview['triangles'], 12)
         # The box has a closed, consistently wound two-manifold surface.
@@ -71,12 +73,12 @@ class StudioParamPreviewTests(unittest.TestCase):
         after = build_preview(source, unit='mm', overrides={'width': 40})
 
         self.assertEqual(source, original)
-        self.assertNotEqual(before['dimensions'], after['dimensions'])
+        self.assertNotEqual(before['dimensions_m'], after['dimensions_m'])
         with tempfile.TemporaryDirectory() as directory:
             geometry = decode(after, directory)
         measured = analyze_geometry(geometry)
         np.testing.assert_allclose(measured['dimensions_m'], [0.04, 0.03, 0.02], atol=1e-7)
-        np.testing.assert_allclose(after['dimensions'], measured['dimensions_m'], atol=1e-7)
+        np.testing.assert_allclose(after['dimensions_m'], measured['dimensions_m'], atol=1e-7)
         self.assertEqual(after['triangles'], geometry.triangle_count)
 
     def test_rejects_missing_or_unsupported_units_and_out_of_bounds_override(self):

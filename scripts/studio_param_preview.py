@@ -27,12 +27,14 @@ def _resolved(value, parameters):
 
 
 def build_preview(recipe, *, unit=None, overrides=None):
-    """Return a bounded GLB preview with dimensions and topology measurements.
+    """Return a bounded GLB preview with metre dimensions and topology measurements.
 
     ``unit`` is required host input and must be ``m``, ``cm``, ``mm``, ``in``
-    or ``ft``. Each call validates the recipe and overrides through the
-    authoritative validator before resolving dimension references. The recipe
-    is not modified. Output geometry is explicitly identified as tessellated.
+    or ``ft``. ``dimensions_m`` always reports measured GLB dimensions in
+    metres, regardless of the host unit. Each call validates the recipe and
+    overrides through the authoritative validator before resolving dimension
+    references. The recipe is not modified. Output geometry is explicitly
+    identified as tessellated.
     """
     require(isinstance(unit, str) and unit in _UNIT_TO_METERS,
             'STUDIO_PREVIEW_UNIT', 'An explicit supported host unit is required.', stage='studio-preview')
@@ -78,7 +80,7 @@ def build_preview(recipe, *, unit=None, overrides=None):
         'overrides': deepcopy(overrides),
         'unit': unit,
         'glb': payload,
-        'dimensions': dimensions,
+        'dimensions_m': dimensions,
         'triangles': topology['triangles'],
         'manifold': manifold,
         'topology': {
