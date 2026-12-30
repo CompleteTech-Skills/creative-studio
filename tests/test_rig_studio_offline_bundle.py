@@ -54,6 +54,17 @@ class StudioOfflineBundleTests(unittest.TestCase):
         with self.assertRaises((ValueError, FileNotFoundError, OSError)):
             self.bundle(self.root / 'missing.html')
 
+    def test_modified_viewer_html_is_rejected(self):
+        index_path = self.viewer / 'index.html'
+        trusted = index_path.read_bytes()
+        for modified in (trusted.replace(b'</body>', b'<script>window.pwned=true</script></body>'),
+                         b'<html><body>missing closing body'):
+            with self.subTest(modified=modified[:40]):
+                index_path.write_bytes(modified)
+                with self.assertRaisesRegex(ValueError, 'Viewer HTML does not match the trusted checkout\\.'):
+                    self.bundle(self.root / 'untrusted.html')
+        index_path.write_bytes(trusted)
+
     def test_excessive_payload_is_rejected_before_publication(self):
         # One over the documented limit, without allocating an oversized fixture.
         from studio_offline_bundle import MAX_GLB_BYTES

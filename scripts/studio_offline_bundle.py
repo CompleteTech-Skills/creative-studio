@@ -113,6 +113,8 @@ def bundle_review_ui(viewer_dir: str | os.PathLike[str], destination: str | os.P
         raise ValueError('Viewer JavaScript does not match the trusted checkout.')
     if (viewer / 'viewer.css').read_bytes() != (_ASSETS / 'viewer.css').read_bytes():
         raise ValueError('Viewer styles do not match the trusted checkout.')
+    if (viewer / 'index.html').read_bytes() != (_ASSETS / 'index.html').read_bytes():
+        raise ValueError('Viewer HTML does not match the trusted checkout.')
     glb = (viewer / 'character.glb').read_bytes()
     if len(glb) > MAX_GLB_BYTES:
         raise ValueError('character.glb exceeds the size limit.')
@@ -161,7 +163,7 @@ def bundle_review_ui(viewer_dir: str | os.PathLike[str], destination: str | os.P
     html = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>Hatch · 3D Rig Review</title><style>' + css + '</style></head>'
-            '<body>' + (viewer / 'index.html').read_text(encoding='utf-8').split('<body>', 1)[1].split('</body>', 1)[0]
+            '<body>' + (_ASSETS / 'index.html').read_text(encoding='utf-8').split('<body>', 1)[1].split('</body>', 1)[0]
             .replace('<link rel="stylesheet" href="viewer.css">', '')
             .replace('<script type="importmap">{"imports":{"three":"./vendor/build/three.module.min.js"}}</script>', '')
             .replace('<script type="module" src="viewer.js"></script>', '') +
