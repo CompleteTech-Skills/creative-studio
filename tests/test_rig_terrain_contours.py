@@ -1,4 +1,6 @@
 import math
+import json
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -6,7 +8,36 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from scene3d_terrain import Heightfield
-from terrain_contours import extract_contours, render_svg
+from terrain_contours import extract_contours, render_svg, export_polyline_json, export_glb_lines
+
+
+def decode_glb_lines(payload):
+    """Decode GLB POSITION views independently of the exporter implementation."""
+    magic, version, total = struct.unpack_from('<4sII', payload)
+    if magic != b'glTF' or version != 2 or total != len(payload):
+        raise AssertionError('invalid GLB header')
+    json_size, json_type = struct.unpack_from('<I4s', payload, 12)
+    if json_type != b'JSON':
+        raise AssertionError('missing GLB JSON chunk')
+    document = json.loads(payload[20:20 + json_size].decode('utf-8').rstrip(' \0'))
+    bin_header = 20 + json_size
+    bin_size, bin_type = struct.unpack_from('<I4s', payload, bin_header)
+    if bin_type != b'BIN\0' or bin_header + 8 + bin_size != len(payload):
+        raise AssertionError('invalid GLB BIN chunk')
+    binary = payload[bin_header + 8:]
+    decoded = []
+    for mesh in document['meshes']:
+        for primitive in mesh['primitives']:
+            if primitive.get('mode') != 3:
+                raise AssertionError('contour primitive is not LINE_STRIP')
+            accessor = document['accessors'][primitive['attributes']['POSITION']]
+            view = document['bufferViews'][accessor['bufferView']]
+            if accessor['componentType'] != 5126 or accessor['type'] != 'VEC3':
+                raise AssertionError('POSITION is not float VEC3')
+            offset = view.get('byteOffset', 0) + accessor.get('byteOffset', 0)
+            values = struct.unpack_from('<' + 'f' * accessor['count'] * 3, binary, offset)
+            decoded.append([list(values[i:i + 3]) for i in range(0, len(values), 3)])
+    return document, decoded
 
 
 class TerrainContoursTest(unittest.TestCase):
@@ -245,6 +276,96 @@ class TerrainContoursTest(unittest.TestCase):
             extract_contours(terrain, .5, major_every=0)
         with self.assertRaises(ValueError):
             extract_contours(terrain, .5, max_segments=1)
+
+    def test_contour_json_and_glb_match_on_non_square_terrain(self):
+        n, width, depth = 41, 16, 8
+        heights = [[2 - math.hypot((x - 20) * width / (n - 1),
+                                   (z - 20) * depth / (n - 1)) * .5
+                    for x in range(n)] for z in range(n)]
+        terrain = Heightfield(width=width, depth=depth, resolution=n,
+                              elevation=10, heights=heights)
+        contours = extract_contours(terrain, 1, major_every=2)
+        json_text = export_polyline_json(contours)
+        self.assertEqual(json_text, export_polyline_json(contours))
+        records = json.loads(json_text)['contours']
+        self.assertEqual([(r['level'], r['major']) for r in records],
+                         [(c['level'], c['major']) for c in contours])
+        self.assertEqual([r['points'] for r in records], [c['points'] for c in contours])
+        by_level = {level: [c for c in contours if c['level'] == level]
+                    for level in (-1, 0, 1)}
+        self.assertEqual([len(by_level[level]) for level in (-1, 0, 1)], [2, 1, 1])
+        for level, lines in by_level.items():
+            radius = (2 - level) / .5
+            for line in lines:
+                if level >= 0:
+                    self.assertEqual(line['points'][0], line['points'][-1])
+                else:
+                    self.assertNotEqual(line['points'][0], line['points'][-1])
+                    for x, _, z in (line['points'][0], line['points'][-1]):
+                        self.assertTrue(abs(x) == width / 2 or abs(z) == depth / 2)
+                for x, y, z in line['points']:
+                    self.assertEqual(y, level)
+                    self.assertLessEqual(abs(math.hypot(x, z) - radius), .21)
+        glb = export_glb_lines(contours)
+        self.assertEqual(glb, export_glb_lines(contours))
+        gltf, decoded = decode_glb_lines(glb)
+        self.assertEqual(len(decoded), len(contours))
+        self.assertEqual(len(gltf['accessors']), len(contours))
+        primitives = gltf['meshes'][0]['primitives']
+        for actual, record, primitive in zip(decoded, records, primitives):
+            self.assertEqual(primitive['extras'],
+                             {'level': record['level'], 'major': record['major']})
+            self.assertEqual(len(actual), len(record['points']))
+            for got, expected in zip(actual, record['points']):
+                for value, coordinate in zip(got, expected):
+                    self.assertAlmostEqual(value, coordinate, places=5)
+
+    def test_multiple_disconnected_closed_rings_remain_separate(self):
+        n, width, depth = 33, 16, 8
+        heights = []
+        for z in range(n):
+            row = []
+            world_z = z * depth / (n - 1) - depth / 2
+            for x in range(n):
+                world_x = x * width / (n - 1) - width / 2
+                peaks = [3 - .8 * math.hypot(world_x - center, world_z)
+                         for center in (-4, 4)]
+                row.append(max(-2, *peaks))
+            heights.append(row)
+        terrain = Heightfield(width=width, depth=depth, resolution=n,
+                              elevation=4, heights=heights)
+        rings = [line for line in extract_contours(terrain, 1)
+                 if line['level'] == 0]
+        self.assertEqual(len(rings), 2)
+        for line in rings:
+            self.assertEqual(line['points'][0], line['points'][-1])
+        self.assertLess(max(point[0] for point in rings[0]['points']),
+                        min(point[0] for point in rings[1]['points']))
+        records = json.loads(export_polyline_json(rings))['contours']
+        self.assertEqual([record['points'] for record in records],
+                         [line['points'] for line in rings])
+        gltf, decoded = decode_glb_lines(export_glb_lines(rings))
+        self.assertEqual(len(gltf['meshes'][0]['primitives']), 2)
+        self.assertEqual(len(decoded), 2)
+
+    def test_contour_exports_empty_and_reject_nonfinite_data(self):
+        terrain = Heightfield(width=8, depth=4, resolution=5, elevation=2,
+                              heights=[[0] * 5 for _ in range(5)])
+        self.assertEqual(extract_contours(terrain, 1), [])
+        self.assertEqual(export_polyline_json([]), export_polyline_json([]))
+        glb = export_glb_lines([])
+        self.assertEqual(glb, export_glb_lines([]))
+        header = struct.unpack_from('<4sII', glb)
+        self.assertEqual(header, (b'glTF', 2, len(glb)))
+        bad = [{'level': 0, 'major': False, 'points': [[0, float('nan'), 0], [1, 0, 0]]}]
+        with self.assertRaises(ValueError):
+            export_polyline_json(bad)
+        with self.assertRaises(ValueError):
+            export_glb_lines(bad)
+        too_large = [{'level': 0, 'major': False,
+                      'points': [[0, 0, 0], [3.5e38, 0, 0]]}]
+        with self.assertRaisesRegex(ValueError, 'float32'):
+            export_glb_lines(too_large)
 
 
 if __name__ == '__main__':
