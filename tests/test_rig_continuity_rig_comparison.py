@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 from continuity_contracts import digest
-from continuity_inspection import compare_assets
+from continuity_inspection import _rig_compatibility, compare_assets
 from rig_jobs import save_rig
 from rig_skinning import generate_skin_weights
 from rig_test_helpers import fixture
@@ -119,6 +119,30 @@ class ContinuityRigComparisonTests(unittest.TestCase):
         self.assertEqual(evidence['skeleton_status'], 'compatible')
         self.assertEqual(evidence['bind_status'], 'unverified')
         self.assertEqual(result['right']['inspection']['skins'], {})
+
+    def test_swapped_skin_to_mesh_bindings_are_incompatible(self):
+        skeleton = dict(root='root', bones=[
+            dict(id='root', parent=None, evidence='source-root', role_sha256='role-root', rest={}),
+            dict(id='arm', parent='root', evidence='source-arm', role_sha256='role-arm', rest={}),
+            dict(id='leg', parent='root', evidence='source-leg', role_sha256='role-leg', rest={}),
+        ])
+        meshes = [
+            dict(id='mesh-a', geometry_sha256='geometry-a'),
+            dict(id='mesh-b', geometry_sha256='geometry-b'),
+        ]
+        def skin(joint):
+            return dict(joints=[joint], inverse_bind_matrices=[[
+                [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+            ]], inverse_bind_space='saved native rest space')
+
+        left = dict(skeleton=skeleton, meshes=meshes,
+                    skins={'mesh-a': skin('root'), 'mesh-b': skin('arm')})
+        right = dict(skeleton=skeleton, meshes=meshes,
+                     skins={'mesh-a': skin('arm'), 'mesh-b': skin('root')})
+        evidence = _rig_compatibility(left, right, 'left-hash', 'right-hash')
+        self.assertEqual(evidence['skeleton_status'], 'compatible')
+        self.assertEqual(evidence['bind_status'], 'incompatible')
+        self.assertEqual(evidence['status'], 'incompatible')
 
 
 if __name__ == '__main__':

@@ -832,20 +832,26 @@ def _rig_compatibility(left, right, left_hash, right_hash):
         else:
             lm, rm = paired_maps
 
-            def skin_records(skins, mapping):
+            def skin_records(skins, meshes, mapping):
                 records = []
-                for skin in skins.values():
+                mesh_geometry = {mesh.get('id'): mesh.get('geometry_sha256')
+                                 for mesh in meshes if isinstance(mesh, dict)}
+                for mesh_id, skin in skins.items():
                     joints = skin.get('joints')
                     matrices = skin.get('inverse_bind_matrices')
+                    geometry = mesh_geometry.get(mesh_id)
                     if not isinstance(joints, list) or not isinstance(matrices, list):
+                        return None
+                    if not isinstance(geometry, str):
                         return None
                     paired = [key_for_parent(mapping, joint) for joint in joints]
                     if any(key is None for key in paired) or len(paired) != len(matrices):
                         return None
-                    records.append((tuple(paired), matrices))
-                return sorted(records, key=lambda item: repr(item[0]))
+                    records.append((geometry, tuple(paired), matrices))
+                return sorted(records, key=lambda item: (item[0], repr(item[1])))
 
-            left_records, right_records = skin_records(left_skins, lm), skin_records(right_skins, rm)
+            left_records = skin_records(left_skins, left.get('meshes') or [], lm)
+            right_records = skin_records(right_skins, right.get('meshes') or [], rm)
             if left_records is None or right_records is None:
                 add('joint_order_evidence_missing', 'Joint order or inverse bind matrix evidence cannot be paired.', 'unverified')
             elif len(left_records) != len(right_records):
