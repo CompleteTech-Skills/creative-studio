@@ -336,3 +336,137 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
     sheet_area = Fraction(width) * Fraction(height) * len(sheets)
     return {'placements': placements, 'sheets_used': len(sheets),
             'material_utilization_pct': float(total_area / sheet_area * 100) if sheets else 0.0}
+
+
+def _point_in_ring(point, ring):
+    """Return strict interior membership for a point in a simple ring."""
+    inside = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        if _orientation((x1, y1), (x2, y2), point) == 0 and _between((x1, y1), (x2, y2), point):
+            return False
+        if (y1 > point[1]) != (y2 > point[1]):
+            side = _orientation((x1, y1), (x2, y2), point)
+            if (y2 > y1 and side > 0) or (y2 < y1 and side < 0):
+                inside = not inside
+    return inside
+
+
+def _rings_disjoint(a, b):
+    return not any(_segments_intersect(p, q, r, s)
+                   for p, q in zip(a, a[1:]+a[:1])
+                   for r, s in zip(b, b[1:]+b[:1]))
+
+
+def _offset_ring(ring, distance):
+    """Offset a CCW ring by a signed distance (positive is outward).
+
+    At corners whose miter exceeds four offset radii, use a bevel to avoid
+    long spikes. Collinear runs share a shifted point.
+    """
+    if distance == 0:
+        return list(ring)
+    shifted = []
+    for a, b in zip(ring, ring[1:] + ring[:1]):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        length = math.hypot(dx, dy)
+        nx, ny = distance * dy / length, -distance * dx / length
+        shifted.append(((a[0]+nx, a[1]+ny), (dx, dy)))
+
+    result = []
+    limit = 4 * abs(distance)
+    for i, (vertex_x, vertex_y) in enumerate(ring):
+        pa, pd = shifted[i-1]
+        ca, cd = shifted[i]
+        det = pd[0]*cd[1] - pd[1]*cd[0]
+        if det == 0:
+            result.append(((pa[0] + ca[0]) / 2, (pa[1] + ca[1]) / 2))
+            continue
+        t = ((ca[0]-pa[0])*cd[1] - (ca[1]-pa[1])*cd[0]) / det
+        corner = (pa[0] + t*pd[0], pa[1] + t*pd[1])
+        if math.dist(corner, (vertex_x, vertex_y)) <= limit:
+            result.append(corner)
+        else:
+            result.extend((pa, ca))
+    return result
+
+
+def _validated_nominal_ring(points, ident, label):
+    try:
+        return _prepare(points)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f'part {ident}: invalid {label}: {exc}') from exc
+
+
+def nest_kerf(parts, sheet_width, sheet_height, kerf, rotations=(0,), margin=0):
+    """Nest nominal millimetre contours after compensating for cutter kerf.
+
+    Each part has ``id``, ``outer`` (the nominal outer ring), and optional
+    ``holes`` (a list of nominal interior rings). Outer cut centerlines move
+    outward and hole centerlines inward by half the nonnegative kerf. Holes
+    receive the exact same rotation and translation as their outer ring and
+    are returned in each placement's ``holes`` field. Use :func:`nest` for
+    polygons that have already been compensated.
+    """
+    try:
+        kerf = _geometry_float(kerf)
+        raw_parts = list(parts)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('invalid kerf or parts') from exc
+    if not math.isfinite(kerf) or kerf < 0:
+        raise ValueError('kerf must be finite and nonnegative')
+
+    prepared, hole_map = [], {}
+    for part in raw_parts:
+        try:
+            ident = part['id']
+            if not isinstance(ident, str) or not ident:
+                raise ValueError('part IDs must be nonempty strings')
+            outer = _validated_nominal_ring(part['outer'], ident, 'outer ring')
+            holes = [_validated_nominal_ring(ring, ident, f'hole {index}')
+                     for index, ring in enumerate(part.get('holes', []))]
+            for index, hole in enumerate(holes):
+                if not _rings_disjoint(outer, hole) or not all(_point_in_ring(p, outer) for p in hole):
+                    raise ValueError(f'part {ident}: hole {index} is not strictly contained in the outer ring')
+                for prior_index, prior in enumerate(holes[:index]):
+                    if (not _rings_disjoint(prior, hole) or _point_in_ring(hole[0], prior) or
+                            _point_in_ring(prior[0], hole)):
+                        raise ValueError(f'part {ident}: holes {prior_index} and {index} overlap or touch')
+
+            half = kerf / 2
+            try:
+                raw_outer = _offset_ring(outer, half)
+                raw_holes = [_offset_ring(hole, -half) for hole in holes]
+                # `_prepare` normalizes winding. Check it first so an offset
+                # that has passed through a narrow feature cannot reappear as
+                # a plausible ring with its interior reversed.
+                if _area(raw_outer) <= 0 or any(_area(ring) <= 0 for ring in raw_holes):
+                    raise ValueError('offset collapsed or reversed ring winding')
+                cut_outer = _prepare(raw_outer)
+                cut_holes = [_prepare(ring) for ring in raw_holes]
+                if half and _area(cut_outer) <= _area(outer):
+                    raise ValueError('outer offset collapsed or changed topology')
+                if half and any(_area(cut) >= _area(source)
+                                for cut, source in zip(cut_holes, holes)):
+                    raise ValueError('hole offset collapsed or changed topology')
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f'part {ident}: kerf offset collapsed or self-intersected: {exc}') from exc
+            for index, hole in enumerate(cut_holes):
+                if (not _rings_disjoint(cut_outer, hole) or
+                        not all(_point_in_ring(p, cut_outer) for p in hole)):
+                    raise ValueError(f'part {ident}: compensated hole {index} collapsed or changed topology')
+                for other_index, other in enumerate(cut_holes[:index]):
+                    if (not _rings_disjoint(other, hole) or _point_in_ring(hole[0], other) or
+                            _point_in_ring(other[0], hole)):
+                        raise ValueError(f'part {ident}: compensated holes {other_index} and {index} changed topology')
+            prepared.append({'id': ident, 'polygon': cut_outer})
+            hole_map[ident] = cut_holes
+        except (KeyError, TypeError) as exc:
+            raise ValueError('part must contain id and outer') from exc
+
+    result = nest(prepared, sheet_width, sheet_height, rotations=rotations, margin=margin)
+    for placement in result['placements']:
+        c, s = _rotation(placement['rotation'])
+        dx, dy = placement['translation']
+        placement['holes'] = [[(x*c-y*s+dx, x*s+y*c+dy) for x, y in ring]
+                              for ring in hole_map[placement['id']]]
+    return result
