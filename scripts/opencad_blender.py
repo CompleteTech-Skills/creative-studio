@@ -59,6 +59,8 @@ def build_part_plan(prepared: PreparedParts, *, crease_angle_deg: float = 35) ->
         require(not degenerate, 'OPENCAD_BLENDER_DEGENERATE',
                 f'Degenerate face geometry in prepared part {mesh.id}.',
                 asset=mesh.id, observed=degenerate)
+        # face_vectors scales by the largest component, not Euclidean length.
+        normals[valid] /= np.linalg.norm(normals[valid], axis=1)[:, None]
 
         # Edge incidence uses vertex indices, never coordinates. Coincident
         # vertices in separate parts therefore cannot create a shared edge.

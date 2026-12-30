@@ -1,4 +1,5 @@
 import copy
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -32,12 +33,25 @@ class PartPlanTests(unittest.TestCase):
         right = build_part_plan(prepared(TessellatedPart(
             'corner', positions, [(0, 1, 2), (1, 0, 3)])))
         self.assertEqual(right['objects'][0]['sharp_edges'], [[0, 1]])
-        import math
         y = -math.tan(math.radians(70))
         shallow = build_part_plan(prepared(TessellatedPart(
             'bevel', [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, y, 1)],
             [(0, 1, 2), (1, 0, 3)])))
         self.assertEqual(shallow['objects'][0]['sharp_edges'], [])
+
+    def test_tilted_faces_on_both_sides_of_threshold(self):
+        # Both face normals have multiple nonzero components, so their
+        # max-component-scaled vectors are not Euclidean unit vectors.
+        for angle, expected in ((34, []), (36, [[0, 1]]), (60, [[0, 1]])):
+            with self.subTest(angle=angle):
+                first = math.radians(45)
+                second = math.radians(45 + angle)
+                positions = [(0, 0, 0), (1, 0, 0),
+                             (0, math.cos(first), math.sin(first)),
+                             (0, -math.cos(second), -math.sin(second))]
+                result = build_part_plan(prepared(TessellatedPart(
+                    'tilted', positions, [(0, 1, 2), (1, 0, 3)])))
+                self.assertEqual(result['objects'][0]['sharp_edges'], expected)
 
     def test_invalid_angles_and_mismatched_records_are_rejected(self):
         value = prepared(TessellatedPart('part', [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)]))
