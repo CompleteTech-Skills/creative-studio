@@ -139,7 +139,7 @@ def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
     import physics_rigid
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
-    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','slab_faces','slab_detour','can_reach_slab_side',
+    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','INITIAL_SEPARATION_SPEED','slab_faces','slab_detour','can_reach_slab_side',
            'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','initial_overlaps',
            'energy_gain','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
@@ -185,6 +185,10 @@ class TrajectoryCheckTests(unittest.TestCase):
 
     def overlaps(self,bodies):
         return self.worker['initial_overlaps'](bodies)
+
+    def overlap_ids(self,bodies):
+        dynamic={body['id'] for body in bodies if body['mode']=='dynamic'}
+        return {identifier for pair in self.overlaps(bodies) for identifier in pair if identifier in dynamic}
 
     def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1,
                            half_extents=None):
@@ -290,11 +294,49 @@ class TrajectoryCheckTests(unittest.TestCase):
                 paths=dict(pushed=[(0,start,0),(0,end,0)])
                 self.assertIsNone(self.check([pushed,floor],paths,**options))
                 bodies=[pushed,touching,floor]
-                self.assertEqual(self.overlaps(bodies),{'pushed'})
+                pairs=self.overlaps(bodies)
+                self.assertEqual(self.overlap_ids(bodies),{'pushed'})
+                self.assertEqual(len(pairs),1)
+                self.assertEqual(next(iter(pairs)),frozenset({'pushed','floor'}))
+                self.assertGreater(next(iter(pairs.values())),0)
                 paths['touching']=[(1,radius,0),(1,end,0)]
                 failure=self.trajectory_failure(bodies,paths,**options)
                 self.assertIsNotNone(failure)
                 self.assertEqual(failure.body_ids,['touching'])
+
+    def test_synthetic_issue_rises_still_fail_with_admitted_floor_penetration(self):
+        # Synthetic trajectories model the two reported excess rises. The
+        # floor/body depths are measured by the worker's native float32 SAT.
+        for depth in (0., .0005, .001):
+            for rise in (.362, .278):
+                with self.subTest(depth=depth,rise=rise):
+                    floor=self.body('floor','static',(4,.2,4),(0,-.1,0))
+                    crate=self.body('crate','dynamic',(1,1,1),(0,.5-depth,0))
+                    start=crate['transform']['translation']
+                    path=[tuple(start), (0,start[1]+rise,0), (0,start[1]+rise,0)]
+                    failure=self.trajectory_failure([crate,floor],{'crate':path},fps=24,step=240)
+                    self.assertIsNotNone(failure)
+                    self.assertEqual(failure.body_ids,['crate'])
+                    self.assertEqual(self.worker['LAST_VALID_FRAME'],0)
+
+    def test_synthetic_separation_of_admitted_stacks_passes_at_all_rates(self):
+        # Each adjacent pair, including the floor contact, starts at the
+        # admitted depth for 1 m boxes at this rate (0.25/fps). Separation speeds accumulate up the stack:
+        # layer n moves at n * 0.05 m/s to model pushes passed upward through it.
+        for count in range(2,9):
+            for fps in (24,60,120,240):
+                with self.subTest(boxes=count,fps=fps):
+                    depth=.25/fps
+                    floor=self.body('floor','static',(4,.2,4),(0,-.1,0))
+                    boxes=[self.body('box%d'%i,'dynamic',(1.,)*3,
+                                     (0,.5-depth+i*(1.-depth),0)) for i in range(count)]
+                    paths={}
+                    duration=3
+                    for i,box in enumerate(boxes):
+                        y=box['transform']['translation'][1]
+                        paths[box['id']]=[(0,y+.05*i*k/fps,0) for k in range(duration)]
+                    self.assertIsNone(self.trajectory_failure(boxes+[floor],paths,
+                        fps=fps,step=fps,gravity=(0,-9.81,0)))
 
     def test_float32_contact_tolerance_scales_with_position_and_size(self):
         # At -100 m the float32 spacing between these centers is just under .1 m.
@@ -305,7 +347,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                     fixed=self.body('fixed','static',f32(size),(x,0,0))
                     for depth,expected in [(0,set()),(.001,{'moving'})]:
                         moving=self.body('moving','dynamic',shape,(f32(x+size+.05-depth),0,0))
-                        self.assertEqual(self.overlaps([fixed,moving]),expected)
+                        self.assertEqual(self.overlap_ids([fixed,moving]),expected)
 
     def test_sideways_offset_preserves_shallow_initial_overlap(self):
         for x in (0,10000):
@@ -316,7 +358,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                     floor=self.body('floor','static',(10,.2,10),(x,-.1,0))
                     sphere=self.body('fixed','static',.5,(x,-.5,0))
                     for fixed in (floor,sphere):
-                        self.assertEqual(self.overlaps([fixed,moving]),{'moving'})
+                        self.assertEqual(self.overlap_ids([fixed,moving]),{'moving'})
                     self.assertIsNone(self.check([moving,floor],dict(moving=path),gravity=(0,-.01,0)))
 
     def test_long_tangential_extent_does_not_hide_overlap(self):
@@ -324,7 +366,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         floor=self.body('floor','static',(.2,200,4),(0,-.1,0),rotation=(0,0,1,1))
         for shape in (.5,(1,1,1)):
             moving=self.body('moving','dynamic',shape,(0,f32(.49999),0))
-            self.assertEqual(self.overlaps([moving,floor]),{'moving'})
+            self.assertEqual(self.overlap_ids([moving,floor]),{'moving'})
 
     def test_samples_on_slab_faces_keep_the_crossing(self):
         for heights,last,gravity in [([.875,.375,0,-.125,-.3],3,0),
@@ -704,15 +746,15 @@ class TrajectoryCheckTests(unittest.TestCase):
                 with self.subTest(mode=mode,x=x):
                     other=self.body('other',mode,.25,(x,0,0))
                     expected=({'ball','other'} if mode=='dynamic' else {'ball'}) if x<.5 else set()
-                    self.assertEqual(self.overlaps([origin,other]),expected)
+                    self.assertEqual(self.overlap_ids([origin,other]),expected)
         quarter_turn=(0,0,math.sin(math.pi/8),math.cos(math.pi/8))
         beam=self.body('beam','dynamic',(4,.2,.2),(0,0,0),rotation=quarter_turn)
         for shape in (.25,(.5,.25,.25)):
             for point,expected in [((1,1,0),{'beam'}),((1,0,0),set())]:
                 with self.subTest(shape=shape,point=point):
                     other=self.body('other','static',shape,point)
-                    self.assertEqual(self.overlaps([beam,other]),expected)
-                    self.assertEqual(self.overlaps([other,beam]),expected)
+                    self.assertEqual(self.overlap_ids([beam,other]),expected)
+                    self.assertEqual(self.overlap_ids([other,beam]),expected)
 
     def test_skew_boxes_can_have_separation_only_on_an_edge_cross_product(self):
         # The long axes are X and (Y+Z), with separation along (Z-Y).
@@ -723,7 +765,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         for gap,expected in [(.20,{'beam'}),(.35,set())]:
             with self.subTest(gap=gap):
                 skew=self.body('skew','static',(4,.2,.2),(0,-gap*half,gap*half),rotation=rotation)
-                self.assertEqual(self.overlaps([beam,skew]),expected)
+                self.assertEqual(self.overlap_ids([beam,skew]),expected)
 
     def test_energy_is_counted_per_group_of_bodies_that_can_touch(self):
         floor=self.body('floor','static',(40,.2,40),(0,-.1,0));count=len(self.BOUNCE_1)

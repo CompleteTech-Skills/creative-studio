@@ -22,6 +22,7 @@ PROTOCOL = 1
 LAST_VALID_FRAME = None
 # Energy a gravity-only world may gain, as a share of the energy it released.
 ENERGY_GAIN_LIMIT = .03
+INITIAL_SEPARATION_SPEED = .05  # m/s per pair, weighted by participating mass
 BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
                 (0., 1., 0., 0.), (0., 0., 0., 1.)))
 
@@ -442,15 +443,15 @@ def static_box_crossing(bodies, half_extents, tracks, travel):
 
 
 def initial_overlaps(bodies):
-    """Find admitted penetrations that could supply separation energy."""
-    overlapping = set()
+    """Return native float32 penetration depths for admitted dynamic contacts."""
+    depths = {}
     for left, right in combinations(bodies, 2):
-        dynamic = [body['id'] for body in (left, right) if body['mode'] == 'dynamic']
-        if not dynamic:
+        if left['mode'] != 'dynamic' and right['mode'] != 'dynamic':
             continue
-        if overlap(left, right, float32_contact=True) > 0:
-            overlapping.update(dynamic)
-    return overlapping
+        depth = overlap(left, right, float32_contact=True)
+        if depth > 0:
+            depths[frozenset((left['id'], right['id']))] = depth
+    return depths
 
 
 def energy_gain(world, tracks, dt, periods, overlapping):
@@ -481,10 +482,43 @@ def energy_gain(world, tracks, dt, periods, overlapping):
 
     found = None
     for start, stop, members in periods:
-        if overlapping.intersection(members) or (found and start >= found[0]):
+        if found and start >= found[0]:
             continue
         total = sum(mass[name] for name in members)
         weights = [(tracks[name], mass[name]/total) for name in members]
+        # Each admitted initial pair can supply at most m_eff * |g| * depth
+        # joules while it separates. For two dynamic bodies m_eff is their
+        # reduced mass; against a static body it is the dynamic mass. Divide
+        # by group mass to express the allowance in J/kg. Summing unique
+        # native pairs accounts for correction work accumulating up a stack.
+        # Filtering to dynamic members means a later group merge inherits
+        # only its own pair work, with no duplicate or unrelated allowance.
+        member_ids = set(members)
+        separation_work = 0.
+        contact_pairs = []
+        up = tuple(-component/pull for component in gravity)
+        for pair, depth in overlapping.items():
+            dynamic_pair = [name for name in pair if name in mass]
+            if not dynamic_pair or not set(dynamic_pair).issubset(member_ids):
+                continue
+            pair_mass = sum(mass[name] for name in dynamic_pair)
+            if len(dynamic_pair) == 1:
+                effective_mass = mass[dynamic_pair[0]]
+            else:
+                left_mass, right_mass = (mass[name] for name in dynamic_pair)
+                effective_mass = left_mass*right_mass/(left_mass+right_mass)
+            separation_work += effective_mass*pull*depth
+            # Order distinct contacts from the bottom of the stack upward.
+            # Each successive correction can add another ~0.05 m/s, so the
+            # speed allowance grows with stack height, not just pair count.
+            midpoint = [sum(tracks[name][0][axis] for name in pair)/len(pair)
+                        for axis in range(3)]
+            height = sum(component*coordinate for component, coordinate in zip(up, midpoint))
+            contact_pairs.append((height, pair_mass))
+        separation_speed_energy = sum(
+            .5*(pair_mass/total)*(rank*INITIAL_SEPARATION_SPEED)**2
+            for rank, (_, pair_mass) in enumerate(sorted(contact_pairs), 1))
+        separation_energy = separation_work/total+separation_speed_energy
         # The merged group inherits its members' drop history from rest.
         # Only judge intervals during which this group could share energy.
         potential = [-sum(share*sum(g*(a-b) for g, a, b in zip(gravity, track[k], track[0]))
@@ -509,10 +543,10 @@ def energy_gain(world, tracks, dt, periods, overlapping):
             # The deepest drop is within half an interval of a sampled pose.
             # Solve release <= sampled_release + g*dt/2 * speed_bound for
             # sqrt(2*release) to allow for a drop hidden between samples.
-            speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding)
-            speed = speed_offset+math.sqrt(speed_offset**2+2*(sampled_release+half_gravity_interval*speed_padding))
+            speed_padding = step_allowance/speed_scale+math.sqrt(2*(rounding+separation_energy))
+            speed = speed_offset+math.sqrt(speed_offset**2+2*(sampled_release+separation_energy+half_gravity_interval*speed_padding))
             released = speed**2/2
-            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+rounding
+            tolerance = ENERGY_GAIN_LIMIT*released+separation_energy+step_allowance*speed+rounding
             if energy > tolerance:
                 if found is None or k < found[0]:
                     found = (k, f'Bodies gained at least {energy:.3g} J/kg in a world with gravity only',
