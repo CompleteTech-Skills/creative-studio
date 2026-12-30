@@ -135,6 +135,18 @@ class PackMeasurements(unittest.TestCase):
         self.assertEqual(clean['frame_diff_variance'], unused['frame_diff_variance'])
         self.assertEqual(clean['bbox_area_ratio'], unused['bbox_area_ratio'])
 
+    def test_measurement_supports_pillow_without_flattened_data(self):
+        image_class = Image.Image
+        flattened_data = getattr(image_class, 'get_flattened_data', None)
+        if flattened_data is not None:
+            delattr(image_class, 'get_flattened_data')
+        try:
+            result = self.measure([self.character()])[0]
+        finally:
+            if flattened_data is not None:
+                image_class.get_flattened_data = flattened_data
+        self.assertGreater(result['metrics']['bbox_area_ratio'], 0)
+
     def test_one_shot_variance_uses_all_pairs_without_loop_wrap(self):
         image = atlas(color=(0, 0, 0, 255))
         draw = ImageDraw.Draw(image)

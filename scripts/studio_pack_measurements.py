@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from extract_strip_frames import pixels
 from studio_provenance_ledger import verify
 from studio_qa_runner import measure_atlas
 from rig_models import load_rig
@@ -71,7 +72,7 @@ def _metrics(atlas, profile, reference_palette, rig_root):
         for column in range(count):
             box = (column * cell_width, row * cell_height,
                    (column + 1) * cell_width, (row + 1) * cell_height)
-            for pixel in image.crop(box).get_flattened_data():
+            for pixel in pixels(image.crop(box)):
                 if pixel[3] > 0:
                     colors[pixel[:3]] += 1
                     visible_count += 1
