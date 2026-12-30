@@ -498,7 +498,7 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale, 
             if scale_track or rotation_track:
                 if scale_track:
                     scale_before = _curve_controls(scale_track)
-                    if node in repair_nodes:
+                    if repair_nodes is None or node in repair_nodes:
                         _repair_scale_track(scale_track)
                     scale_after = _curve_controls(scale_track)
                 else:
@@ -519,8 +519,11 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale, 
             axis_bounds[bone] = _axis_drift(name, axis_bounds.get(parent, (0., 1.)), minimum, maximum, delta)
             # A local scale override preserves column angles. When parent axes
             # and local rotation stay at rest, skeleton validation covers shear.
-            check_shear = (parent in moving_axes or rotation_track is not None) and not (
-                scale_track is not None and node not in repair_nodes)
+            parent_shape_error = shape_bounds.get(parent, root_shape)[1]
+            unselected_scale = (scale_track is not None and repair_nodes is not None
+                                and node not in repair_nodes)
+            check_shear = ((parent in moving_axes or rotation_track is not None)
+                           and not (unselected_scale and parent_shape_error == 0))
             shape_bounds[bone] = _animated_axis_shape(name, shape_bounds.get(parent, root_shape),
                                                      _constant_rotation(rotation_track, rotation), scale_after, check_shear)
             if check_shear or scale_track:moving_axes.add(bone)
@@ -1449,6 +1452,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                  if channel.get('target', {}).get('path') == 'rotation'}
     rotations.discard(None)
     repair_nodes = _scale_noise_ancestors(document.json['nodes'], parents, order, rotations)
+    animation_repair_nodes = repair_nodes
     try:
         skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale)
     except RigError as exc:
@@ -1456,6 +1460,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
         # Keep the original failed-rest fallback: it repairs every near-uniform
         # scale candidate, including accumulated noise that caused validation to fail.
         skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale, repair=True)
+        animation_repair_nodes = None
     else:
         if repair_nodes:
             skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale, repair=True,
@@ -1590,7 +1595,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
         from rig_skinning import validate_skin
         for mesh in geometry.meshes:validate_skin(weights[mesh.id], mesh, skeleton, document.limits)
     if evened:
-        _repair_animation_clips(clips, skeleton, ids, parents, document.json['nodes'], world, scale, repair_nodes)
+        _repair_animation_clips(clips, skeleton, ids, parents, document.json['nodes'], world, scale,
+                                animation_repair_nodes)
         document.warnings.append('Bone scales whose axes differed only by rounding were evened out.')
     report = analyze_geometry(geometry, document.limits)
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,

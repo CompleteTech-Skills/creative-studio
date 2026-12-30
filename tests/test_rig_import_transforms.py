@@ -1051,6 +1051,30 @@ class RigImportScaleNoiseTests(unittest.TestCase):
             for world in evaluate_fk(model.skeleton, pose).values():
                 decompose(world)
 
+    def test_rest_shear_fallback_repairs_unselected_animated_scale_ancestors(self):
+        noisy = [1.0000143, 1., 1.0000235]
+        for child_has_scale_track in (False, True):
+            with self.subTest(child_has_scale_track=child_has_scale_track):
+                clips = [(1, ('LINEAR', [0., 1.], [noisy, noisy]))]
+                if child_has_scale_track:
+                    clips.append((2, ('LINEAR', [0., 1.], [noisy, noisy])))
+                path = self.chain([BLENDER_SCALE, [1, 1, 1], [1, 1, 1]],
+                                  turns=[0., 0., .8], scale_clips=clips)
+
+                model = load_character_model(path)
+                bones = self.bones(model)
+                tracks = {track['target']: track for track in model.clips['move']['tracks']
+                          if track['path'] == 'scale'}
+                ancestor = next(b for b in bones if b['evidence']['reference'] == 'glTF node 1')
+                even = np.asarray(noisy, dtype=np.float32).astype(float).mean()
+                np.testing.assert_allclose(tracks[ancestor['id']]['values'],
+                                           np.full((2, 3), even), rtol=1e-12)
+                for time in np.linspace(0., 1., 9):
+                    pose = {'bones': {bone: {'scale': evaluate_track(track, time).tolist()}
+                                      for bone, track in tracks.items()}}
+                    for world in evaluate_fk(model.skeleton, pose).values():
+                        decompose(world)
+
     def test_shear_above_the_noise_is_still_refused(self):
         for spread in (1.1e-4, 1e-3, .01, .5):
             for other in ([1, 1, 1], BLENDER_SCALE):
@@ -1079,7 +1103,7 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         model = load_character_model(self.chain([BLENDER_SCALE, [2, 2, 2], [1, 1.5, .5]]))
         np.testing.assert_allclose(self.scales(model)[1:], [[2, 2, 2], [1, 1.5, .5]], rtol=1e-12)
 
-    def test_unselected_scale_keys_keep_rounding_noise_and_real_motion(self):
+    def test_fallback_repairs_near_uniform_scale_keys_beside_real_motion(self):
         tangent, stretch = [.1, .2, .3], [1, 1.5, 1]
         for interpolation in ('LINEAR', 'STEP', 'CUBICSPLINE'):
             with self.subTest(interpolation=interpolation):
@@ -1090,7 +1114,8 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                                   scale_clips=[(1, (interpolation, [0, 1], keys))])
                 model = load_character_model(path)
                 track = model.clips['move']['tracks'][0]
-                np.testing.assert_array_equal(track['values'][0], np.asarray(BLENDER_SCALE, dtype=np.float32).astype(float))
+                source_noise = np.asarray(BLENDER_SCALE, dtype=np.float32).astype(float)
+                np.testing.assert_allclose(track['values'][0], np.full(3, source_noise.mean()), rtol=1e-12)
                 np.testing.assert_allclose(track['values'][1], stretch, rtol=1e-12)
                 if cubic:np.testing.assert_allclose(track['in_tangents'], [tangent]*2, rtol=1e-6)
                 pose = {'bones': {track['target']: {'scale': evaluate_track(track, .5).tolist()}}}
@@ -1184,7 +1209,6 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                 path = self.chain(scales, turns=[0]*24+[.8], clip=clip, all_scales=True)
                 with self.assertRaises(RigError) as caught:load_character_model(path)
                 self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
-                self.assertIn('animation may contain shear', str(caught.exception))
 
     def test_repaired_child_translation_curves_keep_source_positions(self):
         rest = [0, 0, 1000]
