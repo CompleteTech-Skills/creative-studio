@@ -38,6 +38,8 @@ class HairGroomAcceptanceTests(unittest.TestCase):
                  'right': ['right_mid', 'right_tip']}
         bound = {}
         guides = {}
+        all_joints = ['head', 'left_mid', 'left_tip', 'right_mid', 'right_tip']
+        all_joint_indices = {joint: index for index, joint in enumerate(all_joints)}
         for name, mesh in meshes.items():
             rows = mesh.positions.reshape(3, 2, 3)
             guide = rows.mean(axis=1)
@@ -46,6 +48,9 @@ class HairGroomAcceptanceTests(unittest.TestCase):
             joints, indices, weights = guide_skin_influences(
                 guide, 'head', paths[name], locations)
             self.assertEqual(joints, ['head', *paths[name]])
+            other = 'right' if name == 'left' else 'left'
+            self.assertTrue(set(paths[name]).isdisjoint(paths[other]))
+            self.assertFalse(set(joints) & set(paths[other]))
             self.assertEqual(indices.shape, (6, 4))
             self.assertTrue(np.isfinite(weights).all())
             np.testing.assert_allclose(weights.sum(axis=1), 1.0, rtol=0, atol=1e-12)
@@ -68,8 +73,10 @@ class HairGroomAcceptanceTests(unittest.TestCase):
             {'name': 'right hair', 'joints': [{'node': n} for n in [4, 5, 6]]},
         ]
         extension = build_springbone(document, [], [], springs)
-        self.assertEqual([[j['node'] for j in spring['joints']]
-                          for spring in extension['springs']], [[1, 2, 3], [4, 5, 6]])
+        spring_paths = [[j['node'] for j in spring['joints']]
+                        for spring in extension['springs']]
+        self.assertEqual(spring_paths, [[1, 2, 3], [4, 5, 6]])
+        self.assertTrue(set(spring_paths[0]).isdisjoint(spring_paths[1]))
         self.assertNotEqual(extension['springs'][0]['joints'][-1]['node'],
                             extension['springs'][1]['joints'][-1]['node'])
         bad = [dict(springs[0]), {'name': 'right hair',
@@ -98,15 +105,21 @@ class HairGroomAcceptanceTests(unittest.TestCase):
 
         def apply_weighted_displacement(name, frame, external_deltas=None):
             joints, indices, weights, dense = bound[name]
-            # The guide stations correspond to the head, middle and tip.
+            # Evaluate all possible branch deltas through the same skinning
+            # operation, remapping this card's actual influences into it.
             joint_delta = {
-                joint: simulations[name][frame, station] - guides[name][station]
-                for station, joint in enumerate(joints)
+                joint: np.zeros(3) for joint in all_joints
             }
+            for station, joint in enumerate(joints):
+                joint_delta[joint] = simulations[name][frame, station] - guides[name][station]
             if external_deltas:
                 joint_delta.update(external_deltas)
-            joint_delta = np.asarray([joint_delta.get(joint, np.zeros(3)) for joint in joints])
-            row_delta = np.sum(joint_delta[indices] * weights[:, :, None], axis=1)
+            joint_delta = np.asarray([joint_delta[joint] for joint in all_joints])
+            global_indices = np.asarray([
+                [all_joint_indices[joints[index]] for index in row]
+                for row in indices
+            ])
+            row_delta = np.sum(joint_delta[global_indices] * weights[:, :, None], axis=1)
             return meshes[name].positions + row_delta, row_delta, dense
 
         moved = {name: apply_weighted_displacement(name, 2) for name in meshes}
