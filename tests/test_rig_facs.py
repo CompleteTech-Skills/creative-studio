@@ -93,6 +93,44 @@ class RigFacsTests(unittest.TestCase):
         self.assertIn({'channel': 'browInnerUp', 'target': 'strip::custom-brow', 'range': [0.0, 1.0]}, report['mapped'])
         self.assertNotIn('strip::custom-brow', report['unused_targets'])
 
+    def test_authored_bilateral_label_maps_each_target_to_its_own_side(self):
+        self.rig.geometry.meshes[0].morphs.pop('blink')
+        self.add_morph(self.rig, 'strip', 'browDownLeft')
+        self.add_morph(self.rig, 'strip', 'browDownRight')
+        self.rig.manifest['facial']['expressions'] = {
+            'brow-lower': {'morphs': {
+                'strip::browDownLeft': 1.0,
+                'strip::browDownRight': 1.0,
+            }}
+        }
+
+        report = inspect_facial_coverage(self.rig)
+
+        self.assertEqual(report['ambiguous'], [])
+        self.assertEqual([
+            (item['channel'], item['target']) for item in report['mapped']
+            if item['channel'] in ('browDownLeft', 'browDownRight')
+        ], [
+            ('browDownLeft', 'strip::browDownLeft'),
+            ('browDownRight', 'strip::browDownRight'),
+        ])
+
+    def test_authored_bilateral_label_does_not_fill_missing_opposite_side(self):
+        self.rig.geometry.meshes[0].morphs.pop('blink')
+        self.add_morph(self.rig, 'strip', 'eyeBlinkLeft')
+        self.rig.manifest['facial']['expressions'] = {
+            'blink': {'morphs': {'strip::eyeBlinkLeft': 1.0}}
+        }
+
+        report = inspect_facial_coverage(self.rig)
+
+        self.assertIn(
+            {'channel': 'eyeBlinkLeft', 'target': 'strip::eyeBlinkLeft', 'range': [0.0, 1.0]},
+            report['mapped'],
+        )
+        self.assertIn('eyeBlinkRight', report['missing'])
+        self.assertFalse(any(item['channel'] == 'eyeBlinkRight' for item in report['mapped']))
+
     def test_mesh_qualified_alias_and_unused_target_inventory(self):
         self.rig.geometry.meshes[0].morphs.pop('blink')
         self.rig.manifest['facial']['expressions'] = {}

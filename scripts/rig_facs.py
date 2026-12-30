@@ -115,16 +115,23 @@ def inspect_facial_coverage(rig):
         channels = tuple(channel for channel in channels if channel)
         if not channels:
             continue
-        for target in expression.get('morphs', {}):
+        morphs = expression.get('morphs', {})
+        for target in morphs:
             if '::' in target:
                 mesh_id, morph = target.split('::', 1)
-                if any(mid == mesh_id and name == morph for mid, name, _ in targets):
-                    for channel in channels:
-                        candidates[channel].add(target)
+                matches = {
+                    qualified for mid, name, qualified in targets
+                    if mid == mesh_id and name == morph
+                }
             else:
+                morph = target
                 matches = target_by_norm.get(_norm(target), set())
-                for channel in channels:
-                    candidates[channel].update(matches)
+            channel = normalize_channel(morph)
+            for qualified in matches:
+                if channel in channels:
+                    candidates[channel].add(qualified)
+                elif len(channels) == 1 and len(morphs) == 1:
+                    candidates[channels[0]].add(qualified)
 
     mapped, missing, ambiguous = [], [], []
     used = set()
