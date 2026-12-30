@@ -6,9 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from opencad_kits_env import build_truss_railing_bay, export_truss_railing_bay, main
 from opencad_manifold import solid_measure_report
+from model3d_topology import _normals
 from rig_import import load_character_model
 
 
@@ -17,6 +20,23 @@ class TrussRailingBayTests(unittest.TestCase):
         'post_left', 'post_right', 'top_rail', 'mid_rail',
         'brace_left', 'brace_right', 'toe_kick',
     }
+
+    def test_brace_normals_follow_geometry_and_survive_glb_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'bay'
+            native = build_truss_railing_bay(span_m=2.4)
+            export_truss_railing_bay(output, span_m=2.4)
+            loaded = load_character_model(output / 'model.glb').geometry
+            for geometry in (native, loaded):
+                parts = {mesh.name: mesh for mesh in geometry.meshes}
+                for name in ('brace_left', 'brace_right'):
+                    with self.subTest(geometry=geometry is native, part=name):
+                        mesh = parts[name]
+                        normals = mesh.attributes['NORMAL']
+                        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1, atol=1e-6)
+                        np.testing.assert_allclose(normals, _normals(mesh), atol=1e-6)
+                        if geometry is native:
+                            self.assertFalse(normals.flags.writeable)
 
     def test_two_spans_round_trip_as_named_closed_parts_and_tile_exactly(self):
         with tempfile.TemporaryDirectory() as directory:

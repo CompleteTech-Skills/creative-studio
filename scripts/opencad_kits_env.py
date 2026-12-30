@@ -35,7 +35,12 @@ def _box(name, width, height, depth, center=(0.0, 0.0, 0.0), angle=0.0):
     rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
     positions = np.asarray(base.positions) @ rotation.T + np.asarray(center)
     positions.setflags(write=False)
-    return Mesh(base.id, positions, base.triangles, attributes=base.attributes, name=name)
+    attributes = dict(base.attributes)
+    if 'NORMAL' in attributes:
+        normals = np.asarray(attributes['NORMAL']) @ rotation.T
+        normals.setflags(write=False)
+        attributes['NORMAL'] = normals
+    return Mesh(base.id, positions, base.triangles, attributes=attributes, name=name)
 
 
 def build_truss_railing_bay(span_m=2.0, height_m=1.2, depth_m=0.12,
