@@ -82,6 +82,33 @@ class IESTests(unittest.TestCase):
             self.assertAlmostEqual(data.sample_candela(45, -45), data.sample_candela(45, 45))
             self.assertAlmostEqual(data.sample_candela(45, 360 - endpoint), 30)
 
+    def test_crosswise_bilateral_reflection_and_flux(self):
+        data = parse_ies(fixture(horizontal='90 180 270', counts='3 3',
+                                 samples='10 10 10 30 30 30 50 50 50'))
+        self.assertEqual(data.horizontal_angles, (90, 180, 270))
+        cases = ((90, 10), (135, 20), (45, 20), (180, 30), (0, 30),
+                 (225, 40), (315, 40), (270, 50))
+        for phi, expected in cases:
+            for turns in (0, 1, -1, 10**310, -10**310):
+                with self.subTest(phi=phi, turns=turns):
+                    self.assertEqual(data.sample_candela(42, phi + 360 * turns), expected)
+        self.assertAlmostEqual(data.luminous_flux(), 120 * math.pi, places=9)
+
+    def test_crosswise_reflection_preserves_small_signed_offsets(self):
+        data = parse_ies(fixture(horizontal='90 180 270', counts='3 3',
+                                 samples='9e16 9e16 9e16 0 0 0 18e16 18e16 18e16'))
+        self.assertAlmostEqual(data.sample_candela(42, 1e-14), 10)
+        self.assertAlmostEqual(data.sample_candela(42, -1e-14), 20)
+
+    def test_reject_malformed_crosswise_grids(self):
+        for angles in ('90', '0 270', '89 270', '90 180', '90 271', '90 360',
+                       '90 180 180 270', '90 200 180 270',
+                       '90.000000000000001 270', '90 269.99999999999999'):
+            with self.subTest(angles=angles), self.assertRaises(ValueError):
+                rows = len(angles.split())
+                parse_ies(fixture(horizontal=angles, counts=f'3 {rows}',
+                                  samples=' '.join(['10'] * (3 * rows))))
+
     def test_large_integer_turns(self):
         for endpoint, expected in ((90, 20), (180, 15), (360, 15)):
             full = endpoint == 360

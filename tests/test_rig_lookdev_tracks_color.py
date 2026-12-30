@@ -61,13 +61,89 @@ class TrackTests(unittest.TestCase):
         with self.assertRaises(RigError):evaluate_state(base,tracks+tracks,5)
         with self.assertRaises(RigError):evaluate_state(base,[{'path':['missing'],'track':track(0,1)}],5)
 
+    def test_state_rejects_incompatible_leaves_and_reserved_root_fields(self):
+        base = look_state(
+            materials={'body': {'variant': 'dry', 'roughness': .5, 'tint': [.2, .3, .4]}},
+            lighting={'enabled': True, 'power': 0, 'position': (0, 1, 2),
+                      'labels': ['key', 'fill'], 'optional': None},
+            environment={}, color={},
+        )
+        original = deepcopy(base)
+        valid = {'path': ['lighting', 'power'], 'track': track(0, 2)}
+        for path, incompatible in (
+            (['lighting', 'enabled'], track(0, 1)),
+            (['environment'], track(0, 1)),
+            (['materials', 'body', 'variant'], track(0, 1)),
+            (['materials', 'body', 'roughness'], track('dry', 'wet', 'discrete', 'step')),
+            (['materials', 'body', 'tint'], track([0, 0, 0, 1], [1, 1, 1, 1], 'color')),
+            (['lighting', 'position'], track([0, 0], [1, 1], 'vector')),
+            (['lighting', 'position'], track([0, 0, 0, 1], [1, 0, 0, 0], 'quaternion')),
+            (['lighting', 'labels'], track([0, 0], [1, 1], 'vector')),
+            (['lighting', 'optional'], track(0, 1)),
+            (['schema_version'], track(1, 2)),
+            (['schema_version'], track(1, 1)),
+            (['sha256'], track(base['sha256'], 'b' * 64, 'discrete', 'step')),
+            (['sha256'], track(base['sha256'], base['sha256'], 'discrete', 'step')),
+        ):
+            with self.subTest(path=path, kind=incompatible['property']):
+                with self.assertRaises(RigError) as error:
+                    evaluate_state(base, [valid, {'path': path, 'track': incompatible}], 5)
+                self.assertEqual(error.exception.report['code'], 'LOOKDEV_TRACK')
+                self.assertEqual(base, original)
+
+    def test_early_seek_rejects_later_discrete_keys_with_wrong_authored_type(self):
+        base = {'lighting': {'enabled': False, 'power': 0}, 'environment': {'mode': 'day'}}
+        original = deepcopy(base)
+        valid = {'path': ['lighting', 'power'], 'track': track(1, 2)}
+        for path, first, last in (
+            (['lighting', 'enabled'], False, 'on'),
+            (['environment', 'mode'], 'day', True),
+        ):
+            binding = {'path': path, 'track': track(first, last, 'discrete', 'step')}
+            with self.subTest(path=path):
+                with self.assertRaises(RigError) as error:
+                    evaluate_state(base, [valid, binding], 0)
+                self.assertEqual(error.exception.report['code'], 'LOOKDEV_TRACK')
+                self.assertEqual(base, original)
+
+    def test_compatible_bindings_seek_in_any_order(self):
+        base = look_state(
+            materials={'body': {'roughness': .5}},
+            lighting={'enabled': False, 'power': 0, 'position': (0, 2), 'tint': [.2, .4, .6]},
+            environment={'mode': 'day'}, color={},
+        )
+        original = deepcopy(base)
+        bindings = [
+            {'path': ['materials', 'body', 'roughness'], 'track': track(0, 1)},
+            {'path': ['lighting', 'power'], 'track': track(.5, 2.5)},
+            {'path': ['lighting', 'position'], 'track': track([0, 2], [2, 4], 'vector')},
+            {'path': ['lighting', 'tint'], 'track': track([0, 0, 0], [1, 2, 3], 'color')},
+            {'path': ['lighting', 'enabled'], 'track': track(False, True, 'discrete', 'step')},
+            {'path': ['environment', 'mode'], 'track': track('day', 'night', 'discrete', 'step')},
+        ]
+        ascending = {frame: evaluate_state(base, bindings, frame) for frame in (0, 5, 10)}
+        descending = {frame: evaluate_state(base, bindings, frame) for frame in (10, 5, 0)}
+        self.assertEqual(ascending, descending)
+        midpoint = ascending[5]
+        self.assertEqual(midpoint['materials']['body']['roughness'], .5)
+        self.assertEqual(midpoint['lighting']['power'], 1.5)
+        self.assertEqual(midpoint['lighting']['position'], (1, 3))
+        self.assertEqual(midpoint['lighting']['tint'], [.5, 1, 1.5])
+        self.assertIs(midpoint['lighting']['enabled'], False)
+        self.assertEqual(midpoint['environment']['mode'], 'day')
+        self.assertIs(ascending[10]['lighting']['enabled'], True)
+        self.assertEqual(ascending[10]['environment']['mode'], 'night')
+        self.assertEqual(midpoint['sha256'], content_hash({k: v for k, v in midpoint.items() if k != 'sha256'}))
+        self.assertEqual(base, original)
+
     def test_track_locks_require_existing_paths_and_protect_against_parent_replacement(self):
         base = {'color': {'exposure': 0}}
         for lock in ([], ['colour'], ['color', 'missing']):
             with self.subTest(lock=lock), self.assertRaises(RigError):
                 evaluate_state(base, [], 0, locks=[lock])
-        with self.assertRaises(RigError):
+        with self.assertRaises(RigError) as error:
             evaluate_state(base, [{'path': ['color'], 'track': track(0, 1)}], 5, locks=[['color', 'exposure']])
+        self.assertEqual(error.exception.report['code'], 'LOOKDEV_CONTINUITY_LOCK')
 
     def test_malformed_frames_and_dimensions_fail_before_evaluation(self):
         for key,value in [('keys',[]),('keys',[{'frame':0,'value':1},{'frame':0,'value':2}]),

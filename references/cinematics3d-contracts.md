@@ -38,6 +38,19 @@ Preset versions retain the same identity, a strictly increasing semantic version
 
 The v1 graph is a typed routing contract with bounded input/effect/output nodes, named ports, exactly one link per required input, matching RGBA/scalar/depth/vector/normal/matte/Cryptomatte types and no cycles. It does not execute nodes, infer conversion between color/data passes, or claim the Blender compositor mapping required by #252. `pass_contracts()` fixes depth as Euclidean camera distance in meters, motion vectors as pixels per frame (+X right/+Y up at document FPS), normals as canonical-world unit vectors and mattes as [0,1] coverage. Adapters must convert native passes explicitly or reject them; names alone cannot establish parity. Working color is explicitly scene-linear sRGB, alpha is explicit straight/premultiplied, and display encoding is separate. EXR requests reject PQ display encoding; actual color transformation remains backend work.
 
+## Decoded pass admission
+
+`cinematics3d_pass_admission.admit_passes(render, layout, buffers,
+budget_bytes=...)` admits callers that already hold decoded planar buffers. It
+derives dimensions, pass channel counts and component precision from the actual
+layout and buffer metadata, requires the shared buffer identity and render
+dimensions to agree, then checks the decoded payload and a conservative allowance
+for the validator's detached sample tuples and floats (128 bytes per sample) before
+calling `validate_passes`. The returned value is the validator's unchanged
+result. The allowance excludes the outer and per-pass dictionaries. This is
+not a peak process or GPU memory limit and says nothing about renderer
+scheduling, caches or other allocations.
+
 ## In-memory 3D LUT adapter
 
 `cinematics3d_lut.apply_lut(effect, pixels, table_bytes, *, input_encoding,
@@ -57,6 +70,56 @@ memory proportional to the image. Failures raise `RigError`. This numeric
 operation does not establish backend execution, a rendered result or approval.
 Run `python -m unittest discover -s tests -p test_rig_cinematics3d_lut.py -v`
 for the focused checks.
+
+## Local vintage grain revisions
+
+`cinematics3d_presets.vintage_grain()` creates a standalone preset as a mapping
+from portable relative paths to bytes. `revise_vintage_grain(documents,
+previous, *, version, seed=None, strength=None, bypass=None)` validates the
+exact `previous` reference and returns an expanded closure and the new preset
+reference. The new version must be greater than the selected parent's version.
+Settings left as `None` inherit the parent's values. Each revision adds new
+paths for its effect, stack and preset, and retains the exact previous bytes.
+
+Save the returned bytes under their relative names and retain the exact
+references separately for later selection. Read the files back as bytes.
+`preview` validates the reopened closure and selects the version named by
+`preset_reference`. Omitting the reference selects the original standalone
+preset. For the same input samples and frame, selecting an earlier reference
+reproduces that version's pixels.
+
+Run this example with the repository's `scripts` directory on `PYTHONPATH`.
+
+```python
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cinematics3d_contracts import Registry
+from cinematics3d_presets import preview, revise_vintage_grain, vintage_grain
+
+original = vintage_grain(seed=42)
+version = json.loads(original['vintage/preset.json'])['version']
+prior = Registry(list(original.items())).reference('vintage-preset', version)
+documents, edited = revise_vintage_grain(original, prior, version='1.1.0', strength=0.7)
+samples = [[(0.5, 0.4, 0.3, 1.0)]]
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    for name, payload in documents.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+    reopened = {path.relative_to(root).as_posix(): path.read_bytes()
+                for path in root.rglob('*.json')}
+    edited_preview = preview(reopened, samples, 3, preset_reference=edited)
+    prior_preview = preview(reopened, samples, 3, preset_reference=prior)
+```
+
+The preview processes straight display RGBA samples supplied by the caller.
+It returns `rendered: false` and `admission.executed: false`. Admission still
+describes caller-supplied backend capabilities. Renderer execution, editor
+integration and production approval remain separate requirements.
 
 ## Dependency graph and requirement-to-test map
 
@@ -78,7 +141,7 @@ The executable integration sequence remains:
 | #248–#250 lens, volumes, materials | Typed requirements only; real scene/render integration and before/after pixel evidence remain open. |
 | #251–#253 passes/graph/mattes | Pass names and typed acyclic routing only; no multilayer EXR, Cryptomatte decoder or Blender compositor execution. |
 | #254 animated effects/transitions | Exact time representation only; interpolation and continuity execution remain open. |
-| #255 review/presets | Immutable preset data only; no functioning UI, preview or production approval. |
+| #255 review/presets | `test_rig_cinematics3d_presets.py` covers local vintage grain revisions, exact-byte reopen, sample preview and prior-version selection. Editor integration, rendered evidence and production approval remain open. |
 | #256 operations | Bounded config admission only; no render scheduler, cancellation, checkpoints or recovery claims. |
 | #257 silent media | Zero-audio request invariant only; encoder/ffprobe/full-decode acceptance remains open. |
 | #258 complete film/release | No rendered film or visual approval; cannot close the parent from this foundation. |

@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import verify_public_delivery as gate
+import test_rig_gate as rig_gate
 
 PASSING = '''
 import unittest
@@ -23,6 +24,26 @@ class Passing(unittest.TestCase):
 
 
 class ShardedRegressionTests(unittest.TestCase):
+    def test_scene3d_catalog_equivalence_stays_in_3d_gates(self):
+        catalog = 'test_rig_scene3d_catalog.py'
+        old_name = 'test_scene3d_catalog_equivalence.py'
+        self.assertNotIn(old_name, gate.regression_modules('2d'))
+        self.assertNotIn(catalog, gate.regression_modules('2d'))
+        self.assertIn(catalog, rig_gate.GROUPS['interoperability'])
+        self.assertIn('test_rig_scene3d_catalog',
+                      (ROOT / '.github/workflows/scene3d-service.yml').read_text(encoding='utf-8'))
+        discovered = []
+        def discover(_directory, pattern):
+            discovered.append(pattern)
+            return unittest.TestSuite()
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+                patch.object(sys, 'path', list(sys.path)), \
+                patch.object(unittest.defaultTestLoader, 'discover', side_effect=discover):
+            self.assertEqual(rig_gate.main(), 0)
+        self.assertNotIn(old_name, discovered)
+        self.assertNotIn(catalog, discovered)
+        self.assertIn('class CatalogEquivalenceTests', (ROOT / 'tests' / catalog).read_text(encoding='utf-8'))
+
     def test_pointcloud_icp_is_in_model3d_not_2d(self):
         tests = ROOT / 'tests'
         name = 'test_model3d_pointcloud_icp.py'

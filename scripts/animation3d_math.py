@@ -99,6 +99,8 @@ def bezier(a, b, c, d, t):
 
 def catmull_rom(a, b, c, d, t):
     a,b,c,d = (_bounded(v) for v in (a,b,c,d))
+    require(a.shape == b.shape == c.shape == d.shape,
+            'ANIMATION_CURVE', 'Finite Catmull-Rom points must have equal shapes.')
     return hermite(b,c,(c-a)/2,(d-b)/2,t)
 
 
