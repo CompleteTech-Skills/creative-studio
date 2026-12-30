@@ -41,10 +41,11 @@ class OpenRasterExternalEntityTests(unittest.TestCase):
                 image, _ = read_openraster(self._with_stack("control.ora", clean))
                 image.close()
 
+                named_stack = self.stack.replace('name="', 'name="&external;', 1)
                 document = (
                     f"<?xml version='1.0' encoding='{encoding}'?>"
                     f"<!DOCTYPE image [<!ENTITY external SYSTEM '{system_id}'>]>"
-                    f"{self.stack.replace('name=\"', 'name=\"&external;', 1)}"
+                    f"{named_stack}"
                 ).encode(encoding)
                 target = self._with_stack("external-entity.ora", document)
                 with self.assertRaises(ValueError) as raised:
