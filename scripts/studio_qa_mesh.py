@@ -74,8 +74,13 @@ def evaluate_mesh(mesh, rubric_document, skin=None, texture_dimensions=None):
             missing = [r['id'] for r in reports if r['status'] == 'missing-uvs']
             if missing:
                 results.append(_unavailable(rule, rid, threshold, 'Missing TEXCOORD_0 on: ' + ', '.join(missing), ids)); continue
+            unavailable = [r['id'] for r in reports if r['texel_density_px_per_m'] is None]
+            if unavailable:
+                results.append(_unavailable(
+                    rule, rid, threshold,
+                    'No non-degenerate UV triangles on: ' + ', '.join(unavailable), ids)); continue
             values = [{'mesh': r['id'], 'density_px_per_m': r['texel_density_px_per_m']} for r in reports]
-            densities = [r['texel_density_px_per_m']['median'] for r in reports if r['texel_density_px_per_m'] is not None]
+            densities = [r['texel_density_px_per_m']['median'] for r in reports]
             passed = bool(densities) and all(threshold['min'] <= d <= threshold['max'] for d in densities)
             results.append(_result(rule, rid, threshold,
                                    {'texture_dimensions_px': list(texture_dimensions), 'meshes': values}, passed, ids,

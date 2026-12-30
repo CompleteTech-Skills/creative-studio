@@ -10,7 +10,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
-from rig_models import Mesh, SkinWeights
+from rig_models import Geometry, Mesh, SkinWeights
 from studio_qa_mesh import evaluate_mesh
 
 
@@ -68,6 +68,21 @@ class StudioQAMeshTests(unittest.TestCase):
             {'min': 1, 'max': 2000, 'unit': 'pixels_per_meter'}))))['density']
         self.assertEqual(unavailable['status'], 'unavailable')
         self.assertIn('resolution', str(unavailable).lower())
+
+    def test_uv_density_is_unavailable_when_any_mesh_has_only_collapsed_uvs(self):
+        body = box(uv=True)
+        body.id = 'body'
+        accessory = box(uv=True)
+        accessory.id = 'accessory'
+        accessory.attributes['TEXCOORD_0'][:] = 0
+        report = evaluate_mesh(Geometry([body, accessory]), rubric(rule(
+            'density', 'texel_density', {'min': 1, 'max': 2000, 'unit': 'pixels_per_meter'})),
+            texture_dimensions=(1024, 1024))
+        result = by_id(report)['density']
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertIsNone(result['passed'])
+        self.assertIn('accessory', result['evidence_limit'])
+        self.assertFalse(report['passed'])
 
     def test_missing_uv_and_skin_are_explicit(self):
         results = by_id(evaluate_mesh(box(), rubric(
