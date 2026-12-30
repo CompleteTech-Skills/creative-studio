@@ -914,6 +914,52 @@ class ContinuityInspectionTests(unittest.TestCase):
                 inspect_asset(self.root,pointer(self.root,path),limits=dict(memory_bytes=8*1024**2))
         self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_MEMORY')
 
+    def test_continuity_inspection_benchmark_quick_report(self):
+        output = self.root / 'benchmark.json'
+        result = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/benchmark_continuity_inspection.py'),
+             '--quick', '--output', str(output)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(output.read_text(encoding='utf-8'))
+        self.assertEqual(report['schema_version'], 1)
+        self.assertTrue(report['quick'])
+        self.assertEqual(report['fixture']['grid_cells_per_side'], 4)
+        self.assertEqual(report['fixture']['vertices'], 25)
+        self.assertEqual(report['fixture']['triangles'], 32)
+        self.assertEqual(report['measurement']['repeats'], 1)
+        self.assertEqual(set(report['operations']), {
+            'inspect_glb', 'inspect_external_buffer_gltf',
+            'compare_glb_with_external_buffer_gltf',
+            'compare_controlled_geometry_change'})
+        for name, measured in report['operations'].items():
+            with self.subTest(operation=name):
+                self.assertEqual(measured['samples'], 1)
+                self.assertIn('median_seconds', measured)
+                self.assertIn('p95_seconds', measured)
+                self.assertIn('peak_bytes', measured)
+        self.assertTrue(report['fixture']['controlled_change'])
+        self.assertTrue(report['fixture']['dependency_sha256'])
+        self.assertTrue(report['fixture']['input_bytes'])
+        self.assertEqual(report['runtime']['numpy'], np.__version__)
+        self.assertIn('python', report['runtime'])
+        self.assertIn('allocation_scope', report['measurement'])
+        raw = output.read_text(encoding='utf-8')
+        self.assertNotIn(str(ROOT), raw)
+        self.assertNotIn(str(self.root), raw)
+
+    def test_benchmark_external_dependency_change_is_rejected(self):
+        source_path, _ = gltf(self.root, 'external.gltf', external=True)
+        source = pointer(self.root, source_path)
+        dependency = pointer(self.root, self.root / 'texture.png', kind='native-dependency')
+        (self.root / 'texture.png').write_bytes(b'changed external dependency')
+        with self.assertRaisesRegex(ValueError, 'HASH'):
+            inspect_asset(self.root, source, dependencies=[dependency])
+
+    def test_benchmark_resource_limit_rejection_is_observable(self):
+        path, _ = gltf(self.root, 'bounded.glb')
+        with self.assertRaises(ValueError):
+            inspect_asset(self.root, pointer(self.root, path), limits={'vertices': 2})
+
     def test_closure_requires_all_and_only_native_external_files(self):
         source_path, builder = gltf(self.root, 'source.gltf', external=True, skinned=True)
         body = json.loads(source_path.read_bytes())
