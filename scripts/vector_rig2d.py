@@ -6,11 +6,10 @@ import argparse
 import importlib.util
 import json
 import os
-from pathlib import Path
-import stat
 import sys
 
-from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload
+from rig_errors import MAX_JSON_BYTES, RigError, open_payload
+from _vector2d_shared import decode_document, read_bytes
 from vector_rig2d_contracts import (EASING_MODES, KINDS, LAYER_MODES, LIMITS, OMITTED_FEATURES, PIVOT_SOURCES,
                                     PROFILE, RIG, STROKE_WIDTH_MODES, UNSUPPORTED_FEATURE_POLICIES, VERSION,
                                     VERTEX_MODES, file_references, validate_contract)
@@ -30,21 +29,8 @@ def capabilities():
 
 
 def _read(path):
-    reason = 'Give --file the path of a regular file, not a folder or a symbolic link.'
-    try:
-        info = os.lstat(path)
-        path = Path(path)
-        # Resolve the parent strictly so missing, looping or non-directory segments before ".." fail as the OS does.
-        folder = Path(os.path.realpath(path.parent, strict=True))
-        if stat.S_ISREG(info.st_mode) and folder.is_dir():
-            with open_payload(folder, path.name) as (stream, _):
-                return stream.read(MAX_JSON_BYTES + 1)
-    except (OSError, RuntimeError, ValueError) as exc:  # RigError is a ValueError.
-        failure = exc if isinstance(exc, OSError) else exc.__cause__
-        if isinstance(failure, OSError) and failure.strerror:
-            reason = failure.strerror
-    # The messages caught above can repeat a local path, so they are not passed on.
-    raise RigError('VECTOR_RIG2D_FILE', 'Cannot read the document: ' + reason, stage='vector-rig2d')
+    return read_bytes(path, stage='vector-rig2d', code='VECTOR_RIG2D_FILE', max_bytes=MAX_JSON_BYTES,
+                      os_module=os, open_payload_fn=open_payload)
 
 
 def _counts(value):
@@ -62,13 +48,8 @@ def _counts(value):
 
 
 def validate_file(path):
-    # decode_json rejects anything over the shared limit, duplicate keys and numbers that are not finite.
-    try:
-        value = decode_json(_read(path))
-    except RigError as exc:
-        if exc.report['code'] != 'RIG_JSON_DUPLICATE':
-            raise
-        raise RigError('RIG_JSON_DUPLICATE', 'A JSON object repeats a key.', stage='vector-rig2d') from exc
+    value = decode_document(path, stage='vector-rig2d', file_code='VECTOR_RIG2D_FILE', redact_duplicate=True,
+                            max_bytes=MAX_JSON_BYTES, os_module=os, open_payload_fn=open_payload)
     validate_contract(value)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                 contract_valid=True, **_counts(value), files=len({item['path'] for _, item in file_references(value)}),
