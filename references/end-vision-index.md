@@ -74,9 +74,13 @@ it does not export USD. Discovery checks for `pxr`, `pygltflib`,
 `HATCH_BLENDER` can specify the Blender executable. VRM helpers such as
 [vrm_humanoid.py](../scripts/vrm_humanoid.py) resolve a supplied template and
 exported node hierarchy; this is not a complete VRM export or application test.
-[rig_bvh.py](../scripts/rig_bvh.py) reads BVH with an explicit source unit and
-basis, but does not resample or convert it to a native rig/clip. Native rig
-import and export are documented in [3D rigging](3d-rigging.md).
+[rig_bvh.py](../scripts/rig_bvh.py) decodes BVH with an explicit source unit and
+basis. [rig_bvh_clip.py](../scripts/rig_bvh_clip.py) converts decoded motion
+to a native skeleton and AnimationClip, retaining source layout for compatible
+inverse conversion. It preserves sample times and rejects unsupported irregular
+timing, scale changes, and clips beyond native budgets. Semantic retargeting
+and file I/O remain separate. Native rig import and export are documented in
+[3D rigging](3d-rigging.md).
 
 ```sh
 python scripts/interop.py capabilities
