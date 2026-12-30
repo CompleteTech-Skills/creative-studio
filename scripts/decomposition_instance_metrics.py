@@ -107,7 +107,7 @@ def instance_metrics(reference, proposal, threshold=0.5,
 
     Each evaluation mapping contains ``source_identity``, ``canvas_size`` and
     ``parts``; each part is ``{'label': str, 'mask': PIL-L}``. Labels match
-    exactly. ``unknown``, ``uncertain`` and ``mystery`` (case-insensitive after trimming)
+    exactly. ``unknown`` and ``uncertain`` (case-insensitive after trimming)
     are excluded from scored categories and counted separately.
     """
     if (type(threshold) not in (int, float) or not 0 <= threshold <= 1):
@@ -136,7 +136,7 @@ def instance_metrics(reference, proposal, threshold=0.5,
     comparisons = sum(sum(p['label'] == label for p in refs)
                       * sum(p['label'] == label for p in preds) for label in labels)
     pixel_work = size[0] * size[1] * (validated_mask_count + comparisons)
-    if pixel_work > min(max_pixels, MAX_SOURCE_PIXELS * 2):
+    if pixel_work > max_pixels:
         raise ValueError('instance mask pixel work exceeds declared bound')
 
     for part in all_refs + all_preds:

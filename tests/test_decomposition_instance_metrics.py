@@ -5,7 +5,7 @@ import unittest
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from decomposition_instance_metrics import instance_metrics
+from decomposition_instance_metrics import DEFAULT_MAX_PIXELS, instance_metrics
 
 
 def part(label, box=None, size=(8, 4)):
@@ -71,6 +71,21 @@ class InstanceMetricsTests(unittest.TestCase):
         self.assertEqual(result['unknown_reference_instances'], 1)
         self.assertEqual(result['unknown_proposal_instances'], 1)
         self.assertEqual(set(result['categories']), {'eye'})
+
+    def test_mystery_is_a_scored_label_not_an_unknown_sentinel(self):
+        result = instance_metrics(evaluation([part('mystery')]), evaluation([]))
+        self.assertEqual(result['misses'], {'mystery': 1})
+        self.assertEqual(result['unknown_reference_instances'], 0)
+
+    def test_default_pixel_bound_allows_documented_work_above_source_double(self):
+        size = (2000, 1000)
+        reference = evaluation([part('eye', (0, 0, 1, 1), size)], size=size)
+        proposal = evaluation([part('eye', (0, 0, 1, 1), size)], size=size)
+
+        for kwargs in ({}, {'max_pixels': DEFAULT_MAX_PIXELS}):
+            with self.subTest(kwargs=kwargs):
+                result = instance_metrics(reference, proposal, **kwargs)
+                self.assertEqual(result['matched_instances'], 1)
 
     def test_empty_category_denominators_are_null(self):
         result = instance_metrics(evaluation([]), evaluation([part('eye', (0, 0, 1, 1))]))
