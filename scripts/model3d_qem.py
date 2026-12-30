@@ -90,15 +90,19 @@ def decimate(mesh: Mesh, target_faces: int) -> Mesh:
     _check(mesh)
     require(not mesh.morphs and not mesh.morph_defaults,
             'MODEL3D_QEM', 'Morph data is unsupported by static QEM decimation.')
-    require(set(mesh.attributes) <= {'NORMAL'}, 'MODEL3D_QEM',
-            'QEM decimation supports positions and generated normals only.')
+    require(set(mesh.attributes) <= {'NORMAL', 'TEXCOORD_0', 'TEXCOORD_1'}, 'MODEL3D_QEM',
+            'QEM decimation supports positions, UV coordinates, and generated normals only.')
     require(target_faces <= len(mesh.triangles), 'MODEL3D_QEM',
             'Target face count cannot exceed the input face count.')
     positions = mesh.positions.astype(np.float64, copy=True)
     triangles = mesh.triangles.astype(np.int64, copy=True)
+    attributes = {name: values.copy() for name, values in mesh.attributes.items()
+                  if name.startswith('TEXCOORD_')}
     if target_faces == len(triangles):
+        out_attributes = {name: values.copy() for name, values in attributes.items()}
+        out_attributes['NORMAL'] = _normals(positions, triangles)
         return Mesh(mesh.id, positions, triangles, mesh.material,
-                    {'NORMAL': _normals(positions, triangles)}, name=mesh.name,
+                    out_attributes, name=mesh.name,
                     region=mesh.region, source_node=mesh.source_node)
     max_steps = max(1, len(triangles) * 8)
     steps = 0
@@ -106,7 +110,7 @@ def decimate(mesh: Mesh, target_faces: int) -> Mesh:
     candidates_checked = 0
     while len(triangles) > target_faces and steps < max_steps:
         steps += 1
-        current = Mesh(mesh.id, positions, triangles, mesh.material)
+        current = Mesh(mesh.id, positions, triangles, mesh.material, attributes)
         protected = protected_edges(current, crease_angle_deg=180)
         pinned = {v for edge in protected for v in edge}
         quadrics = _quadric_data(positions, triangles)
@@ -131,6 +135,11 @@ def decimate(mesh: Mesh, target_faces: int) -> Mesh:
         if accepted is None:
             break
         a, b, p = accepted
+        edge = positions[b] - positions[a]
+        denom = float(np.dot(edge, edge))
+        amount = 0.5 if denom == 0 else float(np.clip(np.dot(p - positions[a], edge) / denom, 0, 1))
+        for values in attributes.values():
+            values[a] = values[a] * (1 - amount) + values[b] * amount
         positions[a] = p
         keep = []
         for tri in triangles:
@@ -144,8 +153,10 @@ def decimate(mesh: Mesh, target_faces: int) -> Mesh:
     remap = {old: new for new, old in enumerate(used)}
     out_positions = positions[used].copy()
     out_triangles = np.asarray([[remap[int(v)] for v in tri] for tri in triangles], dtype=np.int64)
+    out_attributes = {name: values[used].copy() for name, values in attributes.items()}
+    out_attributes['NORMAL'] = _normals(out_positions, out_triangles)
     return Mesh(mesh.id, out_positions, out_triangles, mesh.material,
-                {'NORMAL': _normals(out_positions, out_triangles)}, name=mesh.name,
+                out_attributes, name=mesh.name,
                 region=mesh.region, source_node=mesh.source_node)
 
 

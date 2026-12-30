@@ -9,6 +9,7 @@ from rig_errors import RigError
 from rig_models import Mesh
 from model3d_primitives import primitive
 from model3d_qem import decimate
+from mesh_decimate_uv import protected_edges
 
 
 class QemDecimationTests(unittest.TestCase):
@@ -71,6 +72,30 @@ class QemDecimationTests(unittest.TestCase):
         source.attributes['COLOR_0'] = np.ones((len(source.positions), 3))
         with self.assertRaises(RigError):
             decimate(source, 72)
+
+    def test_uv_seam_is_passed_to_protection_and_uvs_are_preserved(self):
+        positions = np.array([(0., 0., 0.), (1., 0., 0.), (1., 1., 0.),
+                              (0., 1., 0.), (1., 1., 0.), (0., 0., 0.)])
+        triangles = np.array([(0, 1, 2), (4, 5, 3)], dtype=np.int64)
+        uv = np.array([(0., 0.), (1., 0.), (1., 1.), (0., 1.),
+                       (.8, .9), (.2, .1)])
+        source = Mesh('uv-seam', positions, triangles, attributes={'TEXCOORD_0': uv})
+        protected = protected_edges(source, crease_angle_deg=180)
+        self.assertIn('uv_seam', protected[(0, 2)])
+        self.assertIn('uv_seam', protected[(4, 5)])
+        with self.assertRaises(RigError):
+            decimate(source, 1)
+        np.testing.assert_array_equal(source.attributes['TEXCOORD_0'], uv)
+
+    def test_uv_coordinates_survive_a_successful_decimation(self):
+        source = self.sphere()
+        source.attributes['TEXCOORD_0'] = source.positions[:, :2].copy()
+        source.attributes['TEXCOORD_1'] = source.positions[:, 1:].copy()
+        result = decimate(source, 70)
+        for name in ('TEXCOORD_0', 'TEXCOORD_1'):
+            self.assertIn(name, result.attributes)
+            self.assertEqual(result.attributes[name].shape, (len(result.positions), 2))
+            self.assertTrue(np.isfinite(result.attributes[name]).all())
 
 
 if __name__ == '__main__':
