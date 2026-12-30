@@ -115,8 +115,10 @@ the silver color with the reflectance at three measured wavelengths.
 ## Author an untextured `material3d`
 
 With `scripts/` on the Python import path, pass your existing `provenance` and
-`render_policy` records for this material. The converter accepts `metals`, `polymers`
-and `arch` only. It rejects transmission and extension payloads instead of dropping them.
+`render_policy` records for this material. The opaque converter accepts `metals`,
+`polymers` and `arch` only. It rejects transmission and extension payloads instead
+of dropping them. For explicitly dimensioned transmissive glass, see
+[glass preset binding](pbr-glass-binding.md) and its separate opt-in converter.
 
 ```python
 from pbr_library_contracts import PresetRegistry
