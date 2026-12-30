@@ -68,6 +68,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 
 | Capability | Status | Command or module | Guide |
 | --- | --- | --- | --- |
+| Verify declared UV and color channels on supplied static realized-geometry GLBs at corresponding triangle corners, including split seams and normalized byte colors. | Works | `geonodes_bake_verify.verify_round_trip` | [Geometry Nodes round-trip](../references/geonodes-bake-verification.md) |
 | Preserve GLB, glTF, OBJ or packed Blender sources, fit editable humanoid, quadruped, six-legged winged, robotic or custom skeletons, normalize weights and review corrections locally. | Works | `hatch.py rig doctor`, then `rig.py` with `import`, `auto`, `weights`, `validate`, `review-ui` | [Setup, commands and API](../references/3d-rigging.md) |
 | Animate with FK, spatial IK, contacts and expressions, retarget proportions and map available clips to states with explicit gaps. | Works | `rig.py animate`, `retarget`, `state-map` | [Rig workflow](../references/rig-workflow.md) |
 | Render rigs, export animated GLB and reopen Blender files. [Evidence](../examples/rig-3d/acceptance.json) covers three procedural characters with six motions each, a mechanical fixture and two retargets. Art approval is pending. | Works | `rig.py render`, `export`, `demo` | [Acceptance](../references/3d-rigging-acceptance.md) |
