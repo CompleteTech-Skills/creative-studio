@@ -107,6 +107,9 @@ def sheet_angle_to_xz(angle):
 
 
 class PackagingGeometricRoundTripTests(unittest.TestCase):
+    def test_module_is_routed_to_the_model3d_test_gate(self):
+        self.assertTrue(Path(__file__).name.startswith('test_model3d_'))
+
     def check_round_trip(self, mesh, require_nonzero_fold=False):
         islands = unfold(mesh)
         self.assertEqual(islands, unfold(mesh))
