@@ -37,32 +37,29 @@ class PluckedString:
         period = sample_rate / frequency
         if not math.isfinite(period) or period < 2 or period > MAX_DELAY_SAMPLES:
             raise ValueError('string delay is outside the supported range')
-        whole = math.floor(period)
-
-        # A first-order allpass supplies the remaining phase without the
-        # frequency-dependent loss of linear interpolation in the feedback loop.
-        phase = 2 * math.pi - whole * omega
+        # The loop filter contributes phase as well as attenuation. Include its
+        # phase when tuning the allpass so the complete loop is one period.
+        d = (1 - brightness) / 2
+        filter_phase = math.atan2(-d * math.sin(omega),
+                                  (1 - d) + d * math.cos(omega))
+        whole = math.floor(period + filter_phase / omega)
+        phase = 2 * math.pi - whole * omega + filter_phase
         self._allpass = math.sin((omega - phase) / 2) / math.sin((omega + phase) / 2)
         self._delay = whole
+        self._filter_new = 1 - d
+        self._filter_previous = d
+        self._filter_state = 0.0
+        self._loop_gain = 10 ** (-3 * period / (sample_rate * settings['ring_s']))
         self._previous_input = 0.0
         self._previous_output = 0.0
         rng = random.Random(seed)
         noise = [rng.uniform(-1.0, 1.0) for _ in range(whole)]
-        older_weight = .5 - .5 * brightness
-        self._buffer = [(1 - older_weight) * value + older_weight * noise[i - 1]
-                        for i, value in enumerate(noise)]
-        mean = sum(self._buffer) / len(self._buffer)
-        self._buffer = [value - mean for value in self._buffer]
-        self._dc_input = 0.0
-        self._dc_output = 0.0
-        self._dc_pole = math.exp(-2 * math.pi * 5 / sample_rate)
-        # The lossless loop cannot emit more energy than its initial state.
-        # Account for the DC filter's maximum gain as well.
-        energy = math.sqrt(sum(value * value for value in self._buffer))
-        scale = (1 + self._dc_pole) / (2 * energy)
-        self._buffer = [value * scale for value in self._buffer]
+        mean = sum(noise) / len(noise)
+        self._buffer = [value - mean for value in noise]
+        peak = max(abs(value) for value in self._buffer)
+        if peak > .5:
+            self._buffer = [value * (.5 / peak) for value in self._buffer]
         self._position = 0
-        self._ring_samples = sample_count(settings['ring_s'], sample_rate)
         self._ring_s = settings['ring_s']
         self._sample_rate = sample_rate
         self._envelope = patch['envelope']
@@ -80,16 +77,14 @@ class PluckedString:
                           self._allpass * self._previous_output)
             self._previous_input = delayed
             self._previous_output = next_value
-            self._buffer[self._position] = next_value
+            filtered = (self._filter_new * next_value +
+                        self._filter_previous * self._filter_state)
+            self._filter_state = filtered
+            self._buffer[self._position] = filtered * self._loop_gain
             self._position = (self._position + 1) % size
-            # Remove the loop's DC mode without changing its tuning or decay.
-            ac = next_value - self._dc_input + self._dc_pole * self._dc_output
-            self._dc_input = next_value
-            self._dc_output = ac
-            envelope = 10 ** (-3 * self._age / max(1, self._ring_samples))
             patch_envelope = envelope_gain(self._envelope, self._ring_s,
                                            self._age / self._sample_rate)
-            result.append(ac * envelope * patch_envelope * self._velocity_gain)
+            result.append(next_value * patch_envelope * self._velocity_gain)
             self._age += 1
         return result
 
