@@ -15,7 +15,7 @@ import numpy as np
 from rig_animation import evaluate_track, validate_animation
 from rig_errors import RigError
 from rig_facial import VISEMES, create_morph_target
-from rig_lipsync import generate_lipsync
+from rig_lipsync import generate_lipsync, timed_cues_to_clip
 from rig_test_helpers import fixture
 
 
@@ -95,6 +95,14 @@ class LipSyncTests(unittest.TestCase):
             self.assertEqual(row[names['viseme_sil']], 1.)
             self.assertEqual(row[names['jawOpen']], 0.)
             self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
+
+    def test_explicit_silence_cue_keeps_silence_active(self):
+        clip = timed_cues_to_clip(self.rig, [{'start': .1, 'end': .5, 'viseme': 'sil'}], 1.)
+        validate_animation(self.rig, clip)
+        track, names = self.tracks(clip)
+        row = evaluate_track(track, .25)
+        self.assertEqual(row[names['viseme_sil']], 1.)
+        self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
 
     def test_tone_bursts_stereo_decay_and_repeatability(self):
         rate = 8000

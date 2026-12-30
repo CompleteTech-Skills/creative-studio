@@ -1,0 +1,13 @@
+{
+  "points": [
+    {
+      "i": 0,
+      "point": "An explicit sil cue was inverted into zero silence while active.",
+      "done": "timed_cues_to_clip now leaves viseme-sil at 1 for a sil cue. test_explicit_silence_cue_keeps_silence_active evaluates the generated clip at the cue midpoint and verifies all other visemes remain zero."
+    }
+  ],
+  "tests": "The initial python3 -m venv setup could not run because ensurepip is unavailable. Recreated the session environment with uv and installed requirements-rig-test.txt. In repo/, python -m unittest discover -s tests -p 'test_rig_lipsync.py' -v passed (20 tests); python -m unittest discover -s tests -p 'test_rig_lipsync_alignment.py' -v passed (7 tests); python -m unittest discover -s tests -p 'test_rig_facial_acceptance.py' -v passed (1 test). git diff --check passed. Blender rendering was not run because Blender is unavailable.",
+  "left": [
+    "Blender rendering and visual review could not be run because Blender is unavailable."
+  ]
+}

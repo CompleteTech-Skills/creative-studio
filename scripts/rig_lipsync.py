@@ -267,7 +267,8 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
                 value = max(0., edge)
                 semantic = 'viseme-' + cue['viseme']
                 amounts[semantic] = value
-                amounts['viseme-sil'] = 1. - value
+                if cue['viseme'] != 'sil':
+                    amounts['viseme-sil'] = 1. - value
                 if cue['viseme'] in ('aa', 'E', 'ih', 'oh', 'ou'):
                     amounts['jaw-open'] = value
                 break
