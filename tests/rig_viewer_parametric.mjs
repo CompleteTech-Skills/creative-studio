@@ -75,7 +75,7 @@ try {
   assert.ok(rejected.root.textContent.includes('build rejected'), 'callback rejection appears as a validation/build error');
 
   const downloadSetup=setup(()=>{});
-  const downloadButton=downloadSetup.root.querySelectorAll('button')[0];
+  const downloadButton=downloadSetup.root.querySelectorAll('button').find(button=>button.textContent==='Download parameter JSON');
   assert.ok(downloadButton, 'JSON download action exists'); downloadButton.click(); await wait(0);
   assert.equal(downloads.length,1);
   const downloaded=JSON.parse(await downloads[0].text());
