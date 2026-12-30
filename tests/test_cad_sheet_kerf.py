@@ -1,4 +1,5 @@
 """Nominal-contour kerf compensation contracts."""
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -63,6 +64,19 @@ class KerfNestingTests(unittest.TestCase):
             compensated = [(x - dx, y - dy) for x, y in placement['polygon']]
             self.assertTrue(all(cad_sheet_nest._point_in_ring(point, compensated)
                                 for point in nominal))
+
+    def test_deep_reflex_notch_keeps_intersection_instead_of_bevel(self):
+        notch = [(0, 0), (10, 0), (10, 10), (6, 10),
+                 (5, 2), (4, 10), (0, 10)]
+        placement = nest_kerf([{'id': 'notched', 'outer': notch}],
+                              20, 20, kerf=1)['placements'][0]
+        dx, dy = placement['translation']
+        compensated = [(x - dx, y - dy) for x, y in placement['polygon']]
+        self.assertTrue(any(math.isclose(x, 5.0, abs_tol=1e-9)
+                            and math.isclose(y, 6.031128874149275, abs_tol=1e-9)
+                            for x, y in compensated))
+        self.assertTrue(all(cad_sheet_nest._point_in_ring(point, compensated)
+                            for point in notch))
 
     def test_reversed_outer_and_hole_winding_gives_same_compensation(self):
         outer = rect(0, 0, 10, 8)

@@ -385,9 +385,14 @@ def _offset_ring(ring, distance):
         corner = (pa[0] + t*pd[0], pa[1] + t*pd[1])
         if math.dist(corner, (vertex_x, vertex_y)) <= limit:
             result.append(corner)
-        else:
+        elif det * distance > 0:
             pb = (pa[0] + pd[0], pa[1] + pd[1])
             result.extend((pb, ca))
+        else:
+            # At a reflex corner for this offset direction, the shifted runs
+            # cross and their intersection is the boundary. Beveling it would
+            # make the ring cross itself.
+            result.append(corner)
     return result
 
 
