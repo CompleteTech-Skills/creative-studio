@@ -19,7 +19,8 @@ behavior; [hatch.py](../scripts/hatch.py) owns the existing 2D workflow.
 [studio_qa.py](../scripts/studio_qa.py) validates rubrics and evaluates finished
 sprite sheets with `atlas`; [studio_qa_runner.py](../scripts/studio_qa_runner.py)
 provides the underlying read-only atlas measurements. Atlas evaluation reports
-fixture findings and never grants visual approval.
+the rubric's `evidence_scope` (`fixture_gate` or `production_visual_review`) and
+never grants visual approval.
 [review_ui.py](../scripts/review_ui.py) builds an offline review workspace for
 an existing run; it does not perform or grant review. The
 [dependency graph](3d-foundations.md#project-dependency-graphs) and

@@ -57,6 +57,11 @@ class AtlasCliIntegration(unittest.TestCase):
             self.fail(f'CLI did not emit JSON: {exc}; stderr={result.stderr!r}; stdout={result.stdout!r}')
         return result, report
 
+    def test_end_vision_index_describes_both_evidence_scopes(self):
+        index = (ROOT / 'references' / 'end-vision-index.md').read_text(encoding='utf-8')
+        self.assertIn("the rubric's `evidence_scope` (`fixture_gate` or `production_visual_review`)", index)
+        self.assertIn('never grants visual approval', index)
+
     def test_exact_thresholds_pass_and_keep_evidence_scope(self):
         image = Image.new('RGBA', (16, 8))
         ImageDraw.Draw(image).rectangle((2, 2, 5, 5), fill=(255, 0, 0, 255))
