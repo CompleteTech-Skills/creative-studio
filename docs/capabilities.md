@@ -93,6 +93,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Describe cinematic effect stacks, immutable references and allowed operations without executing effects. | Contract only | `cinematics3d_contracts.py --validate FILE` | [Effects](../references/cinematics3d-contracts.md) |
 | Validate Render3D requests and freeze rig or Scene3D dependencies with project, scene, shot and camera IDs. | Works | `render3d.py snapshot-rig`, `snapshot-scene` | [Snapshots](../references/render3d-contracts.md) |
 | Independently verify supplied PNG or EXR outputs. | Works | `render3d_verify` | [Verification](../references/render3d-verification.md) |
+| Compare supplied RGBA arrays across explicitly tagged CPU and GPU devices with RMSE, SSIM and silhouette admission thresholds; synthetic comparisons do not prove real GPU rendering. | Works | `render3d_determinism` | [Verification](../references/render3d-verification.md) |
 | Edit a complete 3D scene interactively. | Planned | None | [Scene scope](../references/scene3d-service.md) |
 | Author a full animation timeline. | Planned | None | [Animation scope](../references/3d-animation-contracts.md) |
 | Render a production cinematic from a 3D scene through final silent delivery. | Planned | None | [Render scope](../references/render3d-contracts.md) |
