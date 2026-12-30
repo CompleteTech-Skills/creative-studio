@@ -147,6 +147,24 @@ class BvhWriterTests(unittest.TestCase):
             with self.assertRaises(RigError):
                 write_bvh(motion, source_unit='cm', source_basis=axis_rotation('Y', 90))
 
+    def test_non_ascii_joint_name_uses_bvh_ascii_error(self):
+        from dataclasses import replace
+        motion = self.read(*fixture())
+        joints = (replace(motion.joints[0], name='Røot'),) + motion.joints[1:]
+        with self.assertRaises(RigError) as caught:
+            write_bvh(replace(motion, joints=joints), source_unit='cm',
+                      source_basis=axis_rotation('Y', 90))
+        self.assertEqual(caught.exception.report['code'], 'BVH_ASCII')
+
+    def test_hierarchy_header_lines_count_toward_output_limit(self):
+        from unittest.mock import patch
+        motion = self.read(*fixture())
+        complete = write_bvh(motion, source_unit='cm', source_basis=axis_rotation('Y', 90))
+        with patch('rig_bvh_writer.MAX_BYTES', len(complete) - 1):
+            with self.assertRaises(RigError) as caught:
+                write_bvh(motion, source_unit='cm', source_basis=axis_rotation('Y', 90))
+        self.assertEqual(caught.exception.report['code'], 'BVH_LIMIT')
+
     def test_partial_rotation_channels_are_supported_or_rejected_cleanly(self):
         source = (b'HIERARCHY ROOT R { OFFSET 0 0 0 CHANNELS 2 Xrotation Zrotation }\n'
                   b'MOTION\nFrames: 2\nFrame Time: 0.1\n10 20\n30 -40\n')

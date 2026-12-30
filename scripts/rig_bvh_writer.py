@@ -144,8 +144,8 @@ def write_bvh(motion: BvhMotion, *, source_unit: str, source_basis) -> bytes:
     def emit(index, indent):
         joint = joints[index]
         pad = ' ' * indent
-        lines.append(pad + ('ROOT ' if index == 0 else 'JOINT ') + joint.name)
-        lines.append(pad + '{')
+        line(pad + ('ROOT ' if index == 0 else 'JOINT ') + joint.name)
+        line(pad + '{')
         offset = basis.T @ np.asarray(joint.offset) / scale
         require(np.isfinite(offset).all(), 'BVH_NUMBER', 'Converted offset must be finite.')
         line(pad + '  OFFSET ' + ' '.join(format(float(v), '.17g') for v in offset))
