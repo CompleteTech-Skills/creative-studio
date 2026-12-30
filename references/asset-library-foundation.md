@@ -182,9 +182,21 @@ PYTHONPATH=scripts python -m unittest discover -s tests -p test_asset_library.py
 PYTHONPATH=scripts python -m unittest discover -s tests -p test_rig_compatibility.py -v
 ```
 
+Choose a destination that does not exist. If the command reports that the
+destination is already in use, keep its contents and choose a different new
+directory; the demonstration never clears or replaces a caller's directory. If
+it cannot read the checked-in example manifest or payload, check that the
+example files are present and readable, then restore or re-check out those
+inputs before retrying. If registration succeeds but reopened-byte verification
+fails, keep the library for inspection and rerun with a fresh destination after
+checking the example files; the command exits with an error and does not print a
+success receipt for unverified bytes.
+
 The checked-in example contains an actual editable triangle OBJ and its explicit
 engineering-fixture license text. It stores, reopens and retrieves those exact
-bytes. The report labels geometry validation and production approval false.
+bytes and checks the reopened payload hashes against the manifest before
+reporting verification. The successful JSON shape and its fixture disclaimers
+remain unchanged: geometry validation and production approval are false.
 Observed source OBJ SHA-256:
 `830e41de3e98d4841fcc666158ba5f55c2e542968e0dbb0c82a360909b992431`.
 Observed manifest digest:
