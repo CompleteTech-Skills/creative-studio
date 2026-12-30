@@ -18,10 +18,11 @@ is not a match.
 Only verified matching bytes are passed to `AssetLibrary.recover_blob()` with
 the manifest's expected byte count. That operation repairs a referenced index
 blob only; it cannot replace damaged canonical storage evidence. After repair,
-the destination is checked through its normal reader. The result distinguishes
-a repaired requested file from a destination that still fails because another
-file or dependency is damaged. A successful file repair does not establish
-complete dependency readiness.
+the requested payload is checked independently, then the normal reader checks
+the destination's dependency closure. The result distinguishes a repaired
+requested file from a destination that still fails because another file or
+dependency is damaged. A successful file repair does not establish complete
+dependency readiness.
 
 The search is bounded to 64 explicitly supplied donor libraries and at most 64
 version manifests across the search by default. Callers may lower or raise the

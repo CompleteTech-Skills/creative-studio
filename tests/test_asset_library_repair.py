@@ -7,7 +7,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from asset_library import AssetLibrary, file_record
+from asset_library import AssetLibrary, MAX_VERSIONS, file_record
 from asset_library_contracts import seal
 from asset_library_versions import AssetVersions
 from asset_library_repair import recover_file
@@ -58,6 +58,32 @@ class AssetLibraryRepairTests(unittest.TestCase):
         self.assertEqual(result['status'], 'repaired')
         self.assertEqual(result['donor'], donor_ref)
         self.assertEqual(self.destination.read_file(self.reference, self.path), self.payload)
+
+    def test_repair_reports_target_repaired_when_sibling_blob_is_damaged(self):
+        license_record = self.fixture.files[1]
+        with closing(sqlite3.connect(self.destination.database)) as db, db:
+            db.execute('UPDATE blobs SET payload=? WHERE sha256=?',
+                       (b'damaged requested payload', self.fixture.files[0]['sha256']))
+            db.execute('UPDATE blobs SET payload=? WHERE sha256=?',
+                       (b'damaged sibling payload', license_record['sha256']))
+        donor, _ = self.donor('sibling-damage-donor')
+
+        result = recover_file(self.destination, self.reference, self.path, [donor])
+
+        self.assertEqual(result['status'], 'repaired')
+        self.assertTrue(result['file_verified'])
+        self.assertFalse(result['dependency_closure_verified'])
+        self.assertEqual(self.destination.read_own_file_payload(self.reference, self.path), self.payload)
+
+    def test_max_version_bound_uses_library_limit_for_first_donor_query(self):
+        self.corrupt_index_blob()
+        donor, _ = self.donor('max-bound-donor')
+        with patch.object(donor, 'list_references', wraps=donor.list_references) as list_refs:
+            result = recover_file(self.destination, self.reference, self.path,
+                                  [donor], max_versions=MAX_VERSIONS)
+
+        self.assertEqual(list_refs.call_args.kwargs['limit'], MAX_VERSIONS)
+        self.assertEqual(result['status'], 'repaired')
 
     def test_wrong_same_name_donor_is_rejected_without_mutation(self):
         self.corrupt_index_blob()

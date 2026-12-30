@@ -70,7 +70,7 @@ def recover_file(destination, reference, logical_path, donors, *, max_versions=6
         if remaining <= 0:
             bounded = True
             break
-        refs = donor.list_references(limit=remaining + 1)
+        refs = donor.list_references(limit=min(remaining + 1, MAX_VERSIONS))
         if len(refs) > remaining:
             bounded = True
             refs = refs[:remaining]
@@ -119,11 +119,11 @@ def recover_file(destination, reference, logical_path, donors, *, max_versions=6
                     search_bound_reached=bounded,
                     destination_status='unrepaired', dependency_failures=[])
 
-    # First recheck the repaired file through the ordinary exact-version reader.
+    # Recheck this payload alone; sibling damage is reported by the closure check.
     file_verified = False
     dependency_failures = []
     try:
-        payload = destination.read_own_file(reference, logical_path)
+        payload = destination.read_own_file_payload(reference, logical_path)
         file_verified = len(payload) == target['bytes'] and hashlib.sha256(payload).hexdigest() == target['sha256']
         if not file_verified:
             dependency_failures.append(dict(code='FILE_RECHECK', message='Destination file recheck did not match its pinned identity.'))
