@@ -102,6 +102,7 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [2D vector puppet clips](references/vector-clip2d-contracts.md) (validation only) `python scripts/vector_clip2d.py validate --file CLIP.json`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, delegation, cleanup, schema migration, archives and restore.
 - See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
+- [Standalone asset job journal](references/asset-library-job-journal.md)
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
 - [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.

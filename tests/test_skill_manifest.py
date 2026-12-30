@@ -36,6 +36,11 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
                                      'move detail from SKILL.md into references/')
 
+    def test_entry_point_stays_under_15000_utf8_bytes(self):
+        # read() normalizes checkout line endings to the LF used in Git.
+        self.assertLess(len(self.skill.encode('utf-8')), 15_000,
+                        'move detail from SKILL.md into references/')
+
     def test_reference_map_keeps_duplicate_and_operations_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = LINK.findall(reference_map)
@@ -130,6 +135,14 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
+    def test_reference_map_lists_operations_cache_and_job_journal_once(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = local_links(reference_map)
+        for guide in ('portability-and-operations.md', 'studio-artifact-cache.md',
+                      'asset-library-job-journal.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
+
     def test_reference_map_links_foreground_compositor_and_vector_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
@@ -146,6 +159,15 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertEqual(REFERENCE_GUIDES.count(guide), 1)
                 section = self.skill.split(f'## {heading}\n', 1)[1].split('\n## ', 1)[0]
                 self.assertIn('references/' + guide, local_links(section))
+
+    def test_reference_map_keeps_journal_and_main_guides_together(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = local_links(reference_map)
+        for guide in ('asset-library-job-journal.md', 'portability-and-operations.md',
+                      'studio-artifact-cache.md', 'decomposition-foreground.md',
+                      'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
 
     def test_foundations_link_pbr_preset_guide(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
