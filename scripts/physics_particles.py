@@ -101,8 +101,15 @@ def _admit_configuration(world_data,settings_data):
                 raise core.BackendError('PARTICLE_COLLISION_UNSUPPORTED',str(exc)) from exc
     core.require(len(world['bodies'])<=32,'PARTICLE_LIMIT','At most 32 static collider bodies are supported.')
     for force in world['forces']:
-        core.require(force['type'] in ('wind','force','drag','turbulence') and set(force['bodies'])<=set(components) and
-            force['categories']==['particles'],'PARTICLE_UNSUPPORTED','Only particle-directed force, wind, drag and turbulence are supported.')
+        core.require(force['type'] in ('wind','force','drag','turbulence','vortex') and set(force['bodies'])<=set(components) and
+            force['categories']==['particles'],'PARTICLE_UNSUPPORTED','Only particle-directed force, wind, drag, turbulence and vortex are supported.')
+        core.require(force['frame_range']['start'] < force['frame_range']['end'] and
+            force['frame_range']['start'] < world['frame_range']['end'],
+            'PARTICLE_TIME','Particle force ranges must have positive duration and begin before the output range ends.')
+        if force['type']=='vortex':
+            axis=force['vector']
+            core.require(math.sqrt(sum(float(value)*float(value) for value in axis))>0,
+                'PARTICLE_FORCE_UNSUPPORTED','A vortex axis must be nonzero.')
     count=sum(int(c['count']) for c in components.values())
     frames=world['frame_range']['end']
     core.require(count<=min(MAX_PARTICLES,world['budgets']['particles']) and count*frames<=100000,
@@ -185,6 +192,10 @@ class ParticleBackend:
         return dict(backend='particles-native',adapter_version=VERSION,solver='analytic force/linear-drag CPU particle integrator',
             device='cpu',gpu=False,emitter_shapes=['point','box','sphere','mesh-surface'],max_particles=MAX_PARTICLES,
             max_frames=MAX_FRAMES,collision='optional PyBullet 3.2.7 discrete sphere/static contact; one-way bounce or removal; no swept/CCD',
+            forces=['gravity','force','wind','drag','turbulence','vortex'],
+            vortex=dict(model='tangential force about world-space point and oriented axis',strength_units='newtons',
+                axis='nonzero world-space direction; normalized by the solver',on_axis='zero response',
+                applicability='listed particle component targets during the half-open frame range'),
             readiness='configuration only; execute a real job to establish readiness',
             representation='point masses with separately exported octahedral display geometry')
 
