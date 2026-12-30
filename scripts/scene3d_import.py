@@ -136,7 +136,7 @@ def _dump(path, value):
     path.write_bytes((json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, indent=2)+'\n').encode('utf-8'))
 
 
-def _preview(rig, destination):
+def _preview(rig, destination, *, memory_bytes=None):
     """Generate an inspectable native preview PNG; no visual approval is inferred."""
     if rig.manifest.get('skeleton') and set(rig.weights) == set(rig.geometry.by_id()):
         from rig_render import render_rig_preview
@@ -146,7 +146,24 @@ def _preview(rig, destination):
         lower, upper = np.minimum(original.min(axis=0), deformed.min(axis=0)), np.maximum(original.max(axis=0), deformed.max(axis=0))
         del original, deformed
         bounds = [lower.tolist(), upper.tolist()]
-        image = render_rig_preview(rig, destination, width=256, height=256, bounds=bounds)
+        try:
+            image = render_rig_preview(rig, destination, width=256, height=256,
+                                       bounds=bounds, memory_bytes=memory_bytes)
+        except RigError as exc:
+            if exc.report.get('code') != 'RIG_RENDER_BUDGET':
+                raise
+            try:
+                image = render_rig_preview(rig, destination, width=256, height=256,
+                                           bounds=bounds, surfaces={}, memory_bytes=memory_bytes)
+            except RigError as fallback_exc:
+                if fallback_exc.report.get('code') != 'RIG_RENDER_BUDGET':
+                    raise
+                preview = _wireframe_preview(rig.geometry, destination)
+                preview['preview_fallback'] = 'memory-budget'
+                return preview
+            return dict(backend='hatch-native-cpu-triangle-zbuffer',
+                        textures=image.info['texture_shading'], animation='native-rest-pose',
+                        depth_test=True, bounds=bounds, texture_fallback='memory-budget')
         return dict(backend='hatch-native-cpu-triangle-zbuffer', textures=image.info['texture_shading'],
                     animation='native-rest-pose', depth_test=True, bounds=bounds)
     return _wireframe_preview(rig.geometry, destination)
@@ -346,7 +363,7 @@ def import_gltf(source, library: AssetLibrary, *, asset_id, version='1.0.0',
                     original_cameras=document.json.get('cameras', []),
                     original_lights=document.json.get('extensions', {}).get('KHR_lights_punctual', {}),
                     source_inventory=source_info['inventory']))
-            preview = _preview(rig, base/'preview.png')
+            preview = _preview(rig, base/'preview.png', memory_bytes=selected_limits['memory_bytes'])
         except RigError:
             raise
         except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError,

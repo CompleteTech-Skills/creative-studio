@@ -1219,14 +1219,15 @@ class RealSceneImportTests(unittest.TestCase):
         self.assertEqual(reopened.asset, imported.asset)
         self.assertEqual(reopened.report['material_preview']['textures'], 'base-color-only')
 
-    def test_blend_skinned_import_reopens_at_16_mib(self):
+    def test_blend_skinned_import_falls_back_when_preview_budget_is_exceeded(self):
         rig = rig_fixture(self.root, name='original')
         material = rig.geometry.materials[rig.geometry.meshes[0].material]
         material.update(alphaMode='BLEND', pbrMetallicRoughness=dict(baseColorFactor=[1, 1, 1, .5]))
         source = self.root/'blend.glb'
         export_gltf(rig, source)
         validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
-        with patch('rig_interop.validate_gltf', return_value=validation):
+        with patch('rig_interop.validate_gltf', return_value=validation), \
+             patch('rig_render.render_rig_preview', side_effect=RigError('RIG_RENDER_BUDGET', 'preview budget')):
             imported = self.do_import(source, limits=dict(memory_bytes=16*1024**2))
         reopened = resolve_import(self.library, imported.library_reference)
         self.assertEqual(reopened.asset, imported.asset)
@@ -1253,7 +1254,13 @@ class RealSceneImportTests(unittest.TestCase):
         source = self.root/'textured.glb'
         export_gltf(rig, source)
         validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
-        with patch('rig_interop.validate_gltf', return_value=validation):
+        from rig_render import render_rig_preview
+        def reject_textured_preview(rig, *args, **kwargs):
+            if kwargs.get('surfaces') is None:
+                raise RigError('RIG_RENDER_BUDGET', 'texture workspace budget')
+            return render_rig_preview(rig, *args, **kwargs)
+        with patch('rig_interop.validate_gltf', return_value=validation), \
+             patch('rig_render.render_rig_preview', side_effect=reject_textured_preview):
             imported = self.do_import(source, limits=dict(memory_bytes=128*1024**2))
         materialize(self.library, imported.library_reference, self.root/'reopened')
         base = self.root/'reopened/imports/imported/1.0.0'
