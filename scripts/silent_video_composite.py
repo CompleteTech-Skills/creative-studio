@@ -31,6 +31,7 @@ def _decode_rgba(data, index, expected):
     if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
             data[8:16] != b'\x00\x00\x00\rIHDR' or data[24] != 8 or data[25] not in (2, 6)):
         raise ValueError(f'only 8-bit RGB/RGBA PNG frames are accepted at index {index}')
+    silent_video._reject_duplicate_ihdr(data)
     try:
         with Image.open(io.BytesIO(data)) as image:
             if image.format != 'PNG' or image.mode not in ('RGB', 'RGBA'):

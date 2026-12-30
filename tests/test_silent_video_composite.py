@@ -107,6 +107,23 @@ class SilentVideoCompositeTests(unittest.TestCase):
             self.prepare([good, bad])
         self.assertFalse(self.destination.exists())
 
+    def test_duplicate_ihdr_is_rejected_and_staged_frames_are_removed(self):
+        good = self.write('good.png', png('RGBA', [(255, 255, 255, 128)] * 4))
+        for depth in (8, 16):
+            with self.subTest(depth=depth):
+                self.destination = self.root / f'prepared-{depth}'
+                header = struct.pack('>IIBBBBB', 2, 2, depth, 6, 0, 0, 0)
+                row = b'\0' + (b'\xff' * (2 * 4 * (depth // 8)))
+                data = (b'\x89PNG\r\n\x1a\n' +
+                        chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 6, 0, 0, 0)) +
+                        chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(row * 2)) +
+                        chunk(b'IEND', b''))
+                bad = self.write('bad.png', data)
+                with self.assertRaisesRegex(ValueError, 'more than one IHDR'):
+                    self.prepare([good, bad])
+                self.assertFalse(self.destination.exists())
+                self.assertEqual(list(self.root.glob('.silent-composite-*')), [])
+
     def test_normal_source_builder_still_rejects_transparent_input(self):
         name = self.write('in.png', png('RGBA', [(1, 2, 3, 127)] * 4))
         with self.assertRaisesRegex(ValueError, 'transparency|nonopaque'):
