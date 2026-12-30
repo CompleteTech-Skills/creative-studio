@@ -59,9 +59,12 @@ class MidiSynthPercussionTest(unittest.TestCase):
         self.assertGreater(early, 0)
         self.assertLess(late, early)
 
-    def test_pluck_preserves_unclipped_ideal_overshoot(self):
-        samples = synth.render_pluck(pluck_patch(), 57, 8000, 800, seed=17)
-        self.assertGreater(max(abs(value) for value in samples), 1.0)
+    def test_pluck_ideal_peak_stays_in_range_across_seeds_and_pitches(self):
+        for pitch in (36, 57, 72):
+            for seed in (0, 17, 99):
+                with self.subTest(pitch=pitch, seed=seed):
+                    samples = synth.render_pluck(pluck_patch(), pitch, 8000, 800, seed=seed)
+                    self.assertLessEqual(max(abs(value) for value in samples), 1.0)
 
     def test_pluck_is_invariant_to_render_block_size(self):
         rate, total = 8000, 2400

@@ -39,6 +39,8 @@ class PluckedString:
         self._buffer = [rng.uniform(-1.0, 1.0) for _ in range(math.ceil(delay) + 1)]
         mean = sum(self._buffer) / len(self._buffer)
         self._buffer = [value - mean for value in self._buffer]
+        peak = max(abs(value) for value in self._buffer)
+        self._buffer = [value / peak for value in self._buffer]
         self._position = 0
         self._ring_samples = sample_count(settings['ring_s'], sample_rate)
         self._brightness = brightness
