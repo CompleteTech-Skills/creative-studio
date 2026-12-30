@@ -3,7 +3,7 @@
 ``apply_exposure`` accepts an H x W x 4 float32/float64 NumPy array with
 finite RGB values (including negative and HDR values) and alpha in [0, 1].
 The caller must identify the alpha representation as ``straight`` or
-``associated``. RGB values are scaled as supplied; no alpha conversion,
+``premultiplied``. RGB values are scaled as supplied; no alpha conversion,
 unassociation, display transform, or clipping is performed. In particular,
 hidden RGB under zero alpha is retained and exposed, while alpha is copied
 unchanged. Results are independent float64 arrays. Nonfinite results are
@@ -22,7 +22,7 @@ MAX_PIXELS = 1_000_000
 def apply_exposure(pixels, effect, *, alpha='straight'):
     """Apply an authored stop value once to bounded scene-linear RGBA pixels.
 
-    ``alpha`` explicitly states whether RGB is straight or alpha-associated.
+    ``alpha`` explicitly states whether RGB is straight or premultiplied.
     Exposure scales the supplied RGB representation directly and preserves
     alpha; fully transparent hidden RGB is retained and scaled as well.
     """
@@ -30,8 +30,8 @@ def apply_exposure(pixels, effect, *, alpha='straight'):
     require(effect['kind'] == 'cinematics3d-effect'
             and effect['operation']['type'] == 'exposure',
             'EXPOSURE_EFFECT', 'Expected an exposure effect document.')
-    require(isinstance(alpha, str) and alpha in ('straight', 'associated'), 'EXPOSURE_ALPHA_MODE',
-            'Alpha representation must be straight or associated.')
+    require(isinstance(alpha, str) and alpha in ('straight', 'premultiplied'), 'EXPOSURE_ALPHA_MODE',
+            'Alpha representation must be straight or premultiplied.')
     require(isinstance(pixels, np.ndarray) and not np.ma.isMaskedArray(pixels),
             'EXPOSURE_PIXELS', 'Expected an unmasked NumPy array.')
     pixels = np.asarray(pixels)

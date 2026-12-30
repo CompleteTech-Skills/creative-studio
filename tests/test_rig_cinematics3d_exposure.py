@@ -43,14 +43,14 @@ class ExposureTests(unittest.TestCase):
         restored = self.apply(up, -0.5)
         np.testing.assert_allclose(restored, source, rtol=1e-15, atol=1e-15)
 
-    def test_straight_and_associated_color_are_scaled_without_alpha_conversion(self):
+    def test_straight_and_premultiplied_color_are_scaled_without_alpha_conversion(self):
         straight = np.array([[[4.0, -2.0, 0.5, 0.25]]])
-        associated = np.array([[[1.0, -0.5, 0.125, 0.25]]])
+        premultiplied = np.array([[[1.0, -0.5, 0.125, 0.25]]])
         straight_result = self.apply(straight, 2, alpha='straight')
-        associated_result = self.apply(associated, 2, alpha='associated')
+        premultiplied_result = self.apply(premultiplied, 2, alpha='premultiplied')
         np.testing.assert_allclose(straight_result[0, 0], [16, -8, 2, 0.25])
-        np.testing.assert_allclose(associated_result[0, 0], [4, -2, 0.5, 0.25])
-        np.testing.assert_allclose(associated_result[0, 0, :3], straight_result[0, 0, :3] * 0.25)
+        np.testing.assert_allclose(premultiplied_result[0, 0], [4, -2, 0.5, 0.25])
+        np.testing.assert_allclose(premultiplied_result[0, 0, :3], straight_result[0, 0, :3] * 0.25)
 
     def test_independent_output_no_mutation_and_disabled_copy(self):
         source = self.pixels.copy()
@@ -70,7 +70,7 @@ class ExposureTests(unittest.TestCase):
 
     def test_reject_invalid_alpha_effect_and_pixels_even_when_disabled(self):
         source = np.array([[[1.0, 0.0, 0.0, 1.2]]])
-        for alpha in ('premultiplied', 'unknown', None):
+        for alpha in ('associated', 'unknown', None):
             with self.subTest(alpha=alpha), self.assertRaises(RigError):
                 self.apply(alpha=alpha)
         for pixels in (source, np.array([[[np.nan, 0, 0, 1.0]]])):
