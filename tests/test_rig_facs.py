@@ -82,6 +82,21 @@ class RigFacsTests(unittest.TestCase):
         ])
         self.assertEqual(report['unused_targets'], [])
 
+    def test_catalogued_smile_and_sadness_map_to_bilateral_channels(self):
+        self.add_morph(self.rig, 'strip', 'mouthSmile')
+        self.add_morph(self.rig, 'strip', 'mouthFrown')
+
+        report = inspect_facial_coverage(self.rig)
+
+        mapped = {(item['channel'], item['target']) for item in report['mapped']}
+        self.assertTrue({
+            ('mouthSmileLeft', 'strip::mouthSmile'),
+            ('mouthSmileRight', 'strip::mouthSmile'),
+            ('mouthFrownLeft', 'strip::mouthFrown'),
+            ('mouthFrownRight', 'strip::mouthFrown'),
+        }.issubset(mapped))
+        self.assertEqual(report['unused_targets'], [])
+
     def test_authored_brow_raise_label_maps_its_target(self):
         self.add_morph(self.rig, 'strip', 'custom-brow')
         self.rig.manifest['facial']['expressions'] = {

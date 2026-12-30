@@ -52,6 +52,8 @@ _SEMANTIC_CHANNELS = {
     'jawclose': ('mouthClose',),
     'mouthcornerleft': ('mouthSmileLeft',),
     'mouthcornerright': ('mouthSmileRight',),
+    'smile': ('mouthSmileLeft', 'mouthSmileRight'),
+    'sadness': ('mouthFrownLeft', 'mouthFrownRight'),
 }
 
 
