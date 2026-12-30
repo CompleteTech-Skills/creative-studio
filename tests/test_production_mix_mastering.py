@@ -102,6 +102,14 @@ class ProductionMixMasteringTests(unittest.TestCase):
         self.assertEqual(scene['audio']['sample_count'], 4000)
         self.assertTrue(scene['audio']['mastering']['enabled'])
 
+    def test_overlong_scene_mastering_fails_before_creating_destination(self):
+        bundle = fixture_project(self.root/'long-project')
+        bundle['shots']['first']['duration_frames'] = 121
+        destination = self.root/'overlong-scene'
+        with self.assertRaisesRegex(ValueError, 'limited to 10 seconds'):
+            render_scene(bundle, 'scene-one', destination, mastering=True)
+        self.assertFalse(destination.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

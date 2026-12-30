@@ -12,9 +12,10 @@ The supported input is a triangle surface with at least three vertices. It may
 have open boundaries and may contain multiple surface components. Each triangle
 must have nonzero area in world space. Faces cannot repeat, every vertex must
 belong to a face, each edge can touch at most two faces, and two faces sharing
-an edge must traverse it in opposite directions. These rules admit orientable
-2-manifold sheets, including boundary edges, and reject inconsistent winding
-and nonmanifold junctions. This does not test garment seams, self-intersection,
+an edge must traverse it in opposite directions. Each vertex's incident faces
+must form one connected fan. These rules admit orientable 2-manifold sheets,
+including boundary edges, and reject inconsistent winding and nonmanifold
+edges or vertices. This does not test garment seams, self-intersection,
 solver stability or physical material settings.
 
 `admit_cloth_topology(root, world, bundle, component_id)` returns native
@@ -41,5 +42,5 @@ python -m unittest discover -s tests -p 'test_physics_cloth_topology.py'
 The tests use a real `Scene3D` source closure and transformed two-triangle
 sheet. They independently check transformed pin coordinates and a diagonal
 edge length, and exercise repeated faces, degenerate triangles, isolated
-vertices, inconsistent winding, nonmanifold edges, changed source bytes and a
-world vertex budget below the source declaration.
+vertices, inconsistent winding, nonmanifold edges, a bow-tie vertex, changed
+source bytes and a world vertex budget below the source declaration.

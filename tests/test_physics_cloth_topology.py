@@ -106,6 +106,8 @@ class ClothTopologyTests(unittest.TestCase):
 
     def test_repeated_zero_area_isolated_inconsistent_and_nonmanifold_fail(self):
         cases = [
+            ([(0, 0, 0), (1, 0, 0), (0, 0, 1), (-1, 0, 0), (0, 0, -1)],
+             [(0, 1, 2), (0, 3, 4)]),
             ([(0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 1)], [(0, 1, 2), (0, 1, 2)]),
             ([(0, 0, 0), (1, 0, 0), (2, 0, 0), (1, 0, 1)], [(0, 1, 2), (1, 2, 3)]),
             ([(0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 0, 1)], [(0, 1, 2)]),

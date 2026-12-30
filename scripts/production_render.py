@@ -948,6 +948,11 @@ def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True
     count = sum(shot["duration_frames"] for shot in scene["shots"])
     if count > min(MAX_RENDER_FRAMES, bundle["project"].get("limits", {}).get("max_frames", MAX_RENDER_FRAMES)):
         raise ValueError("scene frame count exceeds configured render budget; split into scenes")
+    if mastering:
+        first_track = next((track for shot in scene["shots"] for track in shot.get("audio", [])), None)
+        rate = _wave_info(bundle["root"], first_track["file"])[2]["sample_rate"] if first_track else 48000
+        if sample_at_frame(count, rate, settings["fps"]) > MAX_MASTERING_SAMPLES:
+            raise ValueError("opt-in whole-scene mastering is limited to 10 seconds; master a shorter shot")
     raster_work, shot_metadata = [], []
     for shot in scene["shots"]:
         shot_settings, _, work = _settings(bundle, shot)

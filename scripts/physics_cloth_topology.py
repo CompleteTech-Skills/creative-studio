@@ -2,8 +2,9 @@
 
 Supports a single connected or disconnected orientable triangle 2-manifold,
 including open boundaries. It rejects repeated faces, degenerate triangles,
-unused vertices, inconsistent winding and edges incident to more than two faces.
-No sewing, solver constraints or simulation are performed here.
+unused vertices, disconnected vertex fans, inconsistent winding and edges
+incident to more than two faces. No sewing, solver constraints or simulation
+are performed here.
 """
 
 from collections import defaultdict
@@ -83,6 +84,28 @@ def admit_cloth_topology(root, world, bundle, component_id):
         for u, v in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
             edge_incidence[tuple(sorted((u, v)))].append((face_index, u, v))
     _require(all(used), 'PHYSICS_CLOTH_TOPOLOGY', 'Cloth contains isolated native vertices.')
+
+    # Edge incidence alone admits bow-tie vertices. At each vertex, incident
+    # faces must form one connected fan through shared edges containing it.
+    vertex_faces = [[] for _ in positions]
+    for face_index, face in enumerate(triangles):
+        for vertex in face:
+            vertex_faces[vertex].append(face_index)
+    for vertex, incident_faces in enumerate(vertex_faces):
+        pending = [incident_faces[0]]
+        reached = set()
+        while pending:
+            face_index = pending.pop()
+            if face_index in reached:
+                continue
+            reached.add(face_index)
+            for other in triangles[face_index]:
+                if other == vertex:
+                    continue
+                adjacent = edge_incidence[tuple(sorted((vertex, other)))]
+                pending.extend(record[0] for record in adjacent if record[0] not in reached)
+        _require(len(reached) == len(incident_faces), 'PHYSICS_CLOTH_TOPOLOGY',
+                 'Cloth has a disconnected face fan at a vertex.')
 
     edges = []
     boundary_count = 0

@@ -38,12 +38,12 @@ python scripts/production.py render \
 
 python scripts/production.py render \
   --project examples/production-pilot/project.json \
-  --scene seed-exchange \
+  --shot departure \
   --destination work/seed-exchange-mastered \
   --master-audio --target-lufs -16 --ceiling-dbfs -1
 ```
 
-The `--master-audio` option opts into whole-program loudness normalization and sample-domain limiting. `--target-lufs` and `--ceiling-dbfs` tune that pass and require the opt-in; defaults are −16 and −1 dBFS. Mastering buffers the mixed float program up to its checked 480,000 sample-frame limit (10 seconds at 48 kHz), then processes it once, so gain does not jump at block boundaries. Loudness is an ungated K-weighted whole-program approximation, and the ceiling is sample-domain rather than true peak. Settings participate in audio reuse, so changing either setting remixes the WAV. The option is off by default and leaves existing PCM output unchanged.
+The `--master-audio` option opts into whole-program loudness normalization and sample-domain limiting for one shot or scene. `--target-lufs` and `--ceiling-dbfs` tune that pass and require the opt-in; defaults are −16 and −1 dBFS. Mastering buffers the mixed float program up to its checked 480,000 sample-frame limit (10 seconds at 48 kHz), then processes it once, so gain does not jump at block boundaries. A whole scene longer than 10 seconds cannot be mastered; render a shot of 10 seconds or less, as in the example. Loudness is an ungated K-weighted whole-program approximation, and the ceiling is sample-domain rather than true peak. Settings participate in audio reuse, so changing either setting remixes the WAV. The option is off by default and leaves existing PCM output unchanged.
 
 The shot command above limits newly rendered shot frames per invocation. Repeat it to continue; omit `--max-frames` to finish. A cache hit does not consume this work allowance. Partial output is explicitly marked, and a partial shot cannot be accepted as a complete audiovisual master. Scene rendering proceeds shot by shot; interruption leaves owned shot checkpoints that the same command can resume.
 
