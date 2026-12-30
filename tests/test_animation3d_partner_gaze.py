@@ -111,6 +111,22 @@ class PartnerGazeTests(unittest.TestCase):
         self.assertEqual(report['status'], 'reached')
         self.assertLess(report['viewing_error_rad'], 1e-4)
 
+    def test_parallel_two_eye_gaze_is_measured_against_parallel_aim_points(self):
+        # The two eyes are separated, so parallel gaze does not point at the
+        # shared target from each eye's position. Both should still be reached.
+        self.rig.manifest['facial']['eyes'] = ['b1', 'b2']
+        for eye, x in (('b1', -.03), ('b2', .03)):
+            bone = next(item for item in self.rig.skeleton['bones'] if item['id'] == eye)
+            bone['parent'] = 'b0'
+            bone['head'] = [x, 0., 0.]
+            bone['tail'] = [x, 0., 1.]
+        report = coordinate_gaze(self.rig, 'neutral', self.rig, 'neutral', actor(), actor(3),
+                                 {'kind': 'bone', 'id': 'b2'}, time=Fraction(1, 4),
+                                 interval=(Fraction(0), Fraction(1, 2)), vergence=False)
+        self.assertTrue(report['reachable'])
+        self.assertEqual(report['status'], 'reached')
+        self.assertLess(report['viewing_error_rad'], 1e-4)
+
     def test_unrelated_pose_channels_are_preserved(self):
         self.rig.manifest['facial']['eyes'] = ['b0']
         result = coordinate_gaze(self.rig, 'bend', self.rig, 'neutral', actor(), actor(2),

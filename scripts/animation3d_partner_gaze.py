@@ -68,18 +68,21 @@ def _target(rig, pose, reference):
     return (world[socket['bone']] @ transform_matrix(socket['transform']))[:3, 3]
 
 
-def _view_report(rig, pose, observer_transform, target_world):
+def _view_report(rig, pose, observer_transform, target_world, *, vergence=True):
     eyes = rig.manifest.get('facial', {}).get('eyes', [])
     require(bool(eyes), 'RIG_GAZE_UNAVAILABLE', 'This rig has no verified eye joints.')
     world = evaluate_fk(rig.skeleton, pose)
     rest = evaluate_fk(rig.skeleton)
     actor_world = _actor_transform(observer_transform)
     requested = np.asarray(target_world, dtype=np.float64)
-    errors = []
     for eye in eyes:
         require(eye in world, 'RIG_GAZE_UNAVAILABLE', 'A configured eye joint is absent.', asset=eye)
-        eye_world = actor_world @ world[eye]
-        delta = requested - eye_world[:3, 3]
+    eye_positions = [actor_world @ world[eye] for eye in eyes]
+    center_world = np.mean([eye[:3, 3] for eye in eye_positions], axis=0)
+    errors = []
+    for eye, eye_world in zip(eyes, eye_positions):
+        aim_point = requested if vergence else eye_world[:3, 3] + requested - center_world
+        delta = aim_point - eye_world[:3, 3]
         length = float(np.linalg.norm(delta))
         require(math.isfinite(length) and length > 1e-10, 'ANIMATION_GAZE_TARGET',
                 'Gaze target coincides with an evaluated eye center.', asset=eye)
@@ -108,7 +111,8 @@ def _coordinate_sampled(observer_rig, observer_pose, partner_rig, partner_pose,
     adjusted = (gaze_at(observer_rig, observer_pose, target_local[:3],
                         head_follow=head_follow, vergence=vergence)
                 if active else observer_pose)
-    report = _view_report(observer_rig, adjusted, observer_transform, target_scene[:3]) if active else dict(
+    report = _view_report(observer_rig, adjusted, observer_transform, target_scene[:3],
+                          vergence=vergence) if active else dict(
         target_world=target_scene[:3].tolist(), viewing_error_rad=None,
         reachable=None, status='outside-interval')
     report['pose'] = adjusted

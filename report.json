@@ -1,0 +1,16 @@
+{
+  "points": [
+    {
+      "i": 0,
+      "point": "SKILL.md exceeded the CRLF entry point budget because the new preview link lengthened the line.",
+      "done": "Restored main's shorter verification wording and linked the Render3D preview from its row in docs/capabilities.md. tests/test_skill_manifest.py passed all 21 tests, including the CRLF budget test."
+    },
+    {
+      "i": 1,
+      "point": "Parallel gaze reported spaced eyes unreachable because it measured each eye against the shared target point.",
+      "done": "For vergence=False, _view_report now measures each eye against the same parallel aim point used by gaze_at. Added a two-eye, 6 cm separation regression. The focused gaze suite passed all 10 tests and the animation/IK gate passed all 348 tests."
+    }
+  ],
+  "tests": "Created the Python 3.12 environment with uv after python3 -m venv failed because ensurepip is unavailable; installed requirements-rig-test.txt. Passed: python -m unittest discover -s tests -p 'test_animation3d_partner_gaze.py' -v (10); python -m unittest discover -s tests -p 'test_skill_manifest.py' -v (21); python scripts/test_rig_gate.py animation-ik (348); git diff --check. During regression development, the first focused run failed because the test named nonexistent eye b3; the next failed because the chain fixture did not permit both eyes to solve. The test now uses two valid independent sibling eye joints and passes. No tests were skipped or left unrun for these changes.",
+  "left": []
+}

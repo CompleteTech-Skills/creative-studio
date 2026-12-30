@@ -98,6 +98,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Validate Camera3D stereo rigs, cubemaps, VR180 and 360 panoramas without rendering. | Contract only | `camera3d_stereo.py validate --file FILE` | [Stereo and 360 panorama contracts](../references/camera3d-stereo-contracts.md) |
 | Describe cinematic effect stacks, immutable references and allowed operations without executing effects. | Contract only | `cinematics3d_contracts.py --validate FILE` | [Effects](../references/cinematics3d-contracts.md) |
 | Validate Render3D requests and freeze rig or Scene3D dependencies with project, scene, shot and camera IDs. | Works | `render3d.py snapshot-rig`, `snapshot-scene` | [Snapshots](../references/render3d-contracts.md) |
+| Preview a saved Render3D pass with explicit display mappings and bounded PNG output. | Works | `render3d.py preview` | [Preview](../references/render3d-preview.md) |
 | Independently verify supplied PNG or EXR outputs. | Works | `render3d_verify` | [Verification](../references/render3d-verification.md) |
 | Compare supplied RGBA arrays across explicitly tagged CPU and GPU devices with RMSE, SSIM and silhouette admission thresholds; synthetic comparisons do not prove real GPU rendering. | Works | `render3d_determinism` | [Verification](../references/render3d-verification.md) |
 | Edit a complete 3D scene interactively. | Planned | None | [Scene scope](../references/scene3d-service.md) |
