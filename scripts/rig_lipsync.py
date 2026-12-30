@@ -137,7 +137,7 @@ def _key_count(meshes, bindings, frames):
     return keys or 2  # Neutral rotation when all morph tracks are omitted.
 
 
-def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
+def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcript=None):
     """Build a validated clip with exact sample-count duration at integer FPS.
 
     Analysis uses 30 ms windows centered on frame times, with per-channel power
@@ -186,6 +186,98 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
         previous_active = active
         previous = time
 
+    if transcript is not None:
+        from rig_lipsync_alignment import align_transcript
+        # Boundaries come from the same measured activity used by the audio-only
+        # path. A transcript cannot create motion where the WAV is silent.
+        active_times = []
+        for time, amounts in zip(times, frames):
+            if 1. - amounts['viseme-sil'] > .04:
+                active_times.append(time)
+        windows = []
+        if active_times:
+            begin = prior = active_times[0]
+            for point in active_times[1:]:
+                if point - prior > .09:
+                    windows.append((begin, min(duration, prior + .03)))
+                    begin = point
+                prior = point
+            windows.append((begin, min(duration, prior + .03)))
+        try:
+            cues, _warnings = align_transcript(transcript, duration, windows)
+        except (TypeError, ValueError) as exc:
+            raise RigError('RIG_LIPSYNC_TRANSCRIPT', 'Transcript is malformed or unsupported.') from None
+        return timed_cues_to_clip(rig, cues, duration, fps=fps, identifier=identifier)
+
+    require(_key_count(rig.geometry.meshes, bindings, frames) <= limits['keyframes'],
+            'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
+    poses = []
+    for amounts in frames:
+        pose = neutral_pose(rig.skeleton)
+        for semantic, targets in bindings.items():
+            for mesh, name, weight in targets:
+                pose['morphs'].setdefault(mesh, {})[name] = amounts.get(semantic, 0.) * weight
+        poses.append(pose)
+    return clip_from_poses(rig, identifier, times, poses, fps=fps)
+
+
+def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-lipsync'):
+    """Convert timed ``{start, end, viseme}`` cues into a validated rig clip.
+
+    Cue values are bounded, smoothed at their edges, and gated by the WAV
+    speech windows supplied by the caller. The final key is exactly duration.
+    """
+    from rig_contracts import DEFAULT_LIMITS
+    limits = rig.manifest.get('limits') or DEFAULT_LIMITS
+    require(type(fps) is int and 1 <= fps <= min(60, limits['fps']),
+            'RIG_LIPSYNC_FPS', 'FPS must be a supported positive integer.')
+    require(type(duration) in (int, float) and math.isfinite(duration) and duration > 0
+            and duration <= min(120, limits['duration']), 'RIG_LIPSYNC_DURATION',
+            'Cue duration is invalid or exceeds the animation limit.')
+    bindings, incompatible = _bindings(rig)
+    allowed = set(VISEMES)
+    validated = []
+    require(isinstance(cues, (list, tuple)), 'RIG_LIPSYNC_TRANSCRIPT', 'Cues must be an ordered list.')
+    for cue in cues:
+        require(isinstance(cue, dict) and set(cue) == {'start', 'end', 'viseme'}
+                and type(cue['start']) in (int, float) and type(cue['end']) in (int, float)
+                and math.isfinite(cue['start']) and math.isfinite(cue['end'])
+                and 0 <= cue['start'] < cue['end'] <= duration and cue['viseme'] in allowed,
+                'RIG_LIPSYNC_TRANSCRIPT', 'Timed cue is malformed or outside the audio duration.')
+        require(not validated or cue['start'] >= validated[-1]['end'], 'RIG_LIPSYNC_TRANSCRIPT',
+                'Timed cues must be ordered and non-overlapping.')
+        validated.append(cue)
+    count = math.ceil(duration * fps)
+    times = [i / fps for i in range(count) if i / fps < duration] + [duration]
+    frames = []
+    for time in times:
+        # A short cosine edge ramp avoids hard viseme changes. Silence is the
+        # default, and jaw opening follows only authored open-vowel cues.
+        amounts = {'viseme-' + name: 0. for name in VISEMES}
+        amounts['viseme-sil'] = 1.
+        amounts['jaw-open'] = 0.
+        for cue in validated:
+            if cue['start'] <= time <= cue['end']:
+                edge = min(1., (time - cue['start']) / .04, (cue['end'] - time) / .04)
+                value = max(0., edge)
+                semantic = 'viseme-' + cue['viseme']
+                amounts[semantic] = value
+                amounts['viseme-sil'] = 1. - value
+                if cue['viseme'] in ('aa', 'E', 'ih', 'oh', 'ou'):
+                    amounts['jaw-open'] = value
+                break
+        frames.append(amounts)
+    previous = set()
+    for amounts in frames:
+        active = {name for name in bindings if amounts.get(name, 0.) > 0
+                  and any(weight > 0 for _, _, weight in bindings[name])}
+        # Test both endpoints because LINEAR interpolation activates controls
+        # between samples as well.
+        segment = previous | active
+        for name in segment:
+            require(not set(incompatible[name]) & segment, 'RIG_EXPRESSION_CONFLICT',
+                    'Incompatible facial expressions were combined.', asset=name)
+        previous = active
     require(_key_count(rig.geometry.meshes, bindings, frames) <= limits['keyframes'],
             'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
     poses = []
