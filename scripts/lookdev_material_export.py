@@ -84,8 +84,8 @@ def export_materials(geometry, registry, bindings, destination, *, mesh_to_world
         if diagonal:
             node_by_id[mesh_id]['scale'] = [matrix[i][i] for i in range(3)]
         else:
-            node_by_id[mesh_id]['matrix'] = [matrix[row][column]
-                                             for column in range(3) for row in range(3)] + [0, 0, 0, 1]
+            node_by_id[mesh_id]['matrix'] = [value for column in range(3)
+                                             for value in (*[matrix[row][column] for row in range(3)], 0)] + [0, 0, 0, 1]
     if used:
         builder.json['extensionsUsed'] = sorted(set(builder.json.get('extensionsUsed', [])) | used)
 

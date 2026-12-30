@@ -61,6 +61,12 @@ class ExportTests(unittest.TestCase):
    export_materials(self.geo,self.reg,{'shell':self.pa,'trim':self.pa},self.out,mesh_to_world={'shell':[[1,0],[0,1]]})
   self.assertFalse(self.out.exists()); self.assertFalse(self.out.with_suffix('.glb.loss.json').exists())
 
+ def test_rotated_transform_is_column_major_4x4(self):
+  rotation=[[0,-1,0],[1,0,0],[0,0,1]]
+  export_materials(self.geo,self.reg,{'shell':self.pa,'trim':self.rb},self.out,mesh_to_world={'shell':rotation})
+  nodes={node['name']:node for node in read_gltf(self.out).json['nodes']}
+  self.assertEqual(nodes['shell']['matrix'],[0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1])
+
  def test_volume_thickness_conversion_is_per_mesh_transform(self):
   self.a['surface'].update(transmission=.9,volume={'thickness_meters':.08,'attenuation_distance_meters':2.,'attenuation_color':[.8,.9,1.]})
   reg=Registry([('paint.json',canonical_bytes(self.a))]); pin=reference(self.a,'paint.json')

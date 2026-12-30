@@ -85,8 +85,9 @@ def apply_caustics_overlay(rgb, depth, world_matrix, scale, intensity, mask=None
     ``world_matrix`` maps (pixel-center x, pixel-center y, registered camera
     distance, 1) to world coordinates. The depth calibration must use an
     orthographic or affine pixel-to-world projection; perspective camera
-    intrinsics are not part of this interface. ``scale`` is cycles per world
-    unit, and ``intensity`` is a nonnegative linear-light additive strength.
+    intrinsics are not part of this interface. ``scale`` is radians per world unit
+    (scale / 2π cycles per unit along the first band’s x direction), and
+    ``intensity`` is a nonnegative linear-light additive strength.
     """
     import numpy as np
 
