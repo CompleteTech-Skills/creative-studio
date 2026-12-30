@@ -288,7 +288,8 @@ def export_glb_lines(contours):
             raise ValueError('Contour coordinates are not representable as GLB float32') from exc
         if not all(math.isfinite(value) for value in decoded):
             raise ValueError('Contour coordinates are not representable as GLB float32')
-        if any(decoded[index * 3 + 1] != record['level']
+        packed_level = struct.unpack('<f', struct.pack('<f', record['level']))[0]
+        if any(decoded[index * 3 + 1] != packed_level
                for index in range(len(positions))):
             raise ValueError('Contour elevation is not representable consistently as GLB float32')
         offset = len(binary)

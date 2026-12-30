@@ -320,6 +320,18 @@ class TerrainContoursTest(unittest.TestCase):
                 for value, coordinate in zip(got, expected):
                     self.assertAlmostEqual(value, coordinate, places=5)
 
+    def test_glb_accepts_decimal_contour_interval(self):
+        terrain = Heightfield(width=4, depth=4, resolution=5, elevation=1,
+                              heights=[[x * .05 for x in range(5)] for _ in range(5)])
+        contours = extract_contours(terrain, .1)
+        decimal_contours = [contour for contour in contours if contour['level'] == .1]
+        self.assertEqual(len(decimal_contours), 1)
+        gltf, decoded = decode_glb_lines(export_glb_lines(decimal_contours))
+        self.assertEqual(gltf['meshes'][0]['primitives'][0]['extras']['level'], .1)
+        self.assertEqual(len(decoded), 1)
+        self.assertTrue(all(point[1] == struct.unpack('<f', struct.pack('<f', .1))[0]
+                            for point in decoded[0]))
+
     def test_multiple_disconnected_closed_rings_remain_separate(self):
         n, width, depth = 33, 16, 8
         heights = []
