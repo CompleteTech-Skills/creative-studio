@@ -132,7 +132,8 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Build two procedural robots, a lab and a key as test assets. | Works | `director_assets.py` | [Assets](../references/director-assets.md) |
 | Track identity revisions, migrate bindings and compare actual geometry, materials and landmarks. | Works | `continuity_registry.py`, `continuity_inspection.py` | [Identities](../references/continuity-contracts.md), [inspection](../references/continuity-inspection.md), [checks](../references/continuity-capability-admission.md) |
 | Describe continuity events and snapshots. | Contract only | `continuity_contracts.py` | [Records](../references/continuity-contracts.md) |
-| Replay continuity across shots. | Planned | None | [Timelines](../references/continuity-temporal.md) |
+| Map exact shot frame boundaries to presentation and independently authored story time, retaining world, timeline and branch identity. | Partial | `continuity_time.py` | [Time mapping](../references/continuity-time.md) |
+| Replay continuity events across shots. | Planned | None | [Timelines](../references/continuity-temporal.md) |
 | Direct an entire 3D film from an unrestricted request. | Planned | None | [Director audit for issue #23](../references/director-baseline.md), [remaining work](../references/director-requirements-map.md) |
 | Draw manifest dependencies as Mermaid or Graphviz DOT. | Works | `studio_graph_viz.py` | [Graphs](../references/3d-foundations.md) |
 | Store finished outputs locally and restore them under size and entry limits. | Works | `studio_artifact_cache.ArtifactCache` | [Cache](../references/studio-artifact-cache.md) |
