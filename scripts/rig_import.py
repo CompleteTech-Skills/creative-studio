@@ -286,7 +286,7 @@ def _rest_worlds(nodes, parents, order, source, repair_nodes=None):
     Only selected near-uniform scales are averaged; every joint keeps its source
     position. Larger scale differences and reflections stay unchanged.
     """
-    result = {}
+    result = {};changed = False
     for i in order:
         linear = node_matrix(nodes[i])[:3, :3]
         lengths = np.linalg.norm(linear, axis=0)
@@ -297,8 +297,9 @@ def _rest_worlds(nodes, parents, order, source, repair_nodes=None):
         moved = np.linalg.norm(clean[:3, :3]-source[i][:3, :3], axis=0)
         # Written so that an overflow to NaN also keeps the source, which is then refused.
         if not np.all(moved <= AXIS_DRIFT*np.linalg.norm(source[i][:3, :3], axis=0)):return source, False
+        if (repair_nodes is None or i in repair_nodes) and np.any(moved > 0):changed = True
         result[i] = clean
-    return result, True
+    return result, changed
 
 
 def _import_skeleton(document: GltfDocument, parents, world, order, scale, repair=False, repair_nodes=None):

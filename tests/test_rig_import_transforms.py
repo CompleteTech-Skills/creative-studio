@@ -6,9 +6,10 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 
-from rig_gltf import GltfBuilder, export_geometry, node_matrix
+from rig_gltf import GltfBuilder, export_geometry, node_matrix, read_gltf, scene_graph
 from rig_contracts import merge_limits
-from rig_import import _consistent_bind_shapes, _preserves_morph_winding, load_character_model
+from rig_import import (_consistent_bind_shapes, _preserves_morph_winding, _scale_noise_ancestors,
+                        load_character_model)
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
 from rig_math import axis_angle, decompose, qmatrix
@@ -894,7 +895,8 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         self.positions = np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1.]])
 
     def chain(self, scales, *, matrix=False, clip=None, turns=None, skew=False, all_scales=False,
-              scale_clips=(), translation_clip=None, child_translation=None, offset=(0., .25, .1)):
+              scale_clips=(), translation_clip=None, child_translation=None, offset=(0., .25, .1),
+              extra_nodes=()):
         """Skin one triangle to a bone chain; by default every child bends away from its parent."""
         turns = [0.]+[.8]*(len(scales)-1) if turns is None else turns
         builder = GltfBuilder();nodes = [];world = np.eye(4);inverse = []
@@ -914,8 +916,13 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                           WEIGHTS_0=builder.accessor([[1, 0, 0, 0]]*3, 'VEC4'))
         builder.json['meshes'] = [dict(primitives=[dict(attributes=attributes, indices=builder.accessor([0, 1, 2], 'SCALAR', 5123))])]
         builder.json['skins'] = [dict(joints=list(range(len(scales))), inverseBindMatrices=builder.accessor(inverse, 'MAT4'))]
-        builder.json['nodes'] = nodes+[dict(mesh=0, skin=0)]
-        builder.json['scenes'] = [dict(nodes=[0, len(nodes)])]
+        mesh_node = len(nodes)
+        builder.json['nodes'] = nodes+[dict(mesh=0, skin=0)]+list(extra_nodes)
+        extra_start = mesh_node+1
+        extra_children = {child for node in extra_nodes for child in node.get('children', [])}
+        extra_roots = [node_id for node_id in range(extra_start, len(builder.json['nodes']))
+                       if node_id not in extra_children]
+        builder.json['scenes'] = [dict(nodes=[0, mesh_node]+extra_roots)]
         if clip:
             interpolation, times, keys = clip
             sampler = dict(input=builder.accessor(times, 'SCALAR', bounds=True), output=builder.accessor(keys, 'VEC3'), interpolation=interpolation)
@@ -1050,6 +1057,21 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                               scale['target']: {'scale': evaluate_track(scale, time).tolist()}}}
             for world in evaluate_fk(model.skeleton, pose).values():
                 decompose(world)
+
+    def test_unrelated_scene_scale_noise_does_not_repair_clean_skeleton_animation(self):
+        path = self.chain(
+            [[1, 1, 1], [1, 1, 1]], turns=[0., 0.],
+            extra_nodes=[dict(scale=BLENDER_SCALE, children=[4]),
+                         dict(rotation=axis_angle([0, 0, 1], .8).tolist())],
+            scale_clips=[(0, ('LINEAR', [0., 1.], [[1., 1., 1.], [0., 1., 1.]]))])
+        document = read_gltf(path)
+        parents, _, order = scene_graph(document)
+        self.assertIn(3, _scale_noise_ancestors(document.json['nodes'], parents, order))
+
+        model = load_character_model(path)
+        self.assertFalse(any('evened out' in warning for warning in model.report['warnings']))
+        track = next(track for track in model.clips['move']['tracks'] if track['path'] == 'scale')
+        np.testing.assert_array_equal(track['values'], [[1., 1., 1.], [0., 1., 1.]])
 
     def test_rest_shear_fallback_repairs_unselected_animated_scale_ancestors(self):
         noisy = [1.0000143, 1., 1.0000235]
