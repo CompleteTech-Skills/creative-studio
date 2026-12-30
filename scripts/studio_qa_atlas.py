@@ -6,8 +6,10 @@ import stat
 
 from PIL import Image
 
+from decimal import Decimal
+
 from rig_errors import RigError, decode_json
-from studio_qa_contracts import MAX_BYTES, validate_rubric
+from studio_qa_contracts import MAX_BYTES, decimal_number, validate_rubric
 from studio_qa_runner import measure_atlas
 
 SUPPORTED_RULES = {'transparent_zero_rgb', 'core_component_count', 'cell_margin_bleed'}
@@ -23,9 +25,22 @@ def _read_rubric(path):
         data = stream.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise RigError('STUDIO_QA_LIMIT', 'Rubric exceeds the byte limit.', stage='studio-qa')
-    document = decode_json(data, max_bytes=MAX_BYTES)
+    document = decode_json(data, max_bytes=MAX_BYTES, parse_float=decimal_number)
     validate_rubric(document)
-    return document
+    return _json_numbers(document)
+
+
+def _json_numbers(value):
+    """Convert validated Decimal values to numbers json.dumps can emit."""
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _json_numbers(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_json_numbers(child) for child in value]
+    return value
 
 
 def _active_cells(measurements):

@@ -57,6 +57,19 @@ class AtlasCliIntegration(unittest.TestCase):
             self.fail(f'CLI did not emit JSON: {exc}; stderr={result.stderr!r}; stdout={result.stdout!r}')
         return result, report
 
+    def run_atlas_bytes(self, image, rubric_bytes, profile_doc=None):
+        atlas_path = self.directory / 'sheet.png'
+        image.save(atlas_path)
+        rubric_path = self.directory / 'rubric.json'
+        rubric_path.write_bytes(rubric_bytes)
+        command = [sys.executable, str(CLI), 'atlas', '--atlas', str(atlas_path),
+                   '--rubric', str(rubric_path)]
+        if profile_doc is not None:
+            profile_path = self.write_json('profile.json', profile_doc)
+            command += ['--profile', str(profile_path)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        return result, json.loads(result.stdout)
+
     def test_end_vision_index_describes_both_evidence_scopes(self):
         index = (ROOT / 'references' / 'end-vision-index.md').read_text(encoding='utf-8')
         self.assertIn("the rubric's `evidence_scope` (`fixture_gate` or `production_visual_review`)", index)
@@ -75,6 +88,22 @@ class AtlasCliIntegration(unittest.TestCase):
         self.assertEqual(report['status'], 'passed')
         self.assertEqual(report['evidence_scope'], 'fixture_gate')
         self.assertIn('visual', report.get('meaning', report.get('evidence_note', '')).lower())
+
+    def test_non_integral_thresholds_are_rejected_without_float_rounding(self):
+        image = Image.new('RGBA', (16, 8))
+        ImageDraw.Draw(image).rectangle((2, 2, 5, 5), fill=(255, 0, 0, 255))
+        cases = (
+            b'{"rule":"transparent_zero_rgb","threshold":{"max_pixels":1.0000000000000001}}',
+            b'{"rule":"core_component_count","threshold":{"min":1.0000000000000001,"max":2}}',
+            b'{"rule":"cell_margin_bleed","threshold":{"min_margin_px":1.0000000000000001}}',
+        )
+        for rule_json in cases:
+            with self.subTest(rule=rule_json):
+                raw = (b'{"kind":"studio-qa-rubric","schema_version":1,"evidence_scope":"fixture_gate",'
+                       b'"rules":[{"id":"x",' + rule_json + b'}]}')
+                result, report = self.run_atlas_bytes(image, raw, profile())
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(report['status'], 'invalid')
 
     def test_transparent_colored_pixel_in_unused_cell_fails_alpha_rule(self):
         image = Image.new('RGBA', (16, 8))
