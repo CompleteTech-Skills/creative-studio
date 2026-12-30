@@ -171,7 +171,12 @@ def check_clearance(runs, required_clearance_m=0, max_pairs=MAX_PAIRS):
                         for run, tangent in ((first, u), (second, v)):
                             if run[3] is not None:
                                 envelope += _ribbon_support(run[3], tangent, direction)
-                        radius = envelope + (second[2] if first[3] is not None else first[2])
+                        if first[3] is None:
+                            radius = envelope + first[2]
+                        elif second[3] is None:
+                            radius = envelope + second[2]
+                        else:
+                            radius = envelope
                     gap = distance - radius
                     if gap <= 0 and (distance == 0 or (first[3] is None and second[3] is None)):
                         status = 'intersection'

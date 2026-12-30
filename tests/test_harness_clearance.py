@@ -89,6 +89,19 @@ class HarnessClearanceTests(unittest.TestCase):
         self.assertAlmostEqual(contact['min_separation_m'], .4)
         self.assertEqual(contact['status'], 'warning')
 
+    def test_parallel_ribbons_do_not_count_circumradius_twice(self):
+        def ribbon(wire_id, z):
+            return {'wire_id': wire_id, 'frame': 'board_local_m',
+                    'path_m': [(0, 0, z), (2, 0, z)],
+                    'ribbon': {'width_m': 1.0, 'thickness_m': .02,
+                               'width_axis': (0, 1, 0)}}
+
+        reports = check_clearance([ribbon('lower', 0), ribbon('upper', .4)],
+                                  required_clearance_m=.05)
+        parallel = pair_report(reports, 'lower', 'upper')
+        self.assertAlmostEqual(parallel['min_separation_m'], .4)
+        self.assertEqual(parallel['status'], 'clear')
+
     def test_result_order_is_independent_of_run_order(self):
         a = wire('a', [(-1, 0, 0), (1, 0, 0)], .1)
         b = wire('b', [(0, -.5, 0), (0, .5, 0)], .1)
