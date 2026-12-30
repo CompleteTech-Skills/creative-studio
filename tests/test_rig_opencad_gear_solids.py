@@ -2,6 +2,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from opencad_gears import gear_profile, gear_solid, spur_pair
@@ -46,6 +47,20 @@ def inside(p, polygon):
 
 
 class GearSolidTests(unittest.TestCase):
+    def test_triangle_budget_includes_both_caps(self):
+        args = (0.002, 16, 0.006, 0.004)
+        n = len(gear_profile(0.002, 16, samples=2))
+        expected = 4 * n * 2
+        with patch('opencad_gears.MAX_SOLID_TRIANGLES', expected):
+            self.assertEqual(len(gear_solid(*args, samples=2)['triangles']), expected)
+        with patch('opencad_gears.MAX_SOLID_TRIANGLES', expected - 1):
+            with self.assertRaisesRegex(ValueError, 'triangle limit'):
+                gear_solid(*args, samples=2)
+
+    def test_reported_large_solid_exceeds_triangle_budget(self):
+        with self.assertRaisesRegex(ValueError, 'triangle limit'):
+            gear_solid(0.002, 16, 0.997, 0.004, helix_angle_deg=40)
+
     def test_dimensions_bore_and_closed_oriented_positive_volume(self):
         width, bore = 0.006, 0.004
         mesh = gear_solid(0.002, 16, width, bore, samples=8)

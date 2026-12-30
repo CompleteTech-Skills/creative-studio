@@ -119,7 +119,7 @@ def gear_solid(module_m, teeth_z, face_width_m, bore_diameter_m,
     intervals = max(1, math.ceil(abs(twist) / math.radians(max_twist_step_deg)))
     layers = intervals + 1
     n = len(profile)
-    triangle_count = 4 * n * (layers - 1) + 2 * n
+    triangle_count = 4 * n * layers
     if triangle_count > MAX_SOLID_TRIANGLES:
         raise ValueError('solid exceeds triangle limit')
 
