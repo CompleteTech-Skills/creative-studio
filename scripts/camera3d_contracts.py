@@ -423,11 +423,19 @@ def validate(value, kind=None):
     return value
 
 
+class DocumentSymlinkError(ValueError):
+    """The input document is a symbolic link."""
+
+
+class DocumentSizeError(ValueError):
+    """The input document exceeds the bounded read limit."""
+
+
 def _read_payload(path):
     """Read at most 8 MiB from an admitted regular binary file descriptor."""
     path = Path(path)
     if path.is_symlink():
-        raise ValueError('camera3d rejects symlink document files')
+        raise DocumentSymlinkError('camera3d rejects symlink document files')
     flags = os.O_RDONLY | getattr(os,'O_BINARY',0) | getattr(os,'O_NONBLOCK',0) | getattr(os,'O_NOFOLLOW',0)
     descriptor = os.open(path,flags)
     with os.fdopen(descriptor,'rb') as stream:
@@ -435,10 +443,10 @@ def _read_payload(path):
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError('camera3d document requires a regular file')
         if metadata.st_size > MAX_BYTES:
-            raise ValueError('camera3d document exceeds 8 MiB')
+            raise DocumentSizeError('camera3d document exceeds 8 MiB')
         payload = stream.read(MAX_BYTES+1)
     if len(payload) > MAX_BYTES:
-        raise ValueError('camera3d document exceeds bounded read')
+        raise DocumentSizeError('camera3d document exceeds bounded read')
     return payload
 
 
