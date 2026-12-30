@@ -64,7 +64,7 @@ export function createParametricControls({root, parameters, rebuild, debounceMs 
     range.id = `param-range-${name}`; rangeLabel.htmlFor = range.id; range.setAttribute('aria-label', name);
     const numberLabel = document.createElement('label'); numberLabel.textContent = `${name} value`;
     const number = document.createElement('input'); number.type = 'number'; number.min = String(spec.min); number.max = String(spec.max); number.step = 'any'; number.value = String(spec.default); number.disabled = spec.min === spec.max;
-    number.id = `param-number-${name}`; numberLabel.htmlFor = number.id; number.setAttribute('aria-label', name);
+    number.id = `param-number-${name}`; numberLabel.htmlFor = number.id;
     const message = document.createElement('span'); message.id = `param-error-${name}`; message.className = 'parametric-error'; range.setAttribute('aria-describedby', message.id); number.setAttribute('aria-describedby', message.id);
     range.addEventListener('input', () => update(name, range.value, range));
     number.addEventListener('input', () => update(name, number.value, number));

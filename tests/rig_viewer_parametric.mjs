@@ -28,17 +28,25 @@ function setup(rebuild, debounceMs=5) {
   const controls=createParametricControls({root,parameters,rebuild,debounceMs});
   return {root,parameters,original,controls};
 }
+function accessibleName(root, item) {
+  const explicit=item.getAttribute('aria-label');
+  if (explicit) return explicit;
+  const label=root.querySelectorAll('label').find(candidate=>candidate.htmlFor===item.id);
+  return label?.textContent||'';
+}
 function input(root, type, label) {
-  const found=root.querySelectorAll('input').find(item=>item.type===type&&item.getAttribute?.('aria-label')===label);
+  const found=root.querySelectorAll('input').find(item=>item.type===type&&accessibleName(root,item)===label);
   assert.ok(found, `missing ${type} input ${label}`); return found;
 }
 
 try {
   const calls=[];
   const {root,parameters,original,controls}=setup(value=>{calls.push(value); return {metrics:{triangles:12}};});
-  const widthRange=root.querySelectorAll('input').find(item=>item.type==='range'&&item.getAttribute('aria-label')==='width');
-  const widthNumber=root.querySelectorAll('input').find(item=>item.type==='number'&&item.getAttribute('aria-label')==='width');
+  const widthRange=input(root,'range','width');
+  const widthNumber=input(root,'number','width value');
   assert.ok(widthRange&&widthNumber, 'each numeric parameter has labeled range and number inputs');
+  assert.equal(accessibleName(root,widthRange),'width');
+  assert.equal(accessibleName(root,widthNumber),'width value');
   assert.equal(widthRange.min,'1.25'); assert.equal(widthRange.max,'4.75');
   assert.equal(widthNumber.min,'1.25'); assert.equal(widthNumber.max,'4.75');
   assert.equal(widthRange.value,'2.5');
@@ -47,7 +55,7 @@ try {
   widthRange.value='4.75'; widthRange.dispatch('input'); await wait(15);
   assert.equal(calls.at(-1).width,4.75, 'maximum bound is inclusive');
   assert.equal(widthNumber.value,'4.75', 'range and number fields stay synchronized');
-  assert.equal(root.querySelectorAll('input').filter(item=>item.getAttribute('aria-label')==='fixed').every(item=>item.disabled),true);
+  assert.equal(root.querySelectorAll('input').filter(item=>accessibleName(root,item)==='fixed'||accessibleName(root,item)==='fixed value').every(item=>item.disabled),true);
   const before=calls.length;
   widthNumber.value='4.751'; widthNumber.dispatch('input'); await wait(15);
   assert.equal(calls.length,before, 'out-of-range text does not rebuild');
@@ -60,7 +68,7 @@ try {
   let resolveFirst;
   const results=[];
   const stale=setup(value=>new Promise(resolve=>{results.push(value.width); if(value.width===3) resolveFirst=resolve; else resolve({metrics:{triangles:value.width},errors:[]});}),3);
-  const slider=stale.root.querySelectorAll('input').find(item=>item.type==='range'&&item.getAttribute('aria-label')==='width');
+  const slider=input(stale.root,'range','width');
   slider.value='3'; slider.dispatch('input'); await wait(8);
   slider.value='4'; slider.dispatch('input'); await wait(8);
   assert.deepEqual(results,[3,4], 'a short slider burst is coalesced to its final value');
@@ -70,7 +78,7 @@ try {
   stale.controls.destroy();
 
   const rejected=setup(()=>Promise.reject(new Error('build rejected')),1);
-  const rejectedRange=rejected.root.querySelectorAll('input').find(item=>item.type==='range'&&item.getAttribute('aria-label')==='width');
+  const rejectedRange=input(rejected.root,'range','width');
   rejectedRange.value='3'; rejectedRange.dispatch('input'); await wait(10);
   assert.ok(rejected.root.textContent.includes('build rejected'), 'callback rejection appears as a validation/build error');
 
