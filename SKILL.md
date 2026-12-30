@@ -118,11 +118,12 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 ## 3D document foundations
 
 Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. Each foundation validates its own contracts. None is a full generator, editor, scheduler or renderer.
+- [Preview selected continuity revision migrations](references/continuity-migration-preview.md).
 
 - **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
 - [Director laboratory performance](references/director-performance.md)
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
-- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md).
+- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md); see [CAD feature analysis](references/model3d/cad-feature-analysis.md).
 - **Materials** — Validate [PBR presets](references/pbr-material-presets.md) with `python scripts/pbr_library_contracts.py validate --file FILE`. See [procedural textures](references/lookdev-procedural-textures.md).
 - [Plant contracts](references/botany-contracts.md) — `python scripts/botany.py validate --file FILE`.
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).

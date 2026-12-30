@@ -469,50 +469,77 @@ class IdentityRegistry:
         verify_references(self.asset_root, document)
         return dict(document=document, sha256=row[1])
 
+    @staticmethod
+    def _validate_migration_selection(instance_ids, expected_sha256):
+        _sha(expected_sha256)
+        if (not isinstance(instance_ids, list) or not instance_ids or len(instance_ids) > 4096
+                or any(not isinstance(x, str) for x in instance_ids) or len(set(instance_ids)) != len(instance_ids)):
+            raise ValueError('CONTINUITY_SELECTION: unique nonempty bounded instance selection required')
+
+    def _selected_migration_plan(self, project_id, instance_ids, target_revision_id, expected_sha256):
+        """Validate and construct a deterministic proposal in a caller transaction."""
+        self._validate_migration_selection(instance_ids, expected_sha256)
+        target = self.revision(target_revision_id)
+        if target['deprecated']:
+            raise ValueError('CONTINUITY_DEPRECATED: cannot migrate to deprecated revision')
+        verified = {target_revision_id: target}
+        before = self._bindings(project_id, verified=verified)
+        if before['sha256'] != expected_sha256:
+            raise ValueError('CONTINUITY_CONFLICT: stale selected-version migration')
+        bindings = deepcopy(before['document'])
+        by_id = {x['instance_id']: x for x in bindings['instances']}
+        selected = set(instance_ids)
+        if not selected <= set(by_id):
+            raise ValueError('CONTINUITY_SELECTION: unknown selected instance')
+        doc = target['document']
+        target_pin = dict(identity_id=doc['identity_id'], revision_id=doc['revision_id'],
+                          semantic_version=doc['semantic_version'], sha256=target['sha256'])
+        proposed = []
+        for name in sorted(selected):
+            current = by_id[name]['revision']
+            if current['identity_id'] != doc['identity_id']:
+                raise ValueError('CONTINUITY_IDENTITY: migration cannot change logical identity')
+            old = verified[current['revision_id']]['document']
+            # Until geometry/rig adapter acceptance is implemented, migration
+            # may only rebind a metadata revision of exactly the same native
+            # structural payload. Changed assets require real compatibility
+            # inspection, never a name/ID-only substitution.
+            structural = ('asset', 'dependencies', 'geometry', 'components', 'materials', 'textures', 'rig', 'skin_weights',
+                          'morphs', 'attachments', 'coordinates', 'rest_pose', 'bounds')
+            if any(old[key] != doc[key] for key in structural):
+                raise ValueError('CONTINUITY_ADAPTER_REQUIRED: changed native structure needs verified compatibility adapter')
+            proposed.append(dict(instance_id=name, before=deepcopy(current), after=deepcopy(target_pin)))
+            by_id[name]['revision'] = deepcopy(target_pin)
+        bindings = validate_document(bindings, 'bindings')
+        self._validate_pins(bindings, allow_deprecated=True, verified=verified)
+        return dict(starting_sha256=before['sha256'], target_pin=target_pin,
+                    instances=proposed, unchanged_instance_ids=sorted(set(by_id) - selected),
+                    proposed_bindings_sha256=digest(bindings), _bindings=bindings)
+
+    def preview_migrate_selected(self, project_id, instance_ids, target_revision_id, *, expected_sha256):
+        """Return a read-only proposal for selected sidecar pin migration."""
+        with self._transaction():
+            plan = self._selected_migration_plan(project_id, instance_ids, target_revision_id, expected_sha256)
+        plan.pop('_bindings')
+        return plan
+
     def migrate_selected(self, project_id, instance_ids, target_revision_id, *, expected_sha256):
         """Atomically migrate only selected sidecar pins, never native v1 scenes.
 
         Native scene/rig compatibility admission belongs to tested adapters in
         later integration tasks. Here the only permitted change is an exact
         approved version of the same logical identity, no entity/shot rebinding.
+        All preview checks are repeated in the write transaction.
         """
-        _sha(expected_sha256)
-        if (not isinstance(instance_ids, list) or not instance_ids or len(instance_ids) > 4096
-                or any(not isinstance(x, str) for x in instance_ids) or len(set(instance_ids)) != len(instance_ids)):
-            raise ValueError('CONTINUITY_SELECTION: unique nonempty bounded instance selection required')
+        # Retain the existing fast rejection before taking the write lock; the
+        # shared planner below rereads this exact target after BEGIN IMMEDIATE.
         target = self.revision(target_revision_id)
         if target['deprecated']:
             raise ValueError('CONTINUITY_DEPRECATED: cannot migrate to deprecated revision')
         with self._transaction():
-            target = self.revision(target_revision_id)
-            if target['deprecated']:
-                raise ValueError('CONTINUITY_DEPRECATED: revision deprecated during migration')
-            verified = {target_revision_id: target}
-            before = self._bindings(project_id, verified=verified)
-            if before['sha256'] != expected_sha256:
-                raise ValueError('CONTINUITY_CONFLICT: stale selected-version migration')
-            bindings = deepcopy(before['document'])
-            by_id = {x['instance_id']: x for x in bindings['instances']}
-            if not set(instance_ids) <= set(by_id):
-                raise ValueError('CONTINUITY_SELECTION: unknown selected instance')
-            doc = target['document']
-            for name in instance_ids:
-                if by_id[name]['revision']['identity_id'] != doc['identity_id']:
-                    raise ValueError('CONTINUITY_IDENTITY: migration cannot change logical identity')
-                old = verified[by_id[name]['revision']['revision_id']]['document']
-                # Until geometry/rig adapter acceptance is implemented, migration
-                # may only rebind a metadata revision of exactly the same native
-                # structural payload. Changed assets require real compatibility
-                # inspection, never a name/ID-only substitution.
-                structural = ('asset', 'dependencies', 'geometry', 'components', 'materials', 'textures', 'rig', 'skin_weights',
-                              'morphs', 'attachments', 'coordinates', 'rest_pose', 'bounds')
-                if any(old[key] != doc[key] for key in structural):
-                    raise ValueError('CONTINUITY_ADAPTER_REQUIRED: changed native structure needs verified compatibility adapter')
-                by_id[name]['revision'] = dict(identity_id=doc['identity_id'], revision_id=doc['revision_id'],
-                    semantic_version=doc['semantic_version'], sha256=target['sha256'])
-            bindings = validate_document(bindings, 'bindings')
-            self._validate_pins(bindings, allow_deprecated=True, verified=verified)
-            checksum = digest(bindings)
+            plan = self._selected_migration_plan(project_id, instance_ids, target_revision_id, expected_sha256)
+            bindings = plan['_bindings']
+            checksum = plan['proposed_bindings_sha256']
             self.db.execute('UPDATE projects SET document=?,hash=? WHERE id=?', (canonical_bytes(bindings), checksum, project_id))
             self._history('migrate-selected', project_id, dict(before_sha256=expected_sha256, after_sha256=checksum,
                 instance_ids=sorted(instance_ids), target_revision_id=target_revision_id))
