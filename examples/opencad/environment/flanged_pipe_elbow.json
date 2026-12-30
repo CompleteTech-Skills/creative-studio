@@ -1,0 +1,12 @@
+{
+  "bore_diameter_mm": 40,
+  "wall_thickness_mm": 4,
+  "bend_radius_mm": 80,
+  "pipe_length_mm": 60,
+  "flange_outer_diameter_mm": 100,
+  "flange_thickness_mm": 10,
+  "bolt_circle_diameter_mm": 80,
+  "bolt_hole_diameter_mm": 10,
+  "bolt_count": 8,
+  "resolution": 48
+}
