@@ -2,10 +2,171 @@ import math
 import unittest
 import xml.etree.ElementTree as ET
 
-from scripts.opencad_sheetmetal import Flange, SheetMetalSpec, unfold, to_svg
+from scripts.opencad_sheetmetal import (
+    Bend, FlatPattern, Flange, SheetMetalSpec, unfold, to_dxf, to_svg,
+)
+
+
+def parse_dxf(text):
+    """Read ASCII group-code pairs without relying on a DXF package."""
+    lines = text.splitlines()
+    if len(lines) % 2:
+        raise ValueError('incomplete DXF group-code pair')
+    pairs = []
+    for index in range(0, len(lines), 2):
+        try:
+            code = int(lines[index].strip())
+        except ValueError as exc:
+            raise ValueError('invalid DXF group code') from exc
+        pairs.append((code, lines[index + 1].strip()))
+    return pairs
+
+
+def dxf_sections(pairs):
+    sections = {}
+    current = None
+    for index, (code, value) in enumerate(pairs):
+        if (code, value) == (0, 'SECTION'):
+            if index + 1 >= len(pairs) or pairs[index + 1][0] != 2:
+                raise ValueError('section has no name')
+            current = pairs[index + 1][1]
+            sections[current] = []
+        elif (code, value) == (0, 'ENDSEC'):
+            current = None
+        elif current is not None:
+            sections[current].append((code, value))
+    return sections
+
+
+def dxf_entities(pairs):
+    records = []
+    active = None
+    for code, value in dxf_sections(pairs)['ENTITIES']:
+        if code == 0:
+            if active is not None:
+                records.append(active)
+            active = {'type': value, 'groups': []}
+        elif active is not None:
+            active['groups'].append((code, value))
+    if active is not None:
+        records.append(active)
+    return records
+
+
+def group_values(entity, code):
+    return [value for group, value in entity['groups'] if group == code]
+
+
+def dxf_outline(entity):
+    return [(float(x), float(y)) for x, y in
+            zip(group_values(entity, 10), group_values(entity, 20))]
 
 
 class SheetMetalTests(unittest.TestCase):
+    def test_dxf_matches_unfold_and_svg_for_45_and_90_degree_bends(self):
+        for angle, expected in ((45, 78.8423773972), (90, 75.9690260418)):
+            with self.subTest(angle=angle):
+                flat = unfold(SheetMetalSpec(2, 3, 10,
+                    (Flange(40, angle, 'up'), Flange(40))))
+                pairs = parse_dxf(to_dxf(flat))
+                sections = dxf_sections(pairs)
+                self.assertIn('HEADER', sections)
+                header = sections['HEADER']
+                self.assertIn((9, '$ACADVER'), header)
+                version_i = header.index((9, '$ACADVER'))
+                self.assertEqual(header[version_i + 1], (1, 'AC1015'))
+                units_i = header.index((9, '$INSUNITS'))
+                self.assertEqual(header[units_i + 1], (70, '4'))
+                extmin_i = header.index((9, '$EXTMIN'))
+                extmax_i = header.index((9, '$EXTMAX'))
+                self.assertEqual((float(header[extmin_i + 1][1]),
+                                  float(header[extmin_i + 2][1])), (0, 0))
+                self.assertEqual((float(header[extmax_i + 1][1]),
+                                  float(header[extmax_i + 2][1])),
+                                 (flat.length_mm, flat.width_mm))
+
+                entities = dxf_entities(pairs)
+                cuts = [entity for entity in entities
+                        if entity['type'] == 'LWPOLYLINE' and group_values(entity, 8) == ['CUT']]
+                bends = [entity for entity in entities
+                         if entity['type'] == 'LINE' and group_values(entity, 8) == ['BEND']]
+                self.assertEqual(len(cuts), 1)
+                self.assertEqual(len(bends), 1)
+                self.assertEqual(len(entities), 2)
+                cut = cuts[0]
+                self.assertEqual(group_values(cut, 90), ['4'])
+                self.assertEqual(int(group_values(cut, 70)[0]) & 1, 1)
+                ring = dxf_outline(cut)
+                self.assertEqual(len(ring), 4)
+                self.assertEqual(ring, [(x, y) for x, y in flat.outline])
+                self.assertAlmostEqual(max(x for x, _ in ring), expected, places=9)
+                self.assertEqual(max(y for _, y in ring), 10)
+                bend = bends[0]
+                self.assertAlmostEqual(float(group_values(bend, 10)[0]), flat.bends[0].x_mm)
+                self.assertEqual(float(group_values(bend, 20)[0]), 0)
+                self.assertAlmostEqual(float(group_values(bend, 11)[0]), flat.bends[0].x_mm)
+                self.assertEqual(float(group_values(bend, 21)[0]), 10)
+                self.assertEqual(group_values(bend, 1001), ['HATCH_SHEETMETAL'])
+                self.assertEqual(group_values(bend, 1000), ['up'])
+                self.assertAlmostEqual(float(group_values(bend, 1040)[0]), angle)
+
+                table = sections['TABLES']
+                appid_i = table.index((0, 'APPID'))
+                self.assertEqual(table[appid_i + 1], (2, 'HATCH_SHEETMETAL'))
+
+                svg = ET.fromstring(to_svg(flat))
+                svg_line = svg.find('.//{*}line')
+                self.assertEqual(group_values(bend, 1000)[0],
+                                 svg_line.attrib['data-direction'])
+                self.assertEqual(float(group_values(bend, 1040)[0]),
+                                 float(svg_line.attrib['data-angle-deg']))
+
+    def test_dxf_multi_bend_fractional_dimensions_and_repeatability(self):
+        spec = SheetMetalSpec(1.25, 2.5, 12.75,
+            (Flange(30.5, 90, 'up'), Flange(25.25, 45, 'down'), Flange(20.75)),
+            k_factor=0.5)
+        flat = unfold(spec)
+        first = to_dxf(flat)
+        self.assertEqual(first, to_dxf(flat))
+        entities = dxf_entities(parse_dxf(first))
+        cuts = [entity for entity in entities if entity['type'] == 'LWPOLYLINE']
+        bends = [entity for entity in entities if entity['type'] == 'LINE']
+        self.assertEqual(len(cuts), 1)
+        self.assertEqual(len(bends), 2)
+        self.assertEqual(group_values(cuts[0], 8), ['CUT'])
+        self.assertEqual(dxf_outline(cuts[0]), list(flat.outline))
+        self.assertEqual([group_values(line, 1000)[0] for line in bends], ['up', 'down'])
+        self.assertEqual([float(group_values(line, 1040)[0]) for line in bends], [90, 45])
+        for entity, bend in zip(bends, flat.bends):
+            self.assertAlmostEqual(float(group_values(entity, 10)[0]), bend.x_mm)
+            self.assertAlmostEqual(float(group_values(entity, 11)[0]), bend.x_mm)
+            self.assertEqual(float(group_values(entity, 21)[0]), spec.width_mm)
+
+    def test_dxf_no_bend_pattern_has_only_closed_cut_polyline(self):
+        flat = unfold(SheetMetalSpec(0.8, 1.2, 7.5, (Flange(22.25),)))
+        entities = dxf_entities(parse_dxf(to_dxf(flat)))
+        self.assertEqual([entity['type'] for entity in entities], ['LWPOLYLINE'])
+        self.assertEqual(dxf_outline(entities[0]), list(flat.outline))
+        self.assertEqual(int(group_values(entities[0], 70)[0]) & 1, 1)
+
+    def test_dxf_rejects_malformed_and_nonfinite_patterns(self):
+        valid = unfold(SheetMetalSpec(1, 2, 5,
+            (Flange(20, 90, 'up'), Flange(20))))
+        malformed = (
+            FlatPattern(float('nan'), valid.width_mm, valid.outline, valid.bends),
+            FlatPattern(valid.length_mm, float('inf'), valid.outline, valid.bends),
+            FlatPattern(valid.length_mm, valid.width_mm,
+                        ((0, 0), (valid.length_mm, 0), (valid.length_mm, float('nan')),
+                         (0, valid.width_mm)), valid.bends),
+            FlatPattern(valid.length_mm, valid.width_mm, valid.outline,
+                        (Bend(float('inf'), 90, 'up', 2, 1, 3),)),
+            FlatPattern(valid.length_mm, valid.width_mm, valid.outline,
+                        (Bend(valid.bends[0].x_mm, 90, 'sideways', 2, 1, 3),)),
+        )
+        for pattern in malformed:
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                to_dxf(pattern)
+
     def test_single_bends_against_independent_lengths(self):
         for angle, expected in ((45, 78.8423773972), (90, 75.9690260418)):
             with self.subTest(angle=angle):
