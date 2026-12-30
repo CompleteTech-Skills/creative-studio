@@ -106,10 +106,18 @@ class HydraulicErosionTests(unittest.TestCase):
         terrain = self.terrain(heights, width=16, depth=4)
         result = hydraulic_erosion(terrain, self.settings(9, droplets=80, seed=3))
         self.assert_result_contract(result, original)
+        self.assertLess(abs(float(result.delta.sum(dtype=np.float64))), 1e-3)
         np.testing.assert_array_equal(terrain.heights, original)
         self.assertTrue(result.converged)
         checked = self.terrain(result.heights, width=16, depth=4)
         self.assertLessEqual(checked._steepest(), math.tan(math.radians(35)) + 1e-6)
+
+    def test_downhill_ramp_produces_wear(self):
+        heights = np.tile(np.linspace(0, 6, 9), (9, 1))
+        result = hydraulic_erosion(self.terrain(heights),
+                                   self.settings(9, droplets=1, seed=3, inertia=0,
+                                                 deposit_speed=0))
+        self.assertGreater(float(result.flow_wear[:, 1:-1].sum()), 0)
 
     def test_basin_accumulates_wear_and_accounts_for_sediment(self):
         axis = np.linspace(-1, 1, 17)
@@ -118,6 +126,7 @@ class HydraulicErosionTests(unittest.TestCase):
         result = hydraulic_erosion(self.terrain(heights),
                                    self.settings(17, droplets=600, seed=11))
         self.assert_result_contract(result, heights)
+        self.assertLess(abs(float(result.delta.sum(dtype=np.float64))), 1e-3)
         self.assertGreater(float(result.flow_wear.sum()), 0)
         self.assertGreater(float(np.abs(result.delta).sum()), 0)
         self.assertTrue(result.converged)

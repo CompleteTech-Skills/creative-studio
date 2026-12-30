@@ -132,7 +132,8 @@ def hydraulic_erosion(terrain, settings):
 
     for _ in range(settings['droplet_count']):
         x, z = rng.uniform(0, n - 1), rng.uniform(0, n - 1)
-        vx = vz = sediment = water = 1.0
+        vx = vz = water = 1.0
+        sediment = 0.0
         for _step in range(max_steps):
             height, gx, gz, ix, iz, tx, tz = sample(x, z)
             # Convert physical gradients back to grid-coordinate direction
@@ -153,13 +154,13 @@ def hydraulic_erosion(terrain, settings):
                 break
             next_height, _, _, _, _, _, _ = sample(nx, nz)
             drop = height - next_height
-            capacity = min(capacity_scale, max(-drop, 0.0) * capacity_scale) * water
-            if sediment > capacity:
+            capacity = min(capacity_scale, max(drop, 0.0) * capacity_scale) * water
+            if sediment > capacity or drop <= 0:
                 amount = min(sediment, (sediment - capacity) * deposit_speed)
                 deposit_grid(ix, iz, tx, tz, amount)
                 sediment -= amount
-            elif drop < 0:
-                amount = min((-drop) * erode_speed, max(capacity - sediment, 0.0))
+            elif drop > 0:
+                amount = min(drop * erode_speed, max(capacity - sediment, 0.0))
                 if amount:
                     take = amount / 4
                     h[iz, ix] -= take; h[iz, ix+1] -= take
