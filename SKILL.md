@@ -118,6 +118,7 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 ## 3D document foundations
 
 Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. Each foundation validates its own contracts. None is a full generator, editor, scheduler or renderer.
+- [Preview selected continuity revision migrations](references/continuity-migration-preview.md).
 
 - **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
 - [Director laboratory performance](references/director-performance.md)
