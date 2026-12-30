@@ -69,7 +69,7 @@ def _segment_distance(p1, q1, p2, q2):
     denom = a*c - b*b
     eps = 1e-30 * max(a*c, 1.0)
     if a == 0 and c == 0:
-        return math.dist(p1, p2)
+        return math.dist(p1, p2), w, u, v
     if a == 0:
         s, t = 0.0, min(1.0, max(0.0, e/c))
     elif c == 0:

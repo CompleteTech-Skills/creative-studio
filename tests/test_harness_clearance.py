@@ -57,6 +57,16 @@ class HarnessClearanceTests(unittest.TestCase):
         self.assertEqual(contact['status'], 'intersection')
         self.assertAlmostEqual(contact['min_separation_m'], .2)
 
+    def test_repeated_points_in_both_wires_report_clearance(self):
+        reports = check_clearance([
+            wire('a', [(0, 0, 0), (0, 0, 0), (1, 0, 0)], .01),
+            wire('b', [(0, 1, 0), (0, 1, 0), (1, 1, 0)], .01),
+        ])
+        repeated = next(item for item in reports
+                        if item['segments'] == [0, 0])
+        self.assertEqual(repeated['status'], 'clear')
+        self.assertAlmostEqual(repeated['min_separation_m'], 1)
+
     def test_oriented_flat_ribbon_width_affects_collision_envelope(self):
         ribbon = {'wire_id': 'ribbon', 'frame': 'board_local_m',
                   'path_m': [(0, 0, 0), (2, 0, 0)],
