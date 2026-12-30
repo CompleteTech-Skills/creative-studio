@@ -157,7 +157,7 @@ def _mesh(value):
     return {'origin': origin, 'vertices': vertices, 'triangles': clean_triangles, '_areas': cumulative}
 
 
-def _acceleration(world, component, setting, at, fixed_step):
+def _acceleration(world, component, setting, at, fixed_step, position=None):
     mass = component['mass']
     acceleration = list(world['gravity'])
     drag_rate = setting['drag']/mass
@@ -176,6 +176,23 @@ def _acceleration(world, component, setting, at, fixed_step):
             acceleration = [acceleration[i] + rate*direction[i] for i in range(3)]
         elif force['type'] in ('force', 'wind'):
             acceleration = [acceleration[i] + strength*direction[i]/mass for i in range(3)]
+        elif force['type'] == 'vortex':
+            require(position is not None, 'PARTICLE_FORCE_UNSUPPORTED',
+                    'Vortex evaluation requires the particle position.')
+            point = force['point']
+            axis = force['vector']
+            axis_length = math.sqrt(sum(x*x for x in axis))
+            require(axis_length > 0, 'PARTICLE_FORCE_UNSUPPORTED', 'Vortex axis must be nonzero.')
+            radial = [position[i]-point[i] for i in range(3)]
+            axial = sum(radial[i]*axis[i] for i in range(3))/axis_length**2
+            radial = [radial[i]-axial*axis[i] for i in range(3)]
+            radius = math.sqrt(sum(x*x for x in radial))
+            if radius > 0:
+                tangent = [axis[1]*radial[2]-axis[2]*radial[1],
+                           axis[2]*radial[0]-axis[0]*radial[2],
+                           axis[0]*radial[1]-axis[1]*radial[0]]
+                scale = strength/(mass*axis_length*radius)
+                acceleration = [acceleration[i]+scale*tangent[i] for i in range(3)]
         elif force['type'] == 'turbulence':
             tick = at // fixed_step
             key = json.dumps([force['seed'], force['id'], component['id'], tick], separators=(',', ':'))
@@ -427,9 +444,13 @@ def timeline(world, settings):
     boundaries.update(schedule)
     boundaries.update(death_schedule)
     for force in world['forces']:
-        require(force['type'] in ('force','wind','drag','turbulence'), 'PARTICLE_FORCE_UNSUPPORTED',
+        require(force['type'] in ('force','wind','drag','turbulence','vortex'), 'PARTICLE_FORCE_UNSUPPORTED',
                 'Unsupported particle force category.')
         vector(force['vector'])
+        if force['type'] == 'vortex':
+            require(math.sqrt(sum(x*x for x in force['vector'])) > 0,
+                    'PARTICLE_FORCE_UNSUPPORTED', 'Vortex axis must be nonzero.')
+            vector(force['point'])
         _positive(force['strength'], 'force strength', zero=True)
         require(set(force['bodies']) <= set(components), 'PARTICLE_FORCE_UNSUPPORTED',
                 'Forces may target only admitted particle components.')
@@ -515,7 +536,8 @@ def run(job, *, cancel=None):
             max_interval = max(max_interval, elapsed)
             for particle in list(active.values()):
                 identifier = particle['component']
-                acceleration, drag = _acceleration(world, components[identifier], setting_by_id[identifier], previous, step)
+                acceleration, drag = _acceleration(world, components[identifier], setting_by_id[identifier], previous, step,
+                                                   particle['position'])
                 _integrate(particle, acceleration, drag, elapsed)
                 updates += 1
                 contact_events, removed = contacts.resolve(particle, components[identifier], setting_by_id[identifier], at)
