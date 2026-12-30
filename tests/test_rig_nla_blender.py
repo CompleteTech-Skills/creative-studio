@@ -116,6 +116,40 @@ class SampledNlaGlbTests(unittest.TestCase):
             export_sampled_actions(self.rig, destination, actions)
         self.assertEqual(destination.read_bytes(), b'keep this file')
 
+    def test_morph_samples_roundtrip(self):
+        from animation_nla_blender import export_sampled_actions
+
+        mesh = next(mesh for mesh in self.rig.geometry.meshes if 'blink' in mesh.morphs)
+        poses = [{'morphs': {mesh.id: {'blink': value}}} for value in (-2., 2.)]
+        destination = self.root / 'morph.glb'
+        export_sampled_actions(self.rig, destination, [
+            {'name': 'blink-sampled', 'times': [0., 1.], 'poses': poses}])
+        imported = _gltf_model(destination)
+        clip = imported.clips['blink-sampled']
+        for time, expected in ((0., -2.), (.5, 0.), (1., 2.)):
+            pose = evaluate_animation(_with_rig(self.rig, clip), clip, time)['pose']
+            self.assertAlmostEqual(pose['morphs'][mesh.id]['blink'], expected, places=5)
+
+    def test_invalid_morph_samples_are_rejected_without_output(self):
+        from animation_nla_blender import export_sampled_actions
+
+        mesh = next(mesh for mesh in self.rig.geometry.meshes if 'blink' in mesh.morphs)
+        invalid = [None, [], {'missing': {'blink': 1.}}, {mesh.id: None},
+                   {mesh.id: {'blnk': 1.}}, {mesh.id: {'blink': float('nan')}},
+                   {mesh.id: {'blink': float('inf')}}, {mesh.id: {'blink': 2.01}},
+                   {mesh.id: {'blink': -2.01}}, {mesh.id: {'blink': '1'}},
+                   {mesh.id: {'blink': [1.]}}]
+        for morphs in invalid:
+            with self.subTest(morphs=morphs):
+                destination = self.root / 'invalid-morph.glb'
+                destination.unlink(missing_ok=True)
+                actions = [{'name': 'gesture', 'times': [0., 1.], 'poses': [
+                    {'bones': {}, 'morphs': {}}, {'bones': {}, 'morphs': morphs}]}]
+                with self.assertRaises(RigError) as caught:
+                    export_sampled_actions(self.rig, destination, actions)
+                self.assertEqual(caught.exception.report['code'], 'RIG_NLA_POSE')
+                self.assertFalse(destination.exists())
+
     def _assert_pose(self, actual, expected, atol=2e-5):
         for path, value in expected['bones'][self.bone['id']].items():
             got = np.asarray(actual['bones'][self.bone['id']][path], dtype=float)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+from numbers import Real
 import os
 from pathlib import Path
 import tempfile
@@ -38,9 +39,22 @@ def _validate_samples(rig: RigAsset, name: str, times, poses) -> None:
     require(np.isfinite(packed).all() and np.all(np.diff(packed.astype(np.float64)) > 0),
             'RIG_NLA_TIME_PRECISION', 'Sample times collapse at glTF float32 precision.')
     known = {bone['id'] for bone in rig.skeleton['bones']}
+    meshes = rig.geometry.by_id()
     require(all(isinstance(pose, dict) and isinstance(pose.get('bones', {}), dict) for pose in poses),
             'RIG_NLA_POSE', 'Every sample must be a pose object with a bones mapping.')
     for pose in poses:
+        morphs = pose.get('morphs', {})
+        require(isinstance(morphs, dict), 'RIG_NLA_POSE',
+                'Sample morphs must be a mapping of mesh IDs to weights.')
+        for mesh_id, weights in morphs.items():
+            require(mesh_id in meshes and isinstance(weights, dict), 'RIG_NLA_POSE',
+                    'Sample morphs must target known meshes with weight mappings.')
+            require(set(weights) <= set(meshes[mesh_id].morphs), 'RIG_NLA_POSE',
+                    'Sample morphs must target morphs declared by their mesh.')
+            for value in weights.values():
+                require(isinstance(value, Real) and not isinstance(value, (bool, np.bool_))
+                        and -2 <= value <= 2 and math.isfinite(value), 'RIG_NLA_POSE',
+                        'Sample morph weights must be finite numbers in [-2, 2].')
         require(set(pose.get('bones', {})) <= known, 'RIG_POSE_REFERENCE',
                 'Sample pose targets a bone missing from the rig.')
         for values in pose.get('bones', {}).values():
@@ -74,7 +88,10 @@ def export_sampled_actions(rig: RigAsset, destination: str | Path, actions: list
     working = deepcopy(rig)
     for action in actions:
         _validate_samples(working, action['name'], action.get('times'), action.get('poses'))
-        clip = clip_from_poses(working, action['name'], list(action['times']), deepcopy(action['poses']))
+        poses = deepcopy(action['poses'])
+        for pose in poses:
+            pose.setdefault('bones', {})
+        clip = clip_from_poses(working, action['name'], list(action['times']), poses)
         working.clips[clip['id']] = clip
 
     destination = Path(destination)
