@@ -18,6 +18,10 @@ MAX_COMPONENTS = 128
 MAX_MASK_PIXELS = 64_000_000
 MAX_RUNS = 2_000_000
 MAX_TOTAL_RUNS = 250_000
+MAX_MASK_POLYGONS = 4096
+MAX_COLOR_VALUES = 32
+MAX_COLOR_TOLERANCE = 64
+MAX_COLOR_SEEDS = 1024
 
 
 def binary(mask):
@@ -38,6 +42,67 @@ def subtract(a, b):
 
 def union(a, b):
     return ImageChops.lighter(a, b)
+
+
+def _select_color_candidates(selection, size, image):
+    """Build the opaque source pixels matching the explicit RGB colors."""
+    strict_keys(selection, {'values', 'tolerance', 'seeds', 'within'}, 'color selection')
+    if image is None:
+        raise ValueError('color masks require the original source image')
+    colors = selection.get('values', [])
+    if not isinstance(colors, list) or not 1 <= len(colors) <= MAX_COLOR_VALUES:
+        raise ValueError('color selection needs 1..32 explicit #RRGGBB colors')
+    values = [parse_hex_color(value) for value in colors]
+    tolerance = selection.get('tolerance', 0)
+    if (type(tolerance) not in (int, float) or not math.isfinite(tolerance) or
+            not 0 <= tolerance <= MAX_COLOR_TOLERANCE):
+        raise ValueError('color tolerance must be finite and between 0 and 64')
+    candidates = bytes(255 if p[3] and any(max(abs(p[c] - v[c]) for c in range(3)) <= tolerance
+        for v in values) else 0 for p in pixels(image.convert('RGBA')))
+    return Image.frombytes('L', size, candidates)
+
+
+def _clip_color_candidates(candidates, selection, size):
+    """Apply an optional polygon restriction before connected components."""
+    if 'within' in selection:
+        within = decode_mask({'polygons': selection['within']}, size)
+        return intersect(candidates, within)
+    return candidates
+
+
+def _select_seeded_components(candidates, seeds, size):
+    """Keep complete candidate components touched by validated source pixels."""
+    width, height = size
+    if not isinstance(seeds, list) or not 1 <= len(seeds) <= MAX_COLOR_SEEDS:
+        raise ValueError('color seeds require 1..1024 source pixel points')
+    # Snapshot the final, possibly polygon-clipped mask once. Repeated full-mask
+    # conversions inside this loop made validation scale with seed count.
+    candidate_pixels = candidates.tobytes()
+    seed_indices = set()
+    for seed in seeds:
+        point(seed, size, 'color seed')
+        if any(type(v) is not int for v in seed) or seed[0] >= width or seed[1] >= height:
+            raise ValueError('color seeds must be integer pixel coordinates inside canvas')
+        idx = seed[1] * width + seed[0]
+        if not candidate_pixels[idx]:
+            raise ValueError('color seed does not match the selected colors')
+        seed_indices.add(idx)
+    rgba = Image.new('RGBA', size)
+    rgba.putalpha(candidates)
+    selected = bytearray(width * height)
+    for component in connected_components(rgba):
+        if seed_indices.intersection(component['pixels']):
+            for idx in component['pixels']:
+                selected[idx] = 255
+    return Image.frombytes('L', size, bytes(selected))
+
+
+def _decode_color_selection(selection, size, image):
+    candidates = _select_color_candidates(selection, size, image)
+    candidates = _clip_color_candidates(candidates, selection, size)
+    if 'seeds' in selection:
+        return _select_seeded_components(candidates, selection['seeds'], size)
+    return candidates
 
 
 def point(value, size, label='point'):
@@ -115,7 +180,7 @@ def decode_mask(spec, size, base=None, image=None):
             previous = run
     elif 'polygons' in spec:
         polygons = spec['polygons']
-        if not isinstance(polygons, list) or not 0 < len(polygons) <= 4096:
+        if not isinstance(polygons, list) or not 0 < len(polygons) <= MAX_MASK_POLYGONS:
             raise ValueError('mask polygons require 1..4096 polygons')
         total = 0
         for polygon in polygons:
@@ -126,44 +191,7 @@ def decode_mask(spec, size, base=None, image=None):
                 raise ValueError('polygon vertex resource bound exceeded')
             draw.polygon([tuple(point(p, size, 'polygon point')) for p in polygon], fill=255)
     elif 'colors' in spec:
-        selection = spec['colors']
-        strict_keys(selection, {'values', 'tolerance', 'seeds', 'within'}, 'color selection')
-        if image is None:
-            raise ValueError('color masks require the original source image')
-        colors = selection.get('values', [])
-        if not isinstance(colors, list) or not 1 <= len(colors) <= 32:
-            raise ValueError('color selection needs 1..32 explicit #RRGGBB colors')
-        values = [parse_hex_color(value) for value in colors]
-        tolerance = selection.get('tolerance', 0)
-        if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or not 0 <= tolerance <= 64:
-            raise ValueError('color tolerance must be finite and between 0 and 64')
-        candidates = bytes(255 if p[3] and any(max(abs(p[c] - v[c]) for c in range(3)) <= tolerance
-            for v in values) else 0 for p in pixels(image.convert('RGBA')))
-        out = Image.frombytes('L', size, candidates)
-        if 'within' in selection:
-            within = decode_mask({'polygons': selection['within']}, size)
-            out = intersect(out, within)
-        if 'seeds' in selection:
-            seeds = selection['seeds']
-            if not isinstance(seeds, list) or not 1 <= len(seeds) <= 1024:
-                raise ValueError('color seeds require 1..1024 source pixel points')
-            seed_indices = set()
-            for seed in seeds:
-                point(seed, size, 'color seed')
-                if any(type(v) is not int for v in seed) or seed[0] >= width or seed[1] >= height:
-                    raise ValueError('color seeds must be integer pixel coordinates inside canvas')
-                idx = seed[1] * width + seed[0]
-                if not out.tobytes()[idx]:
-                    raise ValueError('color seed does not match the selected colors')
-                seed_indices.add(idx)
-            rgba = Image.new('RGBA', size)
-            rgba.putalpha(out)
-            selected = bytearray(width * height)
-            for component in connected_components(rgba):
-                if seed_indices.intersection(component['pixels']):
-                    for idx in component['pixels']:
-                        selected[idx] = 255
-            out = Image.frombytes('L', size, bytes(selected))
+        out = _decode_color_selection(spec['colors'], size, image)
     else:
         raise ValueError('unsupported mask representation; use path, runs, polygons, or colors')
     return out
