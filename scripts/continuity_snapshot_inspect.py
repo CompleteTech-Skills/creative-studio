@@ -16,7 +16,7 @@ from continuity_contracts import (KINDS, MAX_BYTES, MAX_DEPENDENCY_BYTES,
                                   _read_regular_bytes, _reference_path,
                                   portable_path, validate_document)
 
-DOCUMENT_KINDS = set(KINDS) - {'bindings'}
+DOCUMENT_KINDS = set(KINDS) | {'bindings'}
 DEFAULT_READS = 4096
 DEFAULT_DEPTH = 64
 DEFAULT_DOCUMENTS = 4096

@@ -138,6 +138,24 @@ class ContinuitySnapshotInspectTests(unittest.TestCase):
         self.assertIn('invalid_document', {item['status'] for item in result['findings']})
         self.assertTrue(result['conflicts'])
 
+    def test_pinned_bindings_document_follows_project_revision_reference(self):
+        bindings = {
+            'schema_version': '1.0.0',
+            'project_id': 'sample-project',
+            'project_revision': pin('docs/project-revision-9.json', b'absent', 'project'),
+            'instances': [],
+        }
+        bindings_bytes = self.write('bindings/many.json', bindings)
+        path, _ = self.snapshot([pin('bindings/many.json', bindings_bytes, 'bindings')])
+
+        result = inspect_snapshot(self.root, path)
+
+        self.assertEqual(result['status'], 'incomplete')
+        self.assertTrue(any(item['status'] == 'missing' and
+                            item['chain'][-1] == 'docs/project-revision-9.json'
+                            for item in result['findings']))
+        self.assertEqual(result['counts']['documents'], 2)
+
     def test_each_resource_limit_returns_explicit_partial_result(self):
         target = self.write('docs/record.json', {'schema_version': '1.0.0',
                                                   'kind': 'continuity-revision', 'unexpected': True})
