@@ -11,16 +11,19 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from fractions import Fraction
+from functools import cached_property
 import hashlib
+import heapq
 import io
-from itertools import count
+from itertools import count, groupby
 import json
 import math
 import os
 from pathlib import Path
 import re
+import reprlib
 import sys
 from urllib.parse import unquote
 from xml.parsers import expat
@@ -36,8 +39,9 @@ LIMITS = dict(file_bytes=16 * 1024**2, report_bytes=64 * 1024**2, elements=100_0
               name_characters=1024, css_selectors=50_000, css_declarations=200_000, property_characters=2048,
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26, strip_pixels=65536,
               # Work budgets for one render, so a small hostile file cannot run for hours.
-              curve_points=4_000_000, edges=4_000_000, shape_edges=1_000_000, rows=4_000_000,
-              crossings=60_000_000, crossing_batch=65536, painted_pixels=2**31)
+              curve_points=4_000_000, clip_segments=4_000_000, edges=4_000_000, shape_edges=1_000_000, rows=4_000_000,
+              crossings=60_000_000, crossing_batch=65536, live_spans=524288, span_operations=60_000_000,
+              painted_pixels=2**31)
 # What a rendered element can use and this module cannot draw.
 UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern', 'filter', 'gradient', 'image',
                         'marker', 'mask', 'nested-svg', 'paint-order', 'pattern', 'root-transform', 'switch',
@@ -45,13 +49,15 @@ UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern'
 
 SHAPES = frozenset(('path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon'))
 GROUPS = frozenset(('g', 'a'))
+CLIP_NONPAINTING = frozenset(('title', 'desc', 'metadata', 'animate', 'animateColor',
+                              'animateMotion', 'animateTransform', 'set', 'discard'))
 OMITTED_ELEMENTS = dict(text='text', flowRoot='text', textArea='text',
                         image='image', use='use', switch='switch', svg='nested-svg')
 SCRIPT_ELEMENTS = frozenset(('script', 'foreignobject', 'handler', 'listener'))
 INHERITED = {'color': 'black', 'fill': 'black', 'fill-opacity': '1', 'fill-rule': 'nonzero', 'stroke': 'none',
              'stroke-opacity': '1', 'stroke-width': '1', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',
              'stroke-miterlimit': '4', 'stroke-dasharray': 'none', 'paint-order': 'normal', 'visibility': 'visible',
-             'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none'}
+             'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none', 'clip-rule': 'nonzero'}
 OWN = {'opacity': '1', 'display': 'inline', 'clip-path': 'none', 'mask': 'none', 'filter': 'none',
        'mix-blend-mode': 'normal', 'vector-effect': 'none', 'transform-origin': None, 'transform-box': 'view-box'}
 # Resolve aliases into the same cascade as their unprefixed properties.
@@ -95,6 +101,7 @@ class Subpath:
 class Paint:
     color: tuple
     opacity: float
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -105,6 +112,7 @@ class Stroke:
     cap: str
     join: str
     miter_limit: float
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,42 @@ class Shape:
     fill: Paint | None
     fill_rule: str
     stroke: Stroke | None
+    clip: Clip | None = None
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
+
+
+def _artwork_equal(self, other):
+    """Compare shared clips once per pair, even across separate layers."""
+    if type(self) is not type(other):
+        return NotImplemented
+    compared = set()
+
+    def same(left, right):
+        if left is right:
+            return True
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, Clip):
+            pair = id(left), id(right)
+            if pair in compared:
+                return True
+            compared.add(pair)
+        # Follow only artwork links. Geometry and paint retain ordinary value equality.
+        for item in fields(left):
+            if not item.compare:
+                continue
+            a, b = getattr(left, item.name), getattr(right, item.name)
+            if item.name in ('children', 'layers'):
+                if len(a) != len(b) or not all(same(x, y) for x, y in zip(a, b)):
+                    return False
+            elif item.name in ('node', 'clip'):
+                if not same(a, b):
+                    return False
+            elif a != b:
+                return False
+        return True
+
+    return same(self, other)
 
 
 @dataclass(frozen=True)
@@ -128,6 +172,32 @@ class Group:
     transform_origin: tuple | None
     opacity: float
     children: tuple
+    clip: Clip | None = None
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
+
+    __eq__ = _artwork_equal
+
+
+@dataclass(frozen=True)
+class Clip:
+    """A clip silhouette in the clipped element’s user space."""
+    node: Group
+
+    __eq__ = _artwork_equal
+
+    def __repr__(self):
+        return f'Clip(svg_id={reprlib.repr(self.node.svg_id)})'
+
+    @cached_property
+    def _hash(self):
+        return hash(self.node)
+
+    def __hash__(self):
+        return self._hash
+
+    def __reduce__(self):
+        # Hashes of strings in the node can differ between processes.
+        return type(self), (self.node,)
 
 
 @dataclass(frozen=True)
@@ -160,6 +230,9 @@ class SvgDocument:
     unsupported: tuple
     sha256: str
     _exact_size: tuple | None = field(default=None, repr=False, compare=False)
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
+
+    __eq__ = _artwork_equal
 
 
 @dataclass
@@ -385,24 +458,24 @@ def _fraction(text, line):
     match = _length.fullmatch(text.strip(_ASCII_SPACE))
     if not match or match[2] not in ('', '%'):
         _fail('SVG_NUMBER', 'Expected an opacity as a number or a percentage.', line)
-    return min(1.0, max(0.0, _bounded(match[1], line) / (100 if match[2] else 1)))
+    return min(1, max(0, _exact_number(match[1], line) / (100 if match[2] else 1)))
 
 
 def _color(text, line):
     """Return ((r, g, b), alpha) for a CSS hexadecimal, rgb(), hsl() or named color."""
     text = text.strip(_ASCII_SPACE).lower()
     if text == 'transparent':
-        return (0, 0, 0), 0.0
+        return (0, 0, 0), 0
     if re.fullmatch('#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})', text):
         digits = text[1:] if len(text) > 5 else ''.join(digit * 2 for digit in text[1:])
         channels = [int(digits[index:index + 2], 16) for index in range(0, len(digits), 2)]
-        return tuple(channels[:3]), channels[3] / 255 if len(channels) == 4 else 1.0
+        return tuple(channels[:3]), Fraction(channels[3], 255) if len(channels) == 4 else 1
     if text in ImageColor.colormap:
-        return ImageColor.getrgb(text)[:3], 1.0
+        return ImageColor.getrgb(text)[:3], 1
     match = re.fullmatch(r'(rgb|hsl)a?\(([^()]*)\)', text)
     parts = re.split(r'[\s,/]+', match[2].strip(_ASCII_SPACE), maxsplit=4, flags=re.ASCII) if match else ()
     if len(parts) in (3, 4):
-        alpha = _fraction(parts[3], line) if len(parts) == 4 else 1.0
+        alpha = _fraction(parts[3], line) if len(parts) == 4 else 1
         if match[1] == 'rgb':
             values = [_numbers(part.removesuffix('%'), line, 1, 'SVG_COLOR', 'Expected one RGB channel.')
                       for part in parts[:3]]
@@ -413,7 +486,7 @@ def _color(text, line):
         elif all(part.endswith('%') for part in parts[1:3]):
             hue = _numbers(parts[0].removesuffix('deg'), line, 1, 'SVG_COLOR', 'Expected one hue angle.')
             if len(hue) == 1:
-                saturation, light = (_fraction(part, line) for part in parts[1:3])
+                saturation, light = (float(_fraction(part, line)) for part in parts[1:3])
                 reach = saturation * min(light, 1 - light)
 
                 def channel(offset):
@@ -593,7 +666,7 @@ def _rules(root, entries):
     return rules
 
 
-def _style(element, parent, rules, entries, root=False):
+def _style(element, parent, rules, entries, root=False, inline_styles=None):
     """Return the inherited and the own computed properties of one element."""
     attributes = element.attributes
     found = {}
@@ -614,7 +687,13 @@ def _style(element, parent, rules, entries, root=False):
     if 'id' in attributes:
         found.update((name, value) for name, (_, value) in rules.get('#' + attributes['id'], {}).items())
     if 'style' in attributes:
-        found.update(_declarations(_without_comments(attributes['style'], element.line), element.line, entries, root))
+        key = id(element)
+        if inline_styles is None:
+            inline_styles = {}
+        if key not in inline_styles:
+            text = _without_comments(attributes['style'], element.line)
+            inline_styles[key] = _declarations(text, element.line, entries, root)
+        found.update(inline_styles[key])
     inherited, own = dict(parent), dict(OWN)
     if root:
         own.update(ROOT_SIZE)
@@ -884,6 +963,14 @@ def _escaped_size(value):
     return 2 + sum(len(json.dumps(value[i:i + 4096])) - 2 for i in range(0, len(value), 4096))
 
 
+class _InvalidClip(Exception):
+    pass
+
+
+class _ClipDepthExceeded(Exception):
+    """This traversal has too little depth left to expand the definition."""
+
+
 class _Builder:
     def __init__(self, root):
         # Share one declaration budget across all sheets and applied inline styles.
@@ -893,11 +980,20 @@ class _Builder:
         self.report_bytes = 1024  # Header, canvas, hashes and outer JSON structure.
         self.layer_bytes = _escaped_size(None)
         self.servers = {}
+        self.ids, self.clips, self.active_clips = {}, {}, set()
+        self.clip_min_depth = {}
+        # Retries and ancestor lookups must charge each source element only once.
+        self.inline_styles, self.clip_geometry = {}, {}
+        self.parents, self.ancestor_styles = {}, {}
         self.dash_patterns = {}
         pending = [root]
         while pending:
             element = pending.pop()
-            pending.extend(element.children)
+            pending.extend(reversed(element.children))
+            for child in element.children:
+                self.parents[id(child)] = element
+            if element.namespace == SVG_NS and 'id' in element.attributes:
+                self.ids.setdefault(element.attributes['id'], element)
             if element.namespace == SVG_NS and element.tag == 'pattern' and 'id' in element.attributes:
                 self.servers['#' + element.attributes['id']] = 'pattern'
 
@@ -923,6 +1019,7 @@ class _Builder:
             if len(view_box_exact) != 4 or min(view_box_exact[2:]) <= 0:
                 _fail('SVG_CANVAS', 'viewBox needs four numbers and a positive size.', line)
         inherited, own = _style(root, INHERITED, self.rules, self.entries, True)
+        self.ancestor_styles[id(root)] = inherited
         sizes = (own[name].lower() for name in ROOT_SIZE)
         width_exact, height_exact = (None if text in ('auto', '100%') else _exact_pixels(text, line) for text in sizes)
         if not view_box_exact and (width_exact is None or height_exact is None):
@@ -942,12 +1039,14 @@ class _Builder:
         view_box = tuple(float(value) for value in view_box_exact) if view_box_exact else (0.0, 0.0, width, height)
         self.size = view_box[2:]
         self.effects(root, own)
+        if own['clip-path'].lower() != 'none':
+            self.omit('clip-path', root)
         if attributes.get('transform', '').strip(_ASCII_SPACE) not in ('', 'none'):
             self.omit('root-transform', root)
         layers = self.layers(root, inherited, own['display'] != 'none')
-        return SvgDocument(width, height, view_box, self.aspect(root),
-                           _fraction(own['opacity'], line), layers, tuple(self.unsupported), digest,
-                           (width_exact, height_exact))
+        opacity = _fraction(own['opacity'], line)
+        return SvgDocument(width, height, view_box, self.aspect(root), float(opacity), layers,
+                           tuple(self.unsupported), digest, (width_exact, height_exact), opacity)
 
     @staticmethod
     def aspect(root):
@@ -979,7 +1078,7 @@ class _Builder:
             self.charge_report(640 + self.layer_bytes + _escaped_size(name) + _escaped_size(element.label),
                                element.line)
             # A hidden layer is still read, so that it can be drawn by name.
-            style = _style(element, inherited, self.rules, self.entries)
+            style = self.style(element, inherited)
             visible = style[1]['display'] != 'none'
             layers.append(Layer(self.layer, name, element.label, element.tag, shown and visible,
                                 self.node(element, inherited, style)))
@@ -987,21 +1086,137 @@ class _Builder:
         return tuple(layers)
 
     def effects(self, element, own):
-        for name, feature in (('clip-path', 'clip-path'), ('mask', 'mask'), ('filter', 'filter'),
+        for name, feature in (('mask', 'mask'), ('filter', 'filter'),
                               ('mix-blend-mode', 'blend-mode')):
             if own[name].lower() != OWN[name]:
                 self.omit(feature, element)
         if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
             self.omit('conditional', element)
 
-    def matrix(self, element, own):
+    def style(self, element, parent):
+        return _style(element, parent, self.rules, self.entries, inline_styles=self.inline_styles)
+
+    def clip_parent_style(self, element):
+        # Compute each definition ancestor once, including stylesheet declarations.
+        chain = []
+        parent = self.parents.get(id(element))
+        while parent is not None and id(parent) not in self.ancestor_styles:
+            chain.append(parent)
+            parent = self.parents.get(id(parent))
+        inherited = self.ancestor_styles[id(parent)] if parent is not None else INHERITED
+        for ancestor in reversed(chain):
+            inherited, _ = self.style(ancestor, inherited)
+            self.ancestor_styles[id(ancestor)] = inherited
+        return inherited
+
+    def clip_reference(self, value, remaining):
+        """Return the clip and its expanded height, including geometry nodes."""
+        if value.lower() == 'none':
+            return None, 0
+        match = re.fullmatch(r"""url\(\s*(?:'#([^'\s]+)'|"#([^"\s]+)"|#([^()'"\s]+))\s*\)""", value, re.I | re.ASCII)
+        if not match:
+            raise _InvalidClip('unsupported clip')
+        try:
+            name = unquote(match[1] or match[2] or match[3], encoding='utf-8', errors='strict')
+        except UnicodeDecodeError:
+            raise _InvalidClip('unsupported clip')
+        if name in self.active_clips:
+            raise _InvalidClip('cyclic clip')
+        if remaining < self.clip_min_depth.get(name, 1):
+            raise _ClipDepthExceeded
+        if name in self.clips:
+            result = self.clips[name]
+            if result is None:
+                raise _InvalidClip('unsupported clip')
+            if result[1] > remaining:
+                raise _ClipDepthExceeded
+            return result
+        element = self.ids.get(name)
+        if element is None or element.tag != 'clipPath' or element.attributes.get('clipPathUnits', 'userSpaceOnUse') != 'userSpaceOnUse':
+            self.clips[name] = None
+            raise _InvalidClip('unsupported clip')
+        self.active_clips.add(name)
+        try:
+            node, height = self.clip_node(element, self.clip_parent_style(element), remaining, root=True)
+            result = Clip(node), height
+            self.clips[name] = result
+            return result
+        except _ClipDepthExceeded:
+            # Retry only from a shallower caller with more room to expand.
+            self.clip_min_depth[name] = remaining + 1
+            raise
+        except _InvalidClip:
+            self.clips[name] = None
+            raise
+        finally:
+            self.active_clips.remove(name)
+
+    def clip_node(self, element, parent, remaining, root=False):
+        if element.namespace != SVG_NS:
+            raise _InvalidClip('unsupported clip child')
+        inherited, own = self.style(element, parent)
+        if not root and own['display'] == 'none':
+            return None, 0
+        if not (root or element.tag in GROUPS or element.tag in SHAPES):
+            raise _InvalidClip('unsupported clip child')
+        if element.tag in SHAPES and inherited['visibility'] != 'visible':
+            return None, 0
+        if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
+            raise _InvalidClip('unsupported condition')
+        if remaining <= 0:
+            raise _ClipDepthExceeded
+        matrix, origin = self.matrix(element, own, in_clip=True)
+        nested, height = self.clip_reference(own['clip-path'], remaining - 1)
+        if root or element.tag in GROUPS:
+            children = []
+            for child in element.children:
+                if child.namespace == SVG_NS and child.tag in CLIP_NONPAINTING:
+                    continue
+                node, child_height = self.clip_node(child, inherited, remaining - 1)
+                if node is not None:
+                    children.append(node)
+                    height = max(height, child_height)
+            group = Group(element.attributes.get('id'), None, matrix, origin, 1, tuple(children), nested)
+            return group, height + 1
+        key = id(element)
+        if key not in self.clip_geometry:
+            paths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
+            self.segments += sum(len(path.segments) + 1 for path in paths)
+            self.clip_geometry[key] = paths
+        subpaths = self.clip_geometry[key]
+        rule = inherited['clip-rule'].lower()
+        if rule not in ('nonzero', 'evenodd'):
+            raise _InvalidClip('unsupported clip rule')
+        return Shape(element.attributes.get('id'), element.tag, matrix, origin, 1, subpaths,
+                     Paint((0, 0, 0), 1), rule, None, nested), height + 1
+
+    def element_clip(self, element, own):
+        try:
+            clip, _ = self.clip_reference(own['clip-path'], LIMITS['depth'])
+            return clip
+        except (_InvalidClip, _ClipDepthExceeded):
+            self.omit('clip-path', element)
+            return None
+
+    def matrix(self, element, own, *, in_clip=False):
         """Return the element's transform and its explicit transform-origin in the parent's space."""
         line, matrix = element.line, _transform(element.attributes.get('transform', ''), element.line)
-        if own['transform-box'].lower() != 'view-box':
+        # Validate the transform and origin before omitting a clip for its reference box.
+        origin = self.transform_origin(own['transform-origin'], line)
+        box = own['transform-box'].lower()
+        if in_clip and box in ('fill-box', 'stroke-box', 'content-box', 'border-box'):
+            raise _InvalidClip('unsupported transform box')
+        if box != 'view-box':
             _fail('SVG_TRANSFORM', 'Only transform-box: view-box is supported.', line)
-        if own['transform-origin'] is None:
-            return matrix, None
-        words = re.findall(r'[^\s,]+', own['transform-origin'].lower(), re.ASCII)
+        if origin is not None:
+            x, y = origin
+            matrix = _multiply(_multiply((1.0, 0.0, 0.0, 1.0, x, y), matrix), (1.0, 0.0, 0.0, 1.0, -x, -y))
+        return matrix, origin
+
+    def transform_origin(self, text, line):
+        if text is None:
+            return None
+        words = re.findall(r'[^\s,]+', text.lower(), re.ASCII)
         if not words:
             _fail('SVG_TRANSFORM', 'transform-origin is not valid.', line)
         if len(words) == 1:
@@ -1013,13 +1228,12 @@ class _Builder:
         if len(words) != 2 or words[0] in ('top', 'bottom') or words[1] in ('left', 'right'):
             _fail('SVG_TRANSFORM', 'transform-origin is not valid.', line)
         keywords = dict(left='0%', top='0%', center='50%', right='100%', bottom='100%')
-        x, y = (_to_pixels(keywords.get(word, word), line, size) for word, size in zip(words, self.size))
-        return _multiply(_multiply((1.0, 0.0, 0.0, 1.0, x, y), matrix), (1.0, 0.0, 0.0, 1.0, -x, -y)), (x, y)
+        return tuple(_to_pixels(keywords.get(word, word), line, size) for word, size in zip(words, self.size))
 
     def node(self, element, parent, layer_style=None):
         if element.namespace != SVG_NS or not (element.tag in GROUPS or element.tag in SHAPES or element.tag in OMITTED_ELEMENTS):
             return None  # Definitions, metadata, titles, animations and unknown elements draw nothing.
-        inherited, own = layer_style if layer_style is not None else _style(element, parent, self.rules, self.entries)
+        inherited, own = layer_style if layer_style is not None else self.style(element, parent)
         if own['display'] == 'none' and layer_style is None:
             return None
         name, line = element.attributes.get('id'), element.line
@@ -1029,11 +1243,14 @@ class _Builder:
         matrix, origin = self.matrix(element, own)
         opacity = _fraction(own['opacity'], line)
         if element.tag in GROUPS:
+            clip = self.element_clip(element, own)
             self.effects(element, own)
             children = (self.node(child, inherited) for child in element.children)
-            return Group(name, element.label, matrix, origin, opacity, tuple(child for child in children if child))
+            return Group(name, element.label, matrix, origin, float(opacity),
+                         tuple(child for child in children if child), clip, opacity)
         if inherited['visibility'] != 'visible':
             return None
+        clip = self.element_clip(element, own)
         self.effects(element, own)
         subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
         self.segments += sum(len(subpath.segments) + 1 for subpath in subpaths)
@@ -1048,7 +1265,7 @@ class _Builder:
                 self.omit('paint-order', element)
         if any(inherited[key].lower() != 'none' for key in ('marker-start', 'marker-mid', 'marker-end')):
             self.omit('marker', element)
-        return Shape(name, element.tag, matrix, origin, opacity, subpaths, fill, rule, stroke)
+        return Shape(name, element.tag, matrix, origin, float(opacity), subpaths, fill, rule, stroke, clip, opacity)
 
     def paint(self, kind, element, style):
         value = style[kind].strip(_ASCII_SPACE)
@@ -1066,7 +1283,8 @@ class _Builder:
             self.omit(self.servers.get(decoded, 'gradient'), element)
             return None
         color, alpha = _color(style['color'] if value.lower() == 'currentcolor' else value, element.line)
-        return Paint(color, alpha * _fraction(style[kind + '-opacity'], element.line))
+        opacity = alpha * _fraction(style[kind + '-opacity'], element.line)
+        return Paint(color, float(opacity), opacity)
 
     def stroke(self, element, style, own):
         line = element.line
@@ -1090,7 +1308,7 @@ class _Builder:
         limit = _numbers(style['stroke-miterlimit'], line, 1, 'SVG_STYLE', 'Expected one stroke miter limit.')
         if cap not in ('butt', 'round', 'square') or join not in ('miter', 'round', 'bevel') or len(limit) != 1 or limit[0] < 0:
             _fail('SVG_STYLE', 'The stroke cap, join or miter limit is not supported.', line)
-        return Stroke(paint.color, paint.opacity, width, cap, join, limit[0])
+        return Stroke(paint.color, paint.opacity, width, cap, join, limit[0], paint._exact_opacity)
 
 
 def parse_svg(data):
@@ -1268,6 +1486,33 @@ def _stroke_pieces(canvas, subpath, stroke, matrix):
 
 SAMPLES = 16   # Scanlines per output row. Along a scanline the coverage is exact to 1/256 pixel.
 
+# A common integer scale keeps endpoint cancellation exact and bounds the
+# size of intermediate colors even under many translucent overlays. Allow
+# one byte alpha and one whole percentage per level of nesting.
+_CHANNEL_SCALE = (255 * 100) ** LIMITS['depth']
+
+
+def _round_ratio(numerator, denominator):
+    return (numerator + denominator // 2) // denominator
+
+
+def _opacity(item, parent=1):
+    # Respect callers constructing or replacing nodes with public float fields.
+    exact = item._exact_opacity
+    if exact is None or float(exact) != item.opacity:
+        exact = Fraction(str(item.opacity))
+    combined = parent * exact
+    # Long decimal inputs must not grow without bound through nested groups.
+    if combined.denominator > _CHANNEL_SCALE:
+        return Fraction(_round_ratio(combined.numerator * _CHANNEL_SCALE, combined.denominator), _CHANNEL_SCALE)
+    return combined
+
+
+def _has_clip(nodes):
+    """Look for clips in the painted subtree without expanding their definitions."""
+    return any(node.clip or (isinstance(node, Group) and _has_clip(node.children))
+               for node in nodes if node.opacity)
+
 
 def _spans(crossings, rule):
     """Yield spans directly from sorted crossings without storing another row."""
@@ -1285,11 +1530,36 @@ def _spans(crossings, rule):
             yield left, value
 
 
+class _SpanList(list):
+    """Charge each interval until the last consumer releases this scanline.
+
+    Suspended generators, heapq.merge and groupby can all retain a line
+    after its producer advances. Only append, extend and replace in place.
+    """
+    __slots__ = ('canvas',)
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+
+    def append(self, span):
+        self.canvas.spend('live_spans', 1)
+        super().append(span)
+
+    def extend(self, spans):
+        self.canvas.spend('live_spans', len(spans))
+        super().extend(spans)
+
+    def __del__(self):
+        self.canvas.spent['live_spans'] -= len(self)
+
+
 class _Canvas:
     def __init__(self, width, height):
         self.width, self.height = width, height
-        self.spent = dict(curve_points=0, edges=0, rows=0, crossings=0, painted_pixels=0)
+        self.spent = dict(curve_points=0, clip_segments=0, edges=0, rows=0, crossings=0, live_spans=0,
+                          span_operations=0, painted_pixels=0)
         self.buffers = 0
+        self.clip_nodes = 0
 
     def spend(self, name, amount):
         self.spent[name] += amount
@@ -1334,6 +1604,7 @@ class _Canvas:
         if not edges or opacity <= 0:
             return
         total, right = 256 * SAMPLES, self.width * 256
+        numerator, denominator = opacity.as_integer_ratio()
         shift = right.bit_length() + 1
         low_bits = (1 << shift - 1) - 1
         top, rows, active, following = edges[0][0] // SAMPLES, [], [], 0
@@ -1380,7 +1651,7 @@ class _Canvas:
             line, position, units = [], None, 0
             for pixel in sorted(changes):
                 if position is not None and pixel > position:
-                    line.append((position, pixel, int(units * 255 * opacity / total + .5)))
+                    line.append((position, pixel, _round_ratio(units * 255 * numerator, total * denominator)))
                 units += changes[pixel]
                 position = pixel
             line = [(a, min(b, self.width), value) for a, b, value in line if value and a < self.width]
@@ -1406,14 +1677,209 @@ class _Canvas:
         ink.putalpha(Image.frombytes('L', size, bytes(mask)))
         image.alpha_composite(ink, (low, top))
 
-    def fade(self, image, opacity):
-        image.putalpha(image.getchannel('A').point([int(value * opacity + .5) for value in range(256)]))
+    def paint_samples(self, edges, rule, paint):
+        """Yield sorted, disjoint intervals with premultiplied RGBA for each active scanline."""
+        if not edges or not paint.opacity:
+            return
+        first, stop = edges[0][0], max(edge[1] for edge in edges)
+        self.spend('rows', (stop - 1) // SAMPLES + 1 - first // SAMPLES)
+        self.spend('crossings', sum(edge[1] - edge[0] for edge in edges))
+        numerator, denominator = _opacity(paint).as_integer_ratio()
+        alpha = _round_ratio(numerator * _CHANNEL_SCALE, denominator)
+        color = (*(c * alpha for c in paint.color), alpha)
+        right = self.width * 256
+        active, following = [], 0
+        for sample in range(first, stop):
+            while following < len(edges) and edges[following][0] == sample:
+                active.append(edges[following])
+                following += 1
+            crossings = sorted((int(min(right, max(0, x + (sample - start) * slope)) + .5) << 1) + winding
+                               for start, last, x, slope, winding in active)
+            spans = _SpanList(self)
+            for a, b in _spans(crossings, rule):
+                if a >> 1 < b >> 1:
+                    spans.append((a >> 1, b >> 1, color))
+            if spans:
+                yield sample, spans
+            active = [edge for edge in active if edge[1] > sample + 1]
 
-    def draw(self, image, node, matrix, opacity=1.0):
+    def overlay(self, lower, upper):
+        """Split two scanlines at every paint boundary and blend in document order."""
+        def boundaries(spans, index):
+            for left, end, color in spans:
+                yield left, index, color
+                yield end, index, None
+
+        self.spend('span_operations', len(lower) + len(upper))
+        colors = [None, None]
+        result = _SpanList(self)
+        previous = 0
+        for x, index, color in heapq.merge(boundaries(lower, 0), boundaries(upper, 1), key=lambda e: e[0]):
+            bottom, top = colors
+            if previous < x and (bottom or top):
+                mixed = top or bottom
+                if bottom and top and top[3] < _CHANNEL_SCALE:
+                    remaining = _CHANNEL_SCALE - top[3]
+                    mixed = tuple(t + _round_ratio(b * remaining, _CHANNEL_SCALE) for b, t in zip(bottom, top))
+                result.append((previous, x, mixed))
+            colors[index] = color
+            previous = x
+        return result
+
+    def node_samples(self, node, matrix, opacity):
+        clip = self.compile_clip(node.clip.node, matrix) if node.clip else None
+        if isinstance(node, Group):
+            children = [child for child in node.children if child.opacity]
+            if len(children) == 1:
+                child = children[0]
+                streams = [self.node_samples(child, self.node_matrix(matrix, child), _opacity(child, opacity))]
+                opacity = 1
+            else:
+                streams = [self.node_samples(child, self.node_matrix(matrix, child), _opacity(child))
+                           for child in children]
+        else:
+            streams = [self.paint_samples(edges, rule, paint)
+                       for edges, rule, paint in self.shape_paints(node, matrix)]
+
+        samples = streams[0] if len(streams) == 1 else self.merge_samples(streams)
+        if not clip and opacity == 1:
+            yield from samples
+            return
+        numerator, denominator = opacity.as_integer_ratio()
+        for sample, spans in samples:
+            if clip:
+                mask = self.clip_spans(clip, sample, self.width * 256)
+                spans = self.intersect(spans, mask)
+            if spans:
+                if opacity < 1:
+                    self.spend('span_operations', len(spans))
+                    scaled = _SpanList(self)
+                    for a, b, color in spans:
+                        scaled.append((a, b, tuple(_round_ratio(v * numerator, denominator) for v in color)))
+                    spans = scaled
+                yield sample, spans
+
+    def merge_samples(self, streams):
+        # Stable merge preserves sibling order and skips inactive children. Combine
+        # adjacent pairs in rounds to avoid rescanning a growing line for every child.
+        samples = heapq.merge(*streams, key=lambda item: item[0])
+        for sample, lines in groupby(samples, key=lambda item: item[0]):
+            parts = [line for _, line in lines]
+            while len(parts) > 1:
+                merged = [self.overlay(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
+                if len(parts) % 2:
+                    merged.append(parts[-1])
+                parts = merged
+            yield sample, parts[0]
+
+    def paint_clipped(self, image, node, matrix, opacity):
+        """Average only after all children, paints, clips and opacities are resolved."""
+        samples = self.node_samples(node, matrix, opacity)
+        total = 256 * SAMPLES * _CHANNEL_SCALE
+        for row, lines in groupby(samples, key=lambda item: item[0] // SAMPLES):
+            changes = defaultdict(lambda: [0] * 4)
+            for _, spans in lines:
+                self.spend('span_operations', len(spans))
+                for left, end, color in spans:
+                    for pos, weight in ((left >> 8, 256 - (left & 255)),
+                                        ((left >> 8) + 1, left & 255),
+                                        (end >> 8, -(256 - (end & 255))),
+                                        ((end >> 8) + 1, -(end & 255))):
+                        delta = changes[pos]
+                        for channel in range(4):
+                            delta[channel] += weight * color[channel]
+            if not changes:
+                continue
+            low, high = min(changes), min(self.width, max(changes))
+            if low >= high:
+                continue
+            self.spend('painted_pixels', high - low)
+            pixels = bytearray()
+            values = [0] * 4
+            positions = sorted(changes)
+            for x, end in zip(positions, positions[1:]):
+                if x >= high:
+                    break
+                values = [a + b for a, b in zip(values, changes[x])]
+                alpha = max(0, min(255, _round_ratio(values[3] * 255, total)))
+                rgb = [max(0, min(255, _round_ratio(v, values[3]))) if alpha and values[3] > 0 else 0
+                       for v in values[:3]]
+                pixels.extend(bytes((*rgb, alpha)) * (min(end, high) - x))
+            image.alpha_composite(Image.frombytes('RGBA', (high - low, 1), bytes(pixels)), (low, row))
+
+    def fade(self, image, opacity):
+        numerator, denominator = opacity.as_integer_ratio()
+        table = [_round_ratio(value * numerator, denominator) for value in range(256)]
+        image.putalpha(image.getchannel('A').point(table))
+
+    def intersect(self, a, b):
+        """Intersect sorted spans, retaining any paint carried by the first operand."""
+        result = _SpanList(self)
+        i = j = 0
+        while i < len(a) and j < len(b):
+            self.spend('span_operations', 1)
+            left, right = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+            if left < right:
+                result.append((left, right, *a[i][2:]))
+            if a[i][1] < b[j][1]:
+                i += 1
+            else:
+                j += 1
+        return result
+
+    def compile_clip(self, node, matrix, depth=0):
+        self.clip_nodes += 1
+        if depth >= LIMITS['depth'] or self.clip_nodes > LIMITS['elements']:
+            _fail('SVG_LIMIT', 'Clip expansion exceeds the work limit.')
+        self.spend('rows', 1)
         matrix = _multiply(matrix, node.matrix)
-        opacity *= node.opacity
         if not all(math.isfinite(value) and abs(value) <= 1e12 for value in matrix):
             _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
+        nested = self.compile_clip(node.clip.node, matrix, depth + 1) if node.clip else None
+        if isinstance(node, Group):
+            children = [self.compile_clip(child, matrix, depth + 1) for child in node.children]
+            return (None, children, nested, None)
+        self.spend('clip_segments', sum(len(path.segments) + int(path.closed) for path in node.subpaths))
+        contours = (flatten(path, matrix, _canvas=self)[0] for path in node.subpaths)
+        return (self.edges(contours, matrix), (), nested, node.fill_rule)
+
+    def clip_spans(self, clip, sample, right):
+        self.spend('crossings', 1)
+        edges, children, nested, rule = clip
+        if edges is None:
+            spans = _SpanList(self)
+            for child in children:
+                spans.extend(self.clip_spans(child, sample, right))
+            self.spend('span_operations', len(spans))
+            spans.sort()
+            merged = _SpanList(self)
+            for left, end in spans:
+                if merged and left <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                else:
+                    merged.append((left, end))
+            spans = merged
+        else:
+            self.spend('crossings', len(edges))
+            crossings = sorted((int(min(right, max(0, x + (sample - first) * slope)) + .5) << 1) + winding
+                               for first, last, x, slope, winding in edges if first <= sample < last)
+            spans = _SpanList(self)
+            for a, b in _spans(crossings, rule):
+                spans.append((a >> 1, b >> 1))
+        if nested is not None:
+            spans = self.intersect(spans, self.clip_spans(nested, sample, right))
+        return spans
+
+    @staticmethod
+    def node_matrix(matrix, node):
+        matrix = _multiply(matrix, node.matrix)
+        if not all(math.isfinite(value) and abs(value) <= 1e12 for value in matrix):
+            _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
+        return matrix
+
+    def draw_unclipped(self, image, node, matrix, opacity=1):
+        matrix = self.node_matrix(matrix, node)
+        opacity = _opacity(node, opacity)
         if opacity <= 0:
             return
         shape = isinstance(node, Shape)
@@ -1421,7 +1887,7 @@ class _Canvas:
         if opacity < 1 and len(parts) > 1:
             # Overlapping parts fade together, not one by one.
             target = self.new()
-            self.parts(target, node, matrix, 1.0)
+            self.parts(target, node, matrix, 1)
             self.fade(target, opacity)
             image.alpha_composite(target)
             self.buffers -= self.width * self.height
@@ -1431,15 +1897,18 @@ class _Canvas:
     def parts(self, image, node, matrix, opacity):
         if isinstance(node, Group):
             for child in node.children:
-                self.draw(image, child, matrix, opacity)
+                self.draw_unclipped(image, child, matrix, opacity)
             return
+        for edges, rule, paint in self.shape_paints(node, matrix):
+            self.paint(image, edges, rule, paint.color, _opacity(paint, opacity))
+
+    def shape_paints(self, node, matrix):
         if node.fill:
             contours = (flatten(subpath, matrix, _canvas=self)[0] for subpath in node.subpaths)
-            self.paint(image, self.edges(contours, matrix), node.fill_rule, node.fill.color, node.fill.opacity * opacity)
+            yield self.edges(contours, matrix), node.fill_rule, node.fill
         if node.stroke:
             pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(self, subpath, node.stroke, matrix))
-            self.paint(image, self.edges(pieces, matrix, True), 'nonzero', node.stroke.color,
-                       node.stroke.opacity * opacity)
+            yield self.edges(pieces, matrix, True), 'nonzero', node.stroke
 
 
 def _positive(value, label):
@@ -1508,7 +1977,8 @@ def _omitted(document, layers):
     return tuple(item for item in document.unsupported if item.layer is None or item.layer in names)
 
 
-def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, allow_unsupported=False):
+def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, allow_unsupported=False,
+              _shared_scanlines=False):
     """Draw layers onto one transparent RGBA canvas of the whole document.
 
     Without `layer_ids` this is the composite of the visible layers. Every layer
@@ -1516,10 +1986,11 @@ def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, al
     are composited. A named layer is drawn even when the document hides it.
     """
     layers = _selected(document, layer_ids)
-    return _rasterize(document, layers, _omitted(document, layers), width, height, dpi, allow_unsupported)
+    return _rasterize(document, layers, _omitted(document, layers), width, height, dpi, allow_unsupported,
+                      shared_scanlines=_shared_scanlines)
 
 
-def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported):
+def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported, *, shared_scanlines=False):
     if missing and not allow_unsupported:
         _fail('SVG_UNSUPPORTED', 'This artwork uses features that cannot be drawn: '
               + ', '.join(sorted({item.feature for item in missing})) + '.', missing[0].line,
@@ -1527,11 +1998,18 @@ def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported)
     size, matrix = _viewport(document, width, height, dpi)
     canvas = _Canvas(*size)
     image = canvas.new()
-    for layer in layers:
-        if layer.node:
-            canvas.draw(image, layer.node, matrix)
-    if document.opacity < 1:
-        canvas.fade(image, document.opacity)
+    nodes = tuple(layer.node for layer in layers if layer.node)
+    opacity = _opacity(document)
+    if shared_scanlines or _has_clip(nodes):
+        # Even at full opacity, rounding siblings separately can erase their
+        # combined coverage. Keep the whole selection on shared scanlines.
+        root = Group(None, None, IDENTITY, None, document.opacity, nodes)
+        canvas.paint_clipped(image, root, matrix, opacity)
+    else:
+        for node in nodes:
+            canvas.draw_unclipped(image, node, matrix)
+        if opacity < 1:
+            canvas.fade(image, opacity)
     # Fading can leave color under pixels that are now fully transparent.
     return Image.alpha_composite(Image.new('RGBA', size), image)
 
