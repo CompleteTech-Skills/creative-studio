@@ -306,3 +306,120 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
                       'clearance': clearance, 'status': status,
                       'blocking_faces': blockers})
     return {'clusters': clusters, 'buildplate_faces': contacts, 'sites': sites}
+
+
+def build_support_pillars(vertices, triangles, *, buildplate_y=None, tip_gap=0,
+                          pillar_radius, overhang_deg=45, segments=16,
+                          max_segments=16000, max_triangles=64000,
+                          max_samples=1000, max_checks=1000000,
+                          max_vertices=30000):
+    """Build capped, indexed cylindrical supports under unobstructed sites.
+
+    The requested radius is the minimum radial clearance: polygon rings use a
+    circumscribed radius, so chord rounding cannot shrink the printable
+    footprint into the site's checked disk. All ring centers and Y bounds are
+    retained as exact rationals. Overlapping candidates are returned in
+    ``unresolved`` rather than emitted as intersecting solids.
+    """
+    segments = _limit(segments, 'segments')
+    max_segments = _limit(max_segments, 'max_segments')
+    max_triangles = _limit(max_triangles, 'max_triangles')
+    radius = _number(pillar_radius, 'pillar_radius')
+    if radius <= 0:
+        raise ValueError('pillar_radius must be positive')
+    if segments < 3:
+        raise ValueError('segments must be at least 3')
+
+    # Reserve worst-case geometry space before selecting or allocating output.
+    # Each support uses 2*N+2 vertices and 4*N triangles.
+    if segments > max_segments:
+        raise ValueError('segment limit exceeded')
+    minimum_y = None
+    def tracked_vertices():
+        nonlocal minimum_y
+        for point in vertices:
+            value = _number(point[1], 'coordinate')
+            minimum_y = value if minimum_y is None else min(minimum_y, value)
+            yield point
+
+    selection = select_support_sites(
+        tracked_vertices(), triangles, overhang_deg=overhang_deg,
+        buildplate_y=buildplate_y, tip_gap=tip_gap, pillar_radius=radius,
+        max_samples=max_samples, max_checks=max_checks,
+        max_vertices=max_vertices)
+    clear = [site for site in selection['sites'] if site['status'] == 'clear']
+    if len(clear) * segments > max_segments:
+        raise ValueError('segment limit exceeded')
+    if len(clear) * 4 * segments > max_triangles:
+        raise ValueError('triangle limit exceeded')
+
+    plate = minimum_y if buildplate_y is None else _height_parameter(buildplate_y, 'buildplate_y')
+    gap = _height_parameter(tip_gap, 'tip_gap')
+    outer_radius = radius / math.cos(math.pi / segments)
+    # Keep radius exact where possible; the conservative expansion is rounded
+    # outward by one float ulp before conversion to a rational.
+    outer_radius = Fraction.from_float(math.nextafter(float(outer_radius), math.inf))
+    supports, skipped, unresolved = [], [], []
+    candidates = []
+    for site in selection['sites']:
+        record = {'face': site['face'], 'position': site['position'],
+                  'tip_y': site['position'][1] - gap,
+                  'buildplate_y': plate, 'reason': site['status'],
+                  'blocking_faces': site['blocking_faces']}
+        if site['status'] != 'clear':
+            skipped.append(record)
+        else:
+            candidates.append(record)
+
+    # Treat touching footprints as overlap: a single fused/booleaned solid is
+    # outside this primitive builder's contract.
+    blocked = set()
+    diameter2 = (2 * outer_radius) ** 2
+    for i, left in enumerate(candidates):
+        x, _, z = left['position']
+        for j in range(i + 1, len(candidates)):
+            right = candidates[j]
+            dx = x - right['position'][0]
+            dz = z - right['position'][2]
+            if dx * dx + dz * dz <= diameter2:
+                blocked.update((i, j))
+    for i in sorted(blocked):
+        record = dict(candidates[i], reason='overlapping_column')
+        unresolved.append(record)
+
+    out_vertices, out_triangles = [], []
+    for i, site in enumerate(candidates):
+        if i in blocked:
+            continue
+        x, _, z = site['position']
+        bottom, top = plate, site['tip_y']
+        if top <= bottom:
+            skipped.append(dict(site, reason='insufficient_clearance'))
+            continue
+        base = len(out_vertices)
+        ring = []
+        for y in (bottom, top):
+            for k in range(segments):
+                angle = 2 * math.pi * k / segments
+                # Float trig is expanded by the circumscribed radius above.
+                ring.append((x + outer_radius * Fraction.from_float(math.cos(angle)),
+                             y,
+                             z + outer_radius * Fraction.from_float(math.sin(angle))))
+        out_vertices.extend(ring)
+        out_vertices.extend(((x, bottom, z), (x, top, z)))
+        bottom_center, top_center = base + 2 * segments, base + 2 * segments + 1
+        local = []
+        for k in range(segments):
+            nxt = (k + 1) % segments
+            # Side winding faces outward; bottom and top caps face -Y/+Y.
+            local.extend(((base + k, base + segments + nxt, base + nxt),
+                          (base + k, base + segments + k, base + segments + nxt),
+                          (bottom_center, base + k, base + nxt),
+                          (top_center, base + segments + nxt, base + segments + k)))
+        out_triangles.extend(local)
+        supports.append(dict(site, vertex_start=base, vertex_count=2 * segments + 2,
+                             triangle_start=len(out_triangles) - len(local),
+                             triangle_count=len(local), radius=radius,
+                             mesh_radius=outer_radius))
+    return {'vertices': out_vertices, 'triangles': out_triangles,
+            'supports': supports, 'skipped': skipped, 'unresolved': unresolved}
