@@ -96,9 +96,8 @@ def bake_idle_motion(rig: RigAsset, *, bones, seed=0, amplitude=0.08, period=4.0
     _settings(rig, bones, seed, amplitude, period, duration_seconds, fps)
     require(type(enabled) is bool, 'ANIMATION_IDLE_ENABLED', 'Enabled must be a boolean.')
     duration = float(duration_seconds)
-    times = [min(duration, frame / fps) for frame in range(int(math.ceil(duration * fps)) + 1)]
-    if times[-1] != duration:
-        times.append(duration)
+    times = [frame / fps for frame in range(int(math.ceil(duration * fps)))
+             if frame / fps < duration] + [duration]
     poses = [sample_idle_motion(rig, time, bones=bones, seed=seed, amplitude=amplitude,
                                 period=period, duration_seconds=duration_seconds,
                                 fps=fps, enabled=enabled) for time in times]

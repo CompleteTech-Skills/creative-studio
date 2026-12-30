@@ -49,6 +49,13 @@ class IdleMotionTests(unittest.TestCase):
             worst = max(worst, float(np.max(np.abs(direct - played))))
         self.assertLess(worst, 0.004)
 
+    def test_bake_with_rounded_frame_boundary_keeps_key_times_strictly_increasing(self):
+        clip = bake_idle_motion(self.rig, **self.options, duration_seconds=8.3, fps=30)
+        self.assertEqual(clip['duration'], 8.3)
+        for track in clip['tracks']:
+            self.assertEqual(track['times'][-1], 8.3)
+            self.assertTrue(all(a < b for a, b in zip(track['times'], track['times'][1:])))
+
     def test_seeded_samples_repeat_vary_by_seed_and_can_be_disabled(self):
         a = self.sample(Fraction(63, 100))
         np.testing.assert_array_equal(a['bones']['b1']['rotation'], self.sample(.63)['bones']['b1']['rotation'])
