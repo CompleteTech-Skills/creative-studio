@@ -87,6 +87,19 @@ class UnifiedReviewTests(unittest.TestCase):
             self.build(destination=target, profile_path=oversized_path)
         self.assertFalse(target.exists())
 
+    def test_rig_symlink_is_rejected_without_copying_its_target(self):
+        outside = self.root / 'private.txt'
+        outside.write_text('outside rig data', encoding='utf-8')
+        link = self.rig.root / 'extra.txt'
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks unavailable')
+
+        with self.assertRaisesRegex(RigError, 'symbolic links'):
+            self.build()
+        self.assertFalse(self.destination.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

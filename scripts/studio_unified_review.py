@@ -83,7 +83,7 @@ def create_unified_review(profile_path, atlas_path, rig_root, state_to_clip, des
     try:
         shutil.copy2(atlas_path, stage / atlas_name)
         (stage / 'profile.json').write_bytes(profile_bytes)
-        shutil.copytree(rig_root, stage / 'rig')
+        shutil.copytree(rig_root, stage / 'rig', symlinks=True)
         from rig_viewer import create_review_ui
         create_review_ui(rig, stage / 'review-ui', clip_aliases={state['id']: state_to_clip[state['id']] for state in states})
         doc = dict(schema_version=1, assets=dict(atlas=atlas_name, profile='profile.json', rig='rig',
