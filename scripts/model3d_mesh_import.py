@@ -66,10 +66,24 @@ def _load(path, *, scale, limits):
         raise RigError('MODEL3D_MODEL', 'Native importer rejected the model payload.', asset=Path(path).name) from exc
 
 
+def _carry_fixture(model):
+    fixture = model.report.get('fixture', False)
+    require(type(fixture) is bool, 'MODEL3D_MODEL',
+            'Native importer returned an invalid fixture classification.')
+    for mesh in model.geometry.meshes:
+        mesh.fixture = fixture
+
+
 def import_mesh(path, *, scale=1., limits=None, blender=None):
     """Snapshot sources through the shared native import authority."""
     from rig_source_snapshot import import_snapshot
-    return import_snapshot(path, scale=scale, limits=limits, blender=blender)
+    snapshot = import_snapshot(path, scale=scale, limits=limits, blender=blender)
+    try:
+        _carry_fixture(snapshot.model)
+    except BaseException:
+        snapshot.close()
+        raise
+    return snapshot
 
 
 def _verify_normalized(root, manifest, inventory, limits):
@@ -239,6 +253,7 @@ def import_canonical(library, ref, *, entry=None, limits=None):
             evidence = dict(source_unit_scale=scale, normalized_sha256=normalized['sha256'],
                             import_report_sha256=inventory[_IMPORT_REPORT]['sha256'])
         model = _load(root/entry, scale=1., limits=decode_limits)
+        _carry_fixture(model)
         actual = {p.relative_to(root).as_posix() for p in model.source_files}
         require(actual <= set(inventory), 'MODEL3D_INVENTORY', 'Model references a non-inventoried dependency.')
         if verify_native:
