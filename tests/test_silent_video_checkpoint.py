@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest import mock
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from scripts import silent_video_checkpoint as checkpoint
+import silent_video_checkpoint as checkpoint
 
 
 def source():
@@ -42,6 +43,15 @@ def identity(src=None, encoder=None, render=None, timeline=None):
 
 
 class SilentVideoCheckpointTests(unittest.TestCase):
+    def test_module_loads_without_repository_root_on_sys_path(self):
+        result = subprocess.run(
+            [sys.executable, '-I', '-c',
+             'import runpy, sys; runpy.run_path(sys.argv[1], run_name="import_probe")',
+             str(Path(__file__).resolve())],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_identity_binds_order_hashes_render_timeline_profile_and_encoder(self):
         base = identity()
         variants = [
