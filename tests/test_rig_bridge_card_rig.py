@@ -14,6 +14,11 @@ from bridge_card_rig import rig_from_cards
 from rig_skinning import evaluate_deformation, validate_skin
 from rig_skeleton import evaluate_fk
 from rig_math import quaternion
+from rig_contracts import validate_contract
+from rig_corrections import apply_rig_corrections
+from rig_errors import timestamp
+from rig_models import rig_signature
+from rig_validation import validate_rig
 
 
 class CardRigBridgeTests(unittest.TestCase):
@@ -37,15 +42,15 @@ class CardRigBridgeTests(unittest.TestCase):
         rig = self.rig
         self.assertIs(rig.geometry, self.conversion.geometry)
         for key in ('source_sha256', 'source', 'review', 'accepted', 'components'):
-            self.assertEqual(rig.manifest['provenance'][key], self.conversion.provenance[key])
-        self.assertEqual(rig.manifest['source_components'],
+            self.assertEqual(rig.card_provenance[key], self.conversion.provenance[key])
+        self.assertEqual(rig.source_components,
                          {r['id']: r['id'] for r in self.conversion.provenance['components']})
         self.assertEqual(rig.skeleton['root'], 'card-root')
         self.assertEqual(sum(b['parent'] is None for b in rig.skeleton['bones']), 1)
         worlds = evaluate_fk(rig.skeleton)
         self.assertEqual(set(rig.weights), {m.id for m in rig.geometry.meshes})
         for record, mesh in zip(self.conversion.provenance['components'], rig.geometry.meshes):
-            bone_id = rig.manifest['source_components'][record['id']]
+            bone_id = rig.source_components[record['id']]
             bone = next(b for b in rig.skeleton['bones'] if b['id'] == bone_id)
             np.testing.assert_allclose(bone['head'], record['pivot'], atol=1e-8)
             np.testing.assert_allclose(worlds[bone_id][:3, 3], record['pivot'], atol=1e-8)
@@ -60,7 +65,7 @@ class CardRigBridgeTests(unittest.TestCase):
         rig = self.rig
         ids = [r['id'] for r in self.conversion.provenance['components']]
         parent, child, grandchild = ids[:3]
-        mapping = rig.manifest['source_components']
+        mapping = rig.source_components
         pid, cid = mapping[parent], mapping[child]
         # Two distinct local rotations force hierarchical composition.
         py = quaternion([0, np.sin(.31/2), 0, np.cos(.31/2)])
@@ -91,6 +96,25 @@ class CardRigBridgeTests(unittest.TestCase):
         conversion.provenance['components'][0]['pivot'] = None
         with self.assertRaisesRegex(ValueError, 'pivot'):
             rig_from_cards(conversion)
+
+    def test_native_contract_validation_and_correction(self):
+        rig = self.rig
+        validate_contract(rig.manifest, 'Rig')
+        report = validate_rig(rig)
+        self.assertTrue(report['ok'], report['checks'])
+        self.assertTrue(rig.manifest['source']['fixture'])
+        self.assertEqual(rig.manifest['source']['sha256'], self.conversion.provenance['source_sha256'])
+        self.assertEqual(rig.manifest['review']['status'], 'pending')
+        bone = self.conversion.provenance['components'][0]['id']
+        correction = dict(schema_version=1, kind='hatch-3d-rig-correction',
+                          rig_id=rig.manifest['id'], rig_version=rig.manifest['version'],
+                          expected_sha256=rig_signature(rig.manifest), author='test',
+                          reason='Change a bone role', created_at=timestamp(),
+                          edits=[dict(operation='bone-update', target=bone, value={'role': 'corrected'})])
+        corrected, _ = apply_rig_corrections(rig, correction, persist=False)
+        self.assertEqual(next(b for b in corrected.skeleton['bones'] if b['id'] == bone)['role'], 'corrected')
+        self.assertTrue(validate_rig(corrected)['ok'])
+        self.assertEqual(corrected.card_provenance, self.conversion.provenance)
 
 
 if __name__ == '__main__':
