@@ -98,6 +98,13 @@ class NativeRigAdapter:
     id = 'native-rig-preview'
     version = VERSION
 
+    def __init__(self, memory_bytes=None):
+        # Snapshot creation retains the native loader's manifest policy. Frame
+        # planning may supply the RenderRequest cap when reopening frozen bytes.
+        require(memory_bytes is None or (type(memory_bytes) is int and memory_bytes > 0),
+                'invalid-input', 'Native rig memory limit must be a positive integer.')
+        self.memory_bytes = memory_bytes
+
     def describe(self, root):
         from rig_models import load_rig
         from rig_errors import decode_json
@@ -135,7 +142,19 @@ class NativeRigAdapter:
                 copied = _copy_verified(root, private_root, path, digest,
                                         remaining=MAX_TOTAL_BYTES - copied_bytes)
                 copied_bytes += copied['bytes']
-            rig = load_rig(private_root)
+            try:
+                if self.memory_bytes is None:
+                    rig = load_rig(private_root)
+                else:
+                    # load_rig intersects caller caps with the stricter manifest
+                    # limits and performs admission before materializing arrays.
+                    rig = load_rig(private_root, limits={'memory_bytes': self.memory_bytes})
+            except RigError as exc:
+                if exc.report.get('code') == 'RIG_LIMIT_MEMORY':
+                    raise Render3DError(
+                        'system-memory', 'Native rig load exceeds the RenderRequest memory budget.',
+                        remediation='Increase the request memory budget or use a smaller native rig.') from exc
+                raise
             # Loading authenticates storage; the existing semantic validators own
             # executable skeleton/controller/skin/clip correctness. Missing optional
             # rigging is allowed for static imports, but present declarations must
