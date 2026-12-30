@@ -348,6 +348,27 @@ class ContractTests(unittest.TestCase):
         self.assertIn('inner faces', description['size_m']['description'])
         self.assertIn('inner faces', GUIDE.read_text(encoding='utf-8'))
 
+    def test_turned_directions_stay_within_component_bounds(self):
+        geometry = box(scene=enclosure(turn_deg=45))
+        d = math.sqrt(.5)
+        # Some math libraries round both trig functions up at 45 degrees.
+        # Without a bound, d*d + d*d is one float above 1.
+        with mock.patch('math.sin', return_value=d), mock.patch('math.cos', return_value=d):
+            for sign in (-1, 1):
+                with self.subTest(sign=sign):
+                    forward = room_coordinates(geometry, (sign * d, 0, sign * d), direction=True)
+                    up = room_coordinates(geometry, (sign * d, 0, -sign * d), direction=True)
+                    self.assertEqual(forward, (0, 0, sign))
+                    self.assertEqual(up, (sign, 0, 0))
+                    listener = dict(position_m=[3, 1.5, 1], forward=list(forward), up=list(up))
+                    validate_contract(room(geometry=geometry, listener=listener))
+
+            # The transform must preserve the scale of non-unit vectors.
+            scaled = room_coordinates(geometry, (2 * d, 0, 2 * d), direction=True)
+            self.assertAlmostEqual(scaled[2], 2)
+        self.rejects(edit(room(), 'listener/forward/2', math.nextafter(1, 2)),
+                     'ACOUSTIC_SCHEMA', '/listener/forward/2')
+
     def test_positions_lie_inside_the_room(self):
         corner, size = (-10, 2, 100), (4, 3, 5)
         value = room(geometry=box(size, corner), source=dict(position_m=[-9, 3, 101]),

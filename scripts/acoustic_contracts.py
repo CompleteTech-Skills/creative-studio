@@ -275,7 +275,15 @@ def room_coordinates(geometry, scene_vector, *, direction=False):
     x, y, z = (value - origin for value, origin in zip(scene_vector, pivot))
     yaw = math.radians(geometry['scene']['turn_deg'])
     cosine, sine = math.cos(yaw), math.sin(yaw)
-    return pivot[0] + cosine * x - sine * z, pivot[1] + y, pivot[2] + sine * x + cosine * z
+    room_x = pivot[0] + cosine * x - sine * z
+    room_z = pivot[2] + sine * x + cosine * z
+    if direction:
+        # Yaw preserves horizontal length. Bound roundoff near the axes so
+        # a unit direction cannot rotate one float past the schema's ±1.
+        radius = math.hypot(x, z)
+        room_x = min(max(room_x, -radius), radius)
+        room_z = min(max(room_z, -radius), radius)
+    return room_x, pivot[1] + y, room_z
 
 
 def air_attenuation_db_per_m(air):
