@@ -1,7 +1,9 @@
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 import director_planner as dp
+from rig_errors import RigError
 
 
 class DirectorPlannerTests(unittest.TestCase):
@@ -38,6 +40,39 @@ class DirectorPlannerTests(unittest.TestCase):
                     self.assertGreaterEqual(marker['frame'],shot['start_frame'])
         for args in [(1,[1,1],1),(120,[0,1],1),(120,[True,1],1),(120,[1.0,1],1)]:
             with self.subTest(args=args), self.assertRaises(ValueError):dp.allocate_frames(*args)
+
+    @staticmethod
+    def _retimed_plan(first_end):
+        plan = dp.build_intent()
+        first, second = plan['shots']
+        first.update(end_frame=first_end, duration_frames=first_end)
+        first['markers'][0]['frame'] = first_end - 1
+        second.update(start_frame=first_end, duration_frames=second['end_frame'] - first_end)
+        second['markers'][0]['frame'] = first_end
+        return plan
+
+    def test_structured_intent_accepts_exact_minimum_shot(self):
+        plan = self._retimed_plan(24)
+        self.assertEqual(dp.validate_intent(plan), plan)
+
+    def test_structured_intent_rejects_short_contiguous_shot(self):
+        plan = self._retimed_plan(10)
+        with self.assertRaises(RigError) as error:
+            dp.validate_intent(plan)
+        self.assertEqual(error.exception.report['code'], 'DIRECTOR_PLAN_TIME')
+
+    def test_structured_intent_accepts_distinct_renamed_cameras(self):
+        plan = dp.build_intent()
+        plan['shots'][0]['camera_id'] = 'lab:overview'
+        plan['shots'][1]['camera_id'] = 'console.close-up'
+        self.assertEqual(dp.validate_intent(plan), plan)
+
+    def test_structured_intent_rejects_duplicate_camera_ids(self):
+        plan = dp.build_intent()
+        plan['shots'][1]['camera_id'] = plan['shots'][0]['camera_id']
+        with self.assertRaises(RigError) as error:
+            dp.validate_intent(plan)
+        self.assertEqual(error.exception.report['code'], 'DIRECTOR_PLAN_SHOTS')
 
     def test_tampered_identity_timing_audio_and_false_complete_fail(self):
         original=dp.build_intent()
@@ -84,6 +119,17 @@ class DirectorPlannerTests(unittest.TestCase):
                 dp.admit_intent(dp.build_intent(),snapshot,evidence_root=root,
                     resources={'max_cpu_seconds':30,'max_memory_bytes':1000,'max_storage_bytes':1000,'max_provider_calls':0},
                     budget_snapshot=dp.create_budget({'max_cpu_seconds':30,'max_memory_bytes':1000,'max_storage_bytes':1000,'max_provider_calls':0}))
+
+    def test_admission_rejects_invalid_intent_before_checking_capability_evidence(self):
+        plan = self._retimed_plan(10)
+        resources = {'max_cpu_seconds': 30, 'max_memory_bytes': 1000,
+                     'max_storage_bytes': 1000, 'max_provider_calls': 0}
+        budget = dp.create_budget(resources)
+        with patch('director_capabilities.assert_admission') as check_evidence:
+            with self.assertRaises(RigError) as error:
+                dp.admit_intent(plan, {}, evidence_root='unused', resources=resources, budget_snapshot=budget)
+            check_evidence.assert_not_called()
+        self.assertEqual(error.exception.report['code'], 'DIRECTOR_PLAN_TIME')
 
     def test_budget_snapshots_reject_conflicts_and_stale_limits(self):
         limits={'max_cpu_seconds':3600,'max_memory_bytes':1024**3,'max_storage_bytes':512*1024**2,'max_provider_calls':0}

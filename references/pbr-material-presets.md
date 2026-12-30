@@ -1,9 +1,8 @@
-# Calibrated PBR material presets
+# PBR material presets
 
 A `pbr-material-preset` record holds the physical values of one material, where each
 value came from and which values are estimates. The validator checks the physical bounds and
-evidence rules below. It is the base for the metal, polymer, architectural and soft or optical
-presets, which are separate work. It does not render, write textures or edit a model.
+evidence rules below. It does not render, write textures or edit a model.
 
 ```sh
 python scripts/pbr_library_contracts.py validate --file examples/pbr-library/reference-silver-polished.json
@@ -112,3 +111,36 @@ the silver color with the reflectance at three measured wavelengths.
 `PresetRegistry(presets)` validates a list and rejects duplicate IDs, ignoring case.
 `ids(category=None)` returns sorted IDs and `get(id)` returns a copy. `luminance`,
 `base_color_role` and `estimated_fields` are available to code that builds on presets.
+
+## Author an untextured `material3d`
+
+With `scripts/` on the Python import path, pass your existing `provenance` and
+`render_policy` records for this material. The converter accepts `metals`, `polymers`
+and `arch` only. It rejects transmission and extension payloads instead of dropping them.
+
+```python
+from pbr_library_contracts import PresetRegistry
+from pbr_library_material3d import material3d_from_preset
+from pbr_library_metals import metal_presets
+
+def brushed_aluminum(*, provenance, render_policy):
+    preset = PresetRegistry(metal_presets()).get("brushed_aluminum_6061")
+    return material3d_from_preset(
+        preset, provenance=provenance, render_policy=render_policy
+    )
+```
+
+The new dictionary keeps the preset `id` and `version` and shares no mutable data
+with the inputs. Both records pass contract checks, but the material's
+`validation_status` remains `unvalidated`: this is not render approval.
+
+- Linear-sRGB channels (0–1) pass through with alpha 1. Metallic, roughness and
+  supplied IOR keep their values and bounds above. A null bare-metal IOR leaves
+  the surface default (1.5) in place; it does not describe the conductor's complex index.
+- `specular.strength` is twice `specular_ior_level` (0.001–0.5 becomes 0.002–1).
+- Clearcoat, subsurface, sheen and anisotropy retain their preset units, including
+  subsurface radii in meters and anisotropy rotation in radians (0–2π). The tangent
+  direction stays `[1, 0]`.
+
+Keep the preset alongside the material for `density_kg_m3`, evidence, references and
+`texture_recipe`. Estimates remain estimates. The converter does not generate textures.
