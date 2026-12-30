@@ -1,0 +1,199 @@
+"""Bounded NumPy XPBD stretch and sewing constraints for pre-drape meshes.
+
+This module deliberately leaves bending, contact and topological welding to
+separate stages. Coordinates and all lengths are in meters.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+
+_MAX_VERTICES = 2000
+_MAX_ITERATIONS = 256
+_MAX_SUBSTEPS = 128
+
+
+def _finite_scalar(value, name, *, positive=False, nonnegative=False):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f'invalid {name}') from exc
+    if not math.isfinite(number) or (positive and number <= 0) or (nonnegative and number < 0):
+        raise ValueError(f'invalid {name}')
+    return number
+
+
+def _index(value, count, name):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 0 <= int(value) < count:
+        raise ValueError(f'invalid {name}')
+    return int(value)
+
+
+def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0),
+                dt=1 / 60, substeps=4, iterations=12, seam_ramp_interval=0.5,
+                masses=None, grain_angles_deg=None):
+    """Advance a mesh through bounded XPBD edge stretch and seam constraints.
+
+    ``grain_angles_deg`` optionally maps panel ids to their warp direction in
+    the panel's pattern coordinates. A mesh may instead carry this as each
+    panel's ``grain_angle_degrees`` field. Explicit ``masses`` are per-vertex
+    kilograms; otherwise masses are accumulated from triangle areas and the
+    material's areal density (defaulting to 1 kg/m² when omitted).
+    """
+    if not isinstance(mesh, dict) or not isinstance(material, dict):
+        raise ValueError('mesh and material must be mappings')
+    try:
+        positions = np.asarray(mesh['positions'], dtype=np.float64)
+        coordinates = np.asarray(mesh['pattern_coordinates'], dtype=np.float64)
+        panels = mesh['panels']
+        stitch_pairs = mesh['stitch_pairs']
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError('invalid mesh') from exc
+    if (positions.ndim != 2 or positions.shape[1] != 3 or not 1 <= len(positions) <= _MAX_VERTICES or
+            coordinates.shape != (len(positions), 2) or not np.isfinite(positions).all() or
+            not np.isfinite(coordinates).all() or not isinstance(panels, dict) or not isinstance(stitch_pairs, (list, tuple))):
+        raise ValueError('invalid mesh arrays')
+    step = _finite_scalar(dt, 'time step', positive=True)
+    ramp = _finite_scalar(seam_ramp_interval, 'seam ramp interval', nonnegative=True)
+    if isinstance(substeps, bool) or not isinstance(substeps, (int, np.integer)) or not 1 <= substeps <= _MAX_SUBSTEPS:
+        raise ValueError('invalid substeps')
+    if isinstance(iterations, bool) or not isinstance(iterations, (int, np.integer)) or not 1 <= iterations <= _MAX_ITERATIONS:
+        raise ValueError('invalid iterations')
+    gravity = np.asarray(gravity, dtype=np.float64)
+    if gravity.shape != (3,) or not np.isfinite(gravity).all():
+        raise ValueError('invalid gravity')
+    warp = _finite_scalar(material.get('warp_stretch_compliance_m_per_n'), 'warp compliance', nonnegative=True)
+    weft = _finite_scalar(material.get('weft_stretch_compliance_m_per_n'), 'weft compliance', nonnegative=True)
+    density = _finite_scalar(material.get('areal_density_g_per_m2', 1000.0), 'areal density', positive=True) * 0.001
+
+    # Every triangle contributes one third of its panel area to each vertex.
+    area_mass = np.zeros(len(positions), dtype=np.float64)
+    edge_panels = {}
+    grain_angles_deg = {} if grain_angles_deg is None else grain_angles_deg
+    if not isinstance(grain_angles_deg, dict):
+        raise ValueError('invalid grain angles')
+    for panel_id, panel in panels.items():
+        if not isinstance(panel, dict) or not isinstance(panel.get('triangles'), (list, tuple)):
+            raise ValueError('invalid panel')
+        angle = grain_angles_deg.get(panel_id, panel.get('grain_angle_degrees', 0.0))
+        angle = _finite_scalar(angle, 'grain angle')
+        radians = math.radians(angle)
+        grain = np.array((math.cos(radians), math.sin(radians)))
+        for triangle in panel['triangles']:
+            if not isinstance(triangle, (list, tuple)) or len(triangle) != 3:
+                raise ValueError('invalid triangle')
+            ids = tuple(_index(i, len(positions), 'triangle index') for i in triangle)
+            if len(set(ids)) != 3:
+                raise ValueError('degenerate triangle')
+            p0, p1, p2 = positions[list(ids)]
+            area = float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)) * 0.5)
+            if not math.isfinite(area) or area <= 1e-15:
+                raise ValueError('degenerate triangle')
+            area_mass[list(ids)] += area * density / 3.0
+            for i, j in ((ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])):
+                edge = tuple(sorted((i, j)))
+                delta = coordinates[j] - coordinates[i]
+                length = float(np.linalg.norm(delta))
+                if length <= 1e-15:
+                    raise ValueError('degenerate pattern edge')
+                direction = delta / length
+                along = float(np.dot(direction, grain))
+                compliance = warp * along * along + weft * (1.0 - along * along)
+                previous = edge_panels.get(edge)
+                if previous is None:
+                    edge_panels[edge] = [compliance, 1]
+                else:
+                    previous[0] += compliance
+                    previous[1] += 1
+    if masses is None:
+        masses_array = area_mass
+    else:
+        try:
+            masses_array = np.asarray(masses, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('invalid masses') from exc
+        if masses_array.shape != (len(positions),):
+            raise ValueError('invalid masses')
+    if not np.isfinite(masses_array).all() or np.any(masses_array <= 0):
+        raise ValueError('invalid masses')
+    inverse_mass = 1.0 / masses_array
+    pinned = {_index(i, len(positions), 'pinned vertex') for i in pinned_vertices}
+    inverse_mass[list(pinned)] = 0.0
+
+    structural = []
+    for (a, b), (value, occurrences) in sorted(edge_panels.items()):
+        structural.append({'vertices': (a, b), 'compliance': value / occurrences})
+    rests = []
+    for pair in stitch_pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 3:
+            raise ValueError('invalid stitch pair')
+        a = _index(pair[0], len(positions), 'stitch index')
+        b = _index(pair[1], len(positions), 'stitch index')
+        rest = _finite_scalar(pair[2], 'stitch rest length', nonnegative=True)
+        rests.append((a, b, rest))
+
+    x = positions.copy()
+    original = positions.copy()
+    velocity = np.zeros_like(x)
+    total_time = step
+    h = total_time / int(substeps)
+    for substep in range(int(substeps)):
+        previous = x.copy()
+        free = inverse_mass > 0
+        x[free] += velocity[free] * h + 0.5 * h * h * gravity
+        stretch_lambda = np.zeros(len(structural), dtype=np.float64)
+        seam_lambda = np.zeros(len(rests), dtype=np.float64)
+        elapsed = (substep + 1) * h
+        fraction = 1.0 if ramp == 0 else min(1.0, elapsed / ramp)
+        for _ in range(int(iterations)):
+            for k, edge in enumerate(structural):
+                a, b = edge['vertices']
+                delta = x[b] - x[a]
+                length = float(np.linalg.norm(delta))
+                if length <= 1e-15:
+                    continue
+                rest_length = float(np.linalg.norm(original[b] - original[a]))
+                constraint = length - rest_length
+                alpha = edge['compliance'] / (h * h)
+                denominator = inverse_mass[a] + inverse_mass[b] + alpha
+                if denominator <= 0:
+                    continue
+                change = (-constraint - alpha * stretch_lambda[k]) / denominator
+                stretch_lambda[k] += change
+                correction = change * (delta / length)
+                x[a] -= inverse_mass[a] * correction
+                x[b] += inverse_mass[b] * correction
+            for k, (a, b, rest) in enumerate(rests):
+                delta = x[b] - x[a]
+                length = float(np.linalg.norm(delta))
+                if length <= 1e-15:
+                    continue
+                # Sewing is intentionally much stiffer than fabric stretch.
+                target = rest * (1.0 - fraction)
+                alpha = 1e-10 / (h * h)
+                denominator = inverse_mass[a] + inverse_mass[b] + alpha
+                if denominator <= 0:
+                    continue
+                change = (-(length - target) - alpha * seam_lambda[k]) / denominator
+                seam_lambda[k] += change
+                correction = change * (delta / length)
+                x[a] -= inverse_mass[a] * correction
+                x[b] += inverse_mass[b] * correction
+        x[inverse_mass == 0] = original[inverse_mass == 0]
+        velocity[free] = (x[free] - previous[free]) / h
+        velocity[~free] = 0.0
+
+    seam_gaps = [max(0.0, float(np.linalg.norm(x[b] - x[a])) - rest * (1.0 - (1.0 if ramp == 0 else min(1.0, total_time / ramp))))
+                 for a, b, rest in rests]
+    strains = []
+    for edge in structural:
+        a, b = edge['vertices']
+        rest_length = float(np.linalg.norm(original[b] - original[a]))
+        if rest_length > 0:
+            strains.append(abs(float(np.linalg.norm(x[b] - x[a])) - rest_length) / rest_length)
+    if not np.isfinite(x).all():
+        raise ValueError('solver produced non-finite positions')
+    return {'positions': x.tolist(), 'max_seam_gap': max(seam_gaps, default=0.0),
+            'max_strain': max(strains, default=0.0), 'structural_edges': structural}
