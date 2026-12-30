@@ -74,6 +74,15 @@ class MultiViewBlueprintTests(unittest.TestCase):
                         self.assertTrue(a[1] <= b[0] or b[1] <= a[0] or
                                         a[3] <= b[2] or b[3] <= a[2])
 
+    def test_unused_vertices_do_not_change_sheet(self):
+        item = stepped_bracket()
+        vertices = np.vstack((item.positions, [(10, 0, 1e12), (-1e9, 2e9, -3e9)]))
+        with_unused = Mesh('stepped', vertices, item.triangles, name='Bracket')
+        for projection in ('first-angle', 'third-angle'):
+            with self.subTest(projection=projection):
+                self.assertEqual(blueprint.blueprint_sheet_svg(item, projection=projection),
+                                 blueprint.blueprint_sheet_svg(with_unused, projection=projection))
+
     def test_metric_views_and_first_third_angle_placement(self):
         _, third = parse_sheet(part_info={'title': 'Bracket'})
         _, first = parse_sheet(part_info={'title': 'Bracket'}, projection='first-angle')

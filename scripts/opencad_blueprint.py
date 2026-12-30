@@ -320,15 +320,19 @@ def blueprint_sheet_svg(mesh, part_info=None, projection='third-angle', crease_a
         selected_total += selected
     if selected_total * len(faces) > _MAX_PAIRS:
         raise ValueError('mesh exceeds drawing work limit')
+    used_indices = sorted({i for face in faces for i in face})
+    used_positions = [mesh.positions[i] for i in used_indices]
+    remap = {old: new for new, old in enumerate(used_indices)}
+    view_faces = [tuple(remap[i] for i in face) for face in faces]
     rendered = {}
     projected_sizes = {}
     for name, basis in bases.items():
-        transformed = [tuple(dot(p, axis) for axis in basis) for p in mesh.positions]
-        proxy = type('MeshView', (), {'positions': transformed, 'triangles': faces})()
+        transformed = [tuple(dot(p, axis) for axis in basis) for p in used_positions]
+        proxy = type('MeshView', (), {'positions': transformed, 'triangles': view_faces})()
         rendered[name] = ET.fromstring(blueprint_svg(proxy, crease_angle_deg))
         projected_sizes[name] = tuple((max(p[j] for p in transformed)-min(p[j] for p in transformed))*1000 for j in (0,1))
 
-    extents = [float((max(p[i] for p in mesh.positions)-min(p[i] for p in mesh.positions))*1000) for i in range(3)]
+    extents = [float((max(p[i] for p in used_positions)-min(p[i] for p in used_positions))*1000) for i in range(3)]
     cell = max(1.0, *(max(size) for size in projected_sizes.values())) + 22
     margin, header = 12.0, 30.0
     title_text = ' | '.join(f'{k}: {v}' for k, v in
