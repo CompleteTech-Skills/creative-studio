@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
-from rig_errors import RigError, directory_capability, open_payload, open_payload_at, safe_path
+from rig_errors import RigError, directory_capability, open_local_file, open_payload, open_payload_at, safe_path
 from scene3d_contracts import load_project
 
 NAME = 'models/hero.bin'
@@ -87,6 +87,45 @@ class PayloadLocalPathTests(unittest.TestCase):
             (self.home/'missing-fallback').stat()
         except FileNotFoundError:
             return action()
+
+    def test_macos_system_alias_for_payload_and_local_file(self):
+        alias = self.home/'alias'
+        for reader in (open_payload, open_local_file):
+            with self.subTest(reader=reader.__name__), \
+                    patch('atomic_publish.macos_system_path', return_value=self.root/'models') as canonical, \
+                    patch.object(sys, 'platform', 'darwin'):
+                with reader(alias, 'hero.bin') as (stream, _):
+                    self.assertEqual(stream.read(), b'payload')
+                canonical.assert_called_once_with(alias)
+
+    def test_local_file_refusals_hide_paths_and_caller_context(self):
+        def read(root, name):
+            with open_local_file(root, name) as (stream, _):
+                return stream.read()
+
+        def case(_):
+            missing = self.refused(lambda: self.during_fallback(lambda: read(self.root, 'absent.wav')),
+                                   'absent.wav', reason=errno.ENOENT)
+            self.assertIsNone(missing.__context__)
+            self.assertIn('read the payload', str(missing))
+            folder = self.refused(lambda: read(self.home/'absent-folder', 'absent.wav'),
+                                  'absent.wav', reason=errno.ENOENT)
+            self.assertIn('open the folder', str(folder))
+            with failing('lstat', errno.EACCES, lambda path: path.name == 'hero.bin'):
+                denied = self.refused(lambda: read(self.root/'models', 'hero.bin'),
+                                      'hero.bin', reason=errno.EACCES)
+            self.assertIn('read the payload', str(denied))
+            error = self.refused(lambda: self.during_fallback(lambda: read(self.root, 'models')),
+                                 'models', codes=('RIG_PAYLOAD_TYPE',))
+            self.assertIsNone(error.__context__)
+        self.each_reader(case)
+        try:
+            (self.root/'linked.wav').symlink_to('models/hero.bin')
+        except OSError:
+            return
+        self.each_reader(lambda _: self.assertIsNone(self.refused(
+            lambda: self.during_fallback(lambda: read(self.root, 'linked.wav')),
+            'linked.wav', codes=('RIG_PAYLOAD_TYPE',)).__context__))
 
     def test_refused_open_gives_the_name_the_reason_and_a_clean_cause(self):
         def case(descriptors):
