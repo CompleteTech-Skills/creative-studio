@@ -1,11 +1,14 @@
 """Exercise the guard against synthetic files and commits in an isolated Git repository."""
 
 import binascii
+import bz2
 from contextlib import chdir, redirect_stderr
 import gzip
 import hashlib
 import io
+from itertools import product
 import json
+import lzma
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +26,7 @@ import check_evidence_paths as guard
 
 
 SYNTHETIC_NAMES = (b"faux-folder", b"mocked-build-evidence-cache")
+XZ_BZIP2_COMPRESSORS = (("xz", lzma.compress), ("bzip2", bz2.compress))
 RECEIPT = "tests/results/synthetic/receipt.log"
 ACCOUNT = "synthetic-operator"
 LINUX = "/home/" + ACCOUNT + "/artifact"
@@ -185,12 +189,615 @@ class EvidencePathGuard(unittest.TestCase):
                 path.write_bytes(b"".join(gzip.compress(part) for part in parts))
                 self.assert_archive_rejected(path, name)
 
+    def test_nested_member_in_gap_between_tars(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            archive.addfile(tarfile.TarInfo("clean.txt"))
+        middle = gzip.compress(name * 100).ljust(512, b"\0")
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                clean = compress(payload.getvalue())
+                path.write_bytes(clean + compress(middle) + clean)
+                self.assert_archive_rejected(path, name)
+
+    def test_nested_member_in_tar_file_padding(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        member = tarfile.TarInfo("clean.txt")
+        member.size = 1
+        header_and_data = member.tobuf() + b"x"
+        padding = gzip.compress(name * 100).ljust(511, b"\0")
+        path.write_bytes(gzip.compress(header_and_data) + gzip.compress(padding) + gzip.compress(bytes(1024)))
+        self.assert_archive_rejected(path, name)
+
+    def test_nested_member_inside_prefixed_tar_file(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                receipt = compress(name * 100)
+                prefix = b"plain note"
+                member = tarfile.TarInfo("receipt")
+                member.size = len(prefix) + len(receipt)
+                parts = (member.tobuf() + prefix, receipt, bytes(1536 - member.size))
+                path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                self.assert_archive_rejected(path, name)
+
+    def test_nested_member_run_before_note(self):
+        path = self.repo / "evidence.xz"
+        name = SYNTHETIC_NAMES[0]
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for prefix in (b"", b"leading note"):
+                with self.subTest(codec=codec, prefix=prefix):
+                    parts = (prefix, compress(name[:5]), compress(name[5:]), b"plain note")
+                    path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                    self.assert_archive_rejected(path, name)
+
+    def test_nested_member_split_after_note(self):
+        path = self.repo / "evidence.xz"
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for truncated in (False, True):
+                with self.subTest(codec=codec, truncated=truncated):
+                    receipt = compress(b"clean receipt")
+                    if truncated:
+                        receipt = receipt[:-1]
+                    split = len(receipt) // 2
+                    parts = (b"plain note", receipt[:split], receipt[split:], b"end note")
+                    path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                    self.git("add", path.name)
+                    expected = (2, "Tracked evidence scan could not complete.\n") if truncated else (0, "")
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_tar_after_bzip2(self):
+        path = self.repo / "evidence.xz"
+        tar = tarfile.TarInfo("BZh1-notes.txt").tobuf() + bytes(1024)
+        path.write_bytes(lzma.compress(bz2.compress(b"clean")) + lzma.compress(tar))
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_nested_member_split_tar_filename(self):
+        path = self.repo / "evidence.gz"
+        data = tarfile.TarInfo("prefixBZh1-notes.txt").tobuf() + bytes(1024)
+        path.write_bytes(gzip.compress(data[:6]) + gzip.compress(data[6:]))
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_nested_member_split_zip_entry(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        for restricted in (False, True):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w", zipfile.ZIP_BZIP2) as archive:
+                archive.writestr("prefixBZh1-notes.txt", name * 100 if restricted else b"clean")
+            data = payload.getvalue()
+            self.assertNotIn(name, data)
+            for split in (data.index(b"BZh9"), data.index(b"BZh1"), data.rindex(b"BZh1")):
+                with self.subTest(restricted=restricted, split=split):
+                    parts = (data[:split], data[split:-10], data[-10:])
+                    path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                    self.git("add", path.name)
+                    expected = (1, "Tracked file contains a restricted folder name.\n") if restricted else (0, "")
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_split_zip_independent_stream(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", name * 100)
+        locations = ("before", "gap", "prefixed gap", "stored", "extra", "comment", "after")
+        for location, receipt in product(locations, (bz2.compress(name * 100), nested.getvalue())):
+            with self.subTest(location=location, magic=receipt[:2]):
+                payload = io.BytesIO()
+                with zipfile.ZipFile(payload, "w") as archive:
+                    archive.writestr("first", b"clean", zipfile.ZIP_BZIP2)
+                    if location in ("gap", "prefixed gap"):
+                        # Preserve the gap when ZipFile seeks to write the next entry.
+                        payload.write(receipt)
+                        archive.start_dir = payload.tell()
+                    if location == "comment":
+                        archive.getinfo("first").comment = receipt
+                    second = zipfile.ZipInfo("second")
+                    if location == "extra":
+                        second.extra = b"XY" + len(receipt).to_bytes(2, "little") + receipt
+                    archive.writestr(second, b"note" + (receipt if location == "stored" else b""))
+                data = payload.getvalue()
+                split = data.index(b"BZh9")
+                parts = [data[:split], data[split:]]
+                if location == "before":
+                    parts.insert(0, receipt)
+                elif location == "after":
+                    parts.append(receipt)
+                else:
+                    pos = data.index(receipt)
+                    middle = [receipt]
+                    if location == "prefixed gap":
+                        parts.insert(0, b"prefix")
+                        middle = [receipt[:-10], receipt[-10:]]
+                    parts[-1:] = [data[split:pos], *middle, data[pos + len(receipt):]]
+                self.assertNotIn(name, b"".join(parts))
+                path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                self.assertNotIn(name, path.read_bytes())
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), (1, "Tracked file contains a restricted folder name.\n"))
+
+    def test_tracked_scan_ignores_isolated_zip_ends(self):
+        path = self.repo / "evidence.bin"
+        signature = zipfile.stringEndArchive + b"A" * 18
+        note = b"x" * 70000
+        cases = (
+            ("long suffix", signature + note),
+            ("two signatures", b"prefix" + signature + note + signature),
+            ("no room for filename", zipfile.stringFileHeader + b"A" * 30 + signature + note),
+            ("zero size", zipfile.stringEndArchive + bytes(12) + b"A" * 6),
+        )
+        for codec, compress in (("raw", bytes), ("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for case, data in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(compress(data))
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_tracked_scan_reports_damaged_zip_before_long_suffix(self):
+        path = self.repo / "evidence.bin"
+        data = self.receipt_zip(b"clean")
+        directory = data.index(zipfile.stringCentralDir)
+        end = data.index(zipfile.stringEndArchive)
+        zero_size = data[:end + 12] + bytes(4) + data[end + 16:]
+        cases = (
+            ("missing local header", data[directory:]),
+            ("missing directory", data[:directory] + data[end:]),
+            ("zero directory size", zero_size),
+            ("zero size and missing local header", zero_size[directory:]),
+        )
+        for codec, compress in (("raw", bytes), ("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for case, payload in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(compress(payload + b"x" * 70000))
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_ignores_incidental_zip_end_in_metadata(self):
+        path = self.repo / "evidence.bin"
+        signature = zipfile.stringEndArchive + b"A" * 18
+        for location in ("entry comment", "extra", "archive comment"):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                entry = zipfile.ZipInfo("note.txt")
+                if location == "entry comment":
+                    entry.comment = signature
+                elif location == "extra":
+                    entry.extra = b"XY" + len(signature).to_bytes(2, "little") + signature
+                else:
+                    archive.comment = signature
+                archive.writestr(entry, b"clean")
+            data = payload.getvalue()
+            for codec, compress in (("raw", bytes), ("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+                with self.subTest(location=location, codec=codec):
+                    path.write_bytes(compress(data))
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_tracked_scan_limits_incidental_zip_ends_to_archive_comment(self):
+        path = self.repo / "evidence.zip"
+        signature = zipfile.stringEndArchive + b"A" * 18
+        comment = signature * (zipfile.ZIP_MAX_COMMENT // len(signature))
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("first", b"clean")
+            archive.comment = comment.rjust(zipfile.ZIP_MAX_COMMENT, b"x")
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+        with path.open("ab") as output:
+            output.write(signature)
+        self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_checks_zip_directory_in_entry_comment(self):
+        path = self.repo / "evidence.zip"
+        name = SYNTHETIC_NAMES[0]
+        nested = self.receipt_zip(name * 100)
+        with patch.object(zipfile, "ZIP64_LIMIT", 1):
+            nested64 = self.receipt_zip(name * 100)
+        directory = nested[nested.index(zipfile.stringCentralDir):]
+        for content, expected in (
+            (nested, (1, "Tracked file contains a restricted folder name.\n")),
+            (nested64, (1, "Tracked file contains a restricted folder name.\n")),
+            (directory, (2, "Tracked evidence scan could not complete.\n")),
+        ):
+            with self.subTest(size=len(content)):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("first", b"clean")
+                    archive.getinfo("first").comment = content + zipfile.stringEndArchive + b"A" * 18
+                self.assertNotIn(name, path.read_bytes())
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_zip_expansion_counts_each_archive_once(self):
+        path = self.repo / "evidence.xz"
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", bytes(600))
+        receipt = nested.getvalue()
+        # A gap ZIP shares the enclosing scan's budget. A stored ZIP is
+        # already inspected as a child with its own expansion limit.
+        cases = (
+            (False, 400, (0, "")),
+            (False, 500, (2, "Tracked evidence scan could not complete.\n")),
+            (True, 500, (0, "")),
+        )
+        for stored, size, expected in cases:
+            with self.subTest(stored=stored, size=size):
+                payload = io.BytesIO()
+                with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("first", bytes(size))
+                    if stored:
+                        archive.writestr("second", receipt, zipfile.ZIP_STORED)
+                    else:
+                        payload.write(receipt)
+                        archive.start_dir = payload.tell()
+                data = payload.getvalue()
+                end = data.index(receipt) + len(receipt)
+                for parts in ((data[:end], data[end:], b"note"), (data + b"note",)):
+                    with self.subTest(members=len(parts)), patch.object(guard, "MAX_EXPANDED", 1024):
+                        path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                        self.git("add", path.name)
+                        self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_zip_before_long_note(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        note = b"x" * 70000  # Longer than ZipFile's backward search window.
+        for prefix in (b"", gzip.compress(b"clean"), tarfile.TarInfo("clean").tobuf() + bytes(1024)):
+            payload = io.BytesIO(prefix)
+            with zipfile.ZipFile(payload, "a", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("receipt.txt", name * 100)
+            data = payload.getvalue()
+            self.assertNotIn(name, data)
+            cases = (
+                (data, note),
+                (data[:-10], data[-10:], note),
+                (data + note,),
+                (data[:-10], data[-10:] + note),
+            )
+            for (codec, compress), parts in product((("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS), cases):
+                with self.subTest(codec=codec, prefix=len(prefix), sizes=list(map(len, parts))):
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.assert_archive_rejected(path, name)
+
+    def test_nested_member_zip_directory_needs_local_header(self):
+        path = self.repo / "evidence.bz2"
+        name = SYNTHETIC_NAMES[0]
+        for restricted in (False, True):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("receipt.txt", name * 100 if restricted else b"clean")
+            data = payload.getvalue()
+            self.assertNotIn(name, data)
+            directory = bz2.compress(data[archive.start_dir:])
+            with self.subTest(restricted=restricted):
+                path.write_bytes(bz2.compress(data[:archive.start_dir]) + directory)
+                if restricted:
+                    self.assert_archive_rejected(path, name)
+                else:
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (0, ""))
+                path.write_bytes(directory)
+                self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def receipt_zip(self, content):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("note.txt", content)
+            # Incompressible comment keeps the end record literal in LZMA2.
+            archive.comment = hashlib.shake_256(b"comment").digest(256)
+        return payload.getvalue()
+
+    def test_nested_member_literal_zip_end_in_compressed_stream(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        for restricted in (False, True):
+            data = self.receipt_zip(name * 100 if restricted else b"clean")
+            split = data.rindex(zipfile.stringEndArchive)
+            self.assertNotIn(name, data)
+            for codec, compress in (("xz", lzma.compress), ("gzip", lambda part: gzip.compress(part, compresslevel=0))):
+                tail = compress(data[split:])
+                self.assertIn(data[split:], tail)
+                wrapped = compress(data[:split]) + tail
+                member = tarfile.TarInfo("receipt")
+                member.size = len(wrapped)
+                cases = (
+                    ("direct", wrapped),
+                    ("after note", bz2.compress(b"note") + bz2.compress(wrapped)),
+                    ("tar", member.tobuf() + wrapped + bytes(-len(wrapped) % 512 + 1024)),
+                    ("before ZIP", wrapped + self.receipt_zip(b"clean")),
+                    ("after ZIP", bz2.compress(self.receipt_zip(b"clean")) + bz2.compress(wrapped)),
+                )
+                for case, content in cases:
+                    with self.subTest(codec=codec, case=case, restricted=restricted):
+                        self.assertNotIn(name, content)
+                        path.write_bytes(content)
+                        self.git("add", path.name)
+                        expected = (1, "Tracked file contains a restricted folder name.\n") if restricted else (0, "")
+                        self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_zip_after_compressed_stream(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        clean = self.receipt_zip(b"clean")
+        restricted = self.receipt_zip(name * 100)
+        split = clean.rindex(zipfile.stringEndArchive)
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            with self.subTest(codec=codec):
+                wrapped = compress(clean[:split]) + compress(clean[split:])
+                path.write_bytes(wrapped + restricted)
+                self.assert_archive_rejected(path, name)
+                path.write_bytes(wrapped + clean)
+                self.assertEqual(self.scan_tracked(), (0, ""))
+                for tail in (b"unexpected data", b"junk" + clean, clean[split:]):
+                    path.write_bytes(wrapped + tail)
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+                # A valid ZIP cannot claim a failed stream outside its entries.
+                path.write_bytes(bz2.compress(clean) + bz2.compress(wrapped[:-1]))
+                self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_nested_member_count_exceeds_recursion_limit(self):
+        path = self.repo / "evidence.xz"
+        pair = lzma.compress(gzip.compress(b"clean")) + lzma.compress(bz2.compress(b"clean"))
+        path.write_bytes(pair * (sys.getrecursionlimit() // 2 + 1))
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_nested_member_expansion_limit_survives_outer_boundaries(self):
+        path = self.repo / "evidence.xz"
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                member = lzma.compress(compress(bytes(700)))
+                path.write_bytes(member + member)
+                self.git("add", path.name)
+                with patch.object(guard, "MAX_EXPANDED", 1024):
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_nested_member_between_gzip_and_trailing_zip(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("receipt.txt", b"clean")
+        parts = (gzip.compress(b"clean"), b"plain note", gzip.compress(name * 100), payload.getvalue())
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                path.write_bytes(b"".join(compress(part) for part in parts))
+                self.assert_archive_rejected(path, name)
+
     def test_tracked_scan_limits_total_gzip_expansion(self):
         path = self.repo / "evidence.gz"
         path.write_bytes(gzip.compress(bytes(700)) + gzip.compress(bytes(700)))
         self.git("add", path.name)
         with patch.object(guard, "MAX_EXPANDED", 1024):
             self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_accepts_tar_with_bzip_like_first_name(self):
+        path = self.repo / "evidence.tar"
+        for filename in ("BZh-notes.txt", "BZh1-notes.txt"):
+            with self.subTest(filename=filename):
+                with tarfile.open(path, "w") as archive:
+                    archive.addfile(tarfile.TarInfo(filename))
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), (0, ""))
+        path.write_bytes(b"BZh-notes are ordinary text")
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_tracked_scan_nested_stream_split_across_members(self):
+        path = self.repo / "evidence.bin"
+        compressors = (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS)
+        for outer_name, outer in compressors:
+            for inner_name, inner in compressors:
+                for truncated in (False, True):
+                    with self.subTest(outer=outer_name, inner=inner_name, truncated=truncated):
+                        nested = inner(b"clean receipt")
+                        if truncated:
+                            nested = nested[:-1]
+                        split = len(nested) // 2
+                        path.write_bytes(outer(nested[:split]) + outer(nested[split:]))
+                        self.git("add", path.name)
+                        expected = (2, "Tracked evidence scan could not complete.\n") if truncated else (0, "")
+                        self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_checks_independent_nested_stream_after_prefix(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        compressors = (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS)
+        for outer_name, outer in compressors:
+            for inner_name, inner in compressors:
+                with self.subTest(outer=outer_name, inner=inner_name):
+                    path.write_bytes(outer(b"clean prefix") + outer(inner(name * 100)))
+                    self.assert_archive_rejected(path, name)
+
+    def test_clean_split_tar_and_independent_archive(self):
+        path = self.repo / "evidence.bin"
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            member = tarfile.TarInfo("receipt.txt")
+            member.size = 11
+            archive.addfile(member, io.BytesIO(b"clean input"))
+        data = payload.getvalue()
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for extra in (b"", bz2.compress(SYNTHETIC_NAMES[0] * 100)):
+                with self.subTest(codec=codec, extra=bool(extra)):
+                    parts = [data[:517], data[517:]] + ([extra] if extra else [])
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.git("add", path.name)
+                    expected = (1, "Tracked file contains a restricted folder name.\n") if extra else (0, "")
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_independent_nested_stream_in_both_orders(self):
+        path = self.repo / "evidence.bin"
+        compressors = (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS)
+        for outer_name, outer in compressors:
+            for inner_name, inner in compressors:
+                for reverse in (False, True):
+                    for truncated in (False, True):
+                        with self.subTest(outer=outer_name, inner=inner_name, reverse=reverse, truncated=truncated):
+                            nested = inner(b"clean receipt")
+                            if truncated:
+                                nested = nested[:-1]
+                            parts = [nested, b"plain note"]
+                            if reverse:
+                                parts.reverse()
+                            path.write_bytes(b"".join(outer(part) for part in parts))
+                            self.git("add", path.name)
+                            expected = (2, "Tracked evidence scan could not complete.\n") if truncated else (0, "")
+                            self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_checks_xz_bzip2_tar_members(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for content, expected in (
+                (b"clean", (0, "")),
+                (name, (1, "Tracked file contains a restricted folder name.\n")),
+            ):
+                with self.subTest(codec=codec, status=expected[0]):
+                    nested = io.BytesIO()
+                    with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr("receipt.txt", content)
+                    receipt = nested.getvalue()
+                    self.assertNotIn(name, receipt)
+
+                    payload = io.BytesIO()
+                    with tarfile.open(fileobj=payload, mode="w") as archive:
+                        member = tarfile.TarInfo("receipt.zip")
+                        member.size = len(receipt)
+                        archive.addfile(member, io.BytesIO(receipt))
+                    compressed = compress(payload.getvalue())
+                    self.assertNotIn(name, compressed)
+                    path.write_bytes(compressed)
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_checks_xz_bzip2_concatenated_and_combined_streams(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            member = tarfile.TarInfo("receipt.txt")
+            member.size = len(name)
+            archive.addfile(member, io.BytesIO(name))
+        tar_data = payload.getvalue()
+        split = tar_data.index(name) + len(name) // 2
+        cases = (
+            ("later stream", (b"clean", tar_data)),
+            ("split TAR", (tar_data[:split], tar_data[split:])),
+            ("nested gzip stream", (b"clean prefix", gzip.compress(name, mtime=0), b"clean suffix")),
+            ("buffered output", (bytes(70 * 1024) + name,)),
+        )
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for case, parts in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.assertNotIn(name, path.read_bytes())
+                    self.git("add", path.name)
+                    self.assertEqual(
+                        self.scan_tracked(),
+                        (1, "Tracked file contains a restricted folder name.\n"),
+                    )
+
+    def test_tracked_scan_checks_xz_bzip2_stream_padding(self):
+        path = self.repo / "evidence.bin"
+        clean = lzma.compress(b"clean receipt")
+        name = SYNTHETIC_NAMES[0]
+        cases = (
+            ("independent zero", gzip.compress(clean + bytes(4)) + gzip.compress(b"\0note"), (0, "")),
+            ("gzip padding", gzip.compress(gzip.compress(b"clean") + bytes(4)) + gzip.compress(b"\0note"), (0, "")),
+            ("split padding", gzip.compress(clean + bytes(2)) + gzip.compress(bytes(2) + clean), (0, "")),
+            ("valid padding", clean + bytes(4) + clean + bytes(8), (0, "")),
+            (
+                "stream after padding",
+                clean + bytes(4) + lzma.compress(name) + bytes(8),
+                (1, "Tracked file contains a restricted folder name.\n"),
+            ),
+            ("invalid padding", clean + bytes(5), (2, "Tracked evidence scan could not complete.\n")),
+        )
+        for case, data, expected in cases:
+            with self.subTest(case=case):
+                path.write_bytes(data)
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_xz_stream_padding(self):
+        path = self.repo / "evidence.bin"
+        clean = lzma.compress(b"clean receipt")
+        large = lzma.compress(bytes(700))
+        name = SYNTHETIC_NAMES[0]
+        restricted = lzma.compress(name * 50)
+        self.assertNotIn(name, restricted)
+        incomplete = (2, "Tracked evidence scan could not complete.\n")
+        cases = (
+            ("independent zero", (clean, b"\0", clean), (0, "")),
+            (
+                "independent zero after valid padding",
+                (clean + bytes(4), b"\0", restricted),
+                (1, "Tracked file contains a restricted folder name.\n"),
+            ),
+            ("no boundary before second stream", (clean, b"\0" + clean), incomplete),
+            ("misaligned first stream", (clean + b"\0", clean), incomplete),
+            ("aligned padding shares expansion limit", (large, bytes(4), large), incomplete),
+        )
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for case, parts, expected in cases:
+                with self.subTest(codec=codec, case=case), patch.object(guard, "MAX_EXPANDED", 1024):
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.assertNotIn(name, path.read_bytes())
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_reports_malformed_xz_bzip2_privately(self):
+        path = self.repo / "evidence.bin"
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            valid = compress(b"clean receipt")
+            corrupt = bytearray(valid)
+            corrupt[6:12] = b"\xff" * 6
+            cases = (
+                ("corrupt stream", corrupt),
+                ("truncated stream", valid[:-1]),
+                ("truncated later stream", valid + valid[:-1]),
+            )
+            for case, data in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(data)
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_limits_xz_bzip2_expansion_per_wrapper(self):
+        path = self.repo / "evidence.bin"
+        cases = (
+            ((1024,), (0, "")),
+            ((512, 512), (0, "")),
+            ((1025,), (2, "Tracked evidence scan could not complete.\n")),
+            ((700, 700), (2, "Tracked evidence scan could not complete.\n")),
+        )
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for sizes, expected in cases:
+                with self.subTest(codec=codec, sizes=sizes):
+                    path.write_bytes(b"".join(compress(bytes(size)) for size in sizes))
+                    self.git("add", path.name)
+                    with patch.object(guard, "MAX_EXPANDED", 1024):
+                        self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_limits_xz_bzip2_nesting(self):
+        path = self.repo / "evidence.bin"
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            with self.subTest(codec=codec):
+                payload = b"clean receipt"
+                for _ in range(8):
+                    payload = compress(payload)
+                path.write_bytes(payload)
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), (0, ""))
+
+                path.write_bytes(compress(payload))
+                self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
 
     def test_tracked_scan_checks_zip_after_gzip(self):
         name = SYNTHETIC_NAMES[0]

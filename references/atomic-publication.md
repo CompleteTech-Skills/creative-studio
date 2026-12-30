@@ -12,7 +12,8 @@ explicitly rejects the operation as unsupported, choose a folder on another
 drive. Some network or WSL-mounted drives may lack this support. On Windows,
 both path and handle renames report this advice for `ERROR_NOT_SUPPORTED`.
 A missing C library function, `ENOSYS` or Windows `ERROR_CALL_NOT_IMPLEMENTED`
-indicates that the operation is unavailable on the system.
+indicates that the operation is unavailable on the system. For `ENOSYS`, use
+a system that supports exclusive rename before trying a different drive.
 
 On Linux, `EINVAL` can mean that the destination is inside the source directory.
 Publication preserves that error if the destination is nested or ancestry cannot

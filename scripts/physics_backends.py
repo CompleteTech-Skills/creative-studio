@@ -51,6 +51,7 @@ MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
 MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_FILES = 256
 MAX_BODIES = 32
+MAX_BODY_ID_BYTES = 63
 MAX_FRAMES = 1024
 MAX_DYNAMIC_MASS_RATIO = 20
 # Bullet tests for contact once per step. Above 1/2 of the two bodies' combined
@@ -713,8 +714,13 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
                         raise BackendError('PHYSICS_INITIAL_OVERLAP', str(detail.get('message', 'Native initial overlap exceeds the limit.'))[:2048], category='invalid-input')
                     if detail.get('code')=='PHYSICS_NUMERICAL_INSTABILITY':
                         frame=detail.get('last_valid_frame')
-                        raise BackendError('PHYSICS_NUMERICAL_INSTABILITY',str(detail.get('message','Native numerical state failed.'))[:2048],
+                        error=BackendError('PHYSICS_NUMERICAL_INSTABILITY',str(detail.get('message','Native numerical state failed.'))[:2048],
                             category='numerical-instability',last_valid_frame=frame if type(frame) is int and 0<=frame<MAX_FRAMES else None)
+                        ids=detail.get('body_ids')
+                        if isinstance(ids,list) and 0<len(ids)<=MAX_BODIES and all(
+                                isinstance(name,str) and 0<len(name)<=MAX_BODY_ID_BYTES and name.isascii() for name in ids):
+                            error.report['body_ids']=ids
+                        raise error
             require(process.returncode == 0, 'PHYSICS_BACKEND_CRASH',
                     'Worker exited with code ' + str(process.returncode) + '; inspect retained process logs.', category='backend-crash')
     except BackendError as exc:
@@ -1108,7 +1114,7 @@ def _admit_world(value, backend, *, simulation_limits=True):
         require(material['collision_margin'] == 0, 'PHYSICS_MARGIN_UNSUPPORTED',
                 'Nonzero additional contact skin has not been verified; native margin property storage is not physical separation support.',category='capability-gap')
     for body in world['bodies']:
-        require(len(body['id'].encode()) <= 63 and body['category'] == 'rigid-body' and body['mode'] in ('dynamic', 'static', 'kinematic') and body['parent'] is None,
+        require(len(body['id'].encode()) <= MAX_BODY_ID_BYTES and body['category'] == 'rigid-body' and body['mode'] in ('dynamic', 'static', 'kinematic') and body['parent'] is None,
                 'PHYSICS_BODY_UNSUPPORTED', 'Only unparented static/dynamic/kinematic rigid bodies with native names <=63 bytes are implemented.', category='capability-gap')
         require(backend == 'pybullet' or not any(body['linear_velocity'] + body['angular_velocity'] + body['mass']['center_of_mass']),
                 'PHYSICS_BODY_UNSUPPORTED', 'Blender direct initial velocity and shifted center of mass lack an admitted native API.', category='capability-gap')

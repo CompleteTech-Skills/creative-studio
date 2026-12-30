@@ -465,6 +465,12 @@ class CommandTests(unittest.TestCase):
         value = json.loads(result.stdout)
         self.assertEqual((0, value), self.run_cli('capabilities'))
         self.assertEqual(value['contracts'], list(KINDS))
+        self.assertIn('svg-binding', value['implemented'])
+        self.assertIn('path-morphing', value['not_implemented'])
+        self.assertIn('lottie-export', value['not_implemented'])
+        self.assertIn('multi-dpi-baking', value['implemented'])
+        self.assertIn('nine-slice-packing', value['implemented'])
+        self.assertIs(value['multi_dpi_rest_pose_only'], True)
         self.assertFalse(set(value['implemented']) & set(value['not_implemented']))
 
     def test_validation_needs_jsonschema_and_nothing_else(self):
