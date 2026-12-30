@@ -90,6 +90,7 @@ class WardrobeContractTests(unittest.TestCase):
             "test_rig_pbr_library_contracts.py",
             "test_rig_robotics_mjcf_sdf.py",
             "test_rig_camera3d_vr360_acceptance.py",
+            "test_rig_camera3d_lens_forward_oracle.py",
         ):
             with self.subTest(filename=filename):
                 self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
