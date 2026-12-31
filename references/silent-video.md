@@ -8,6 +8,9 @@ stream. WAV/PNG masters, production manifests, preview timing, archives and
 review decisions are unchanged. A zero-valued AAC or Opus track is not silent
 under this new contract: the independent verifier rejects every audio stream.
 
+For transparent PNG frames, use the [opt-in transparent PNG preparation guide](silent-video-composite.md)
+to composite them over an explicit background before calling the source builder.
+
 ## Supported API and commands
 
 The explicit API admits bounded ordered **opaque 8-bit RGB/RGBA PNG** sources.
