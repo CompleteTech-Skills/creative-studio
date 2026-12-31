@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -68,6 +69,18 @@ class Render3DPreviewTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_decoder_budgets_are_capped_by_request_resources(self):
+        value = request()
+        value['settings']['resources']['storage_bytes'] = 4096
+        value['settings']['resources']['memory_bytes'] = 2048
+        decoded = dict(format='png', sha256='0' * 64)
+        pixels = {'R': np.zeros((2, 2)), 'G': np.zeros((2, 2)), 'B': np.zeros((2, 2)),
+                  'A': np.ones((2, 2))}
+        with patch('render3d_verify.decode_image', return_value=(decoded, pixels)) as decode:
+            preview(value, self.source, self.destination, pass_name='combined')
+        self.assertEqual(decode.call_args.kwargs['max_bytes'], 4096)
+        self.assertEqual(decode.call_args.kwargs['memory_bytes'], 2048)
 
     def test_decodes_orientation_and_preserves_transparent_pixel(self):
         report = preview(request(), self.source, self.destination, pass_name='combined')

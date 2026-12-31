@@ -82,6 +82,7 @@ def create_preview(request, image, destination, *, pass_name, depth_range=None,
         request = validate(request, 'RenderRequest')
     settings = request['settings']
     output = settings['output']
+    resources = settings['resources']
     if not isinstance(pass_name, str) or pass_name not in output['passes']:
         raise Render3DError('invalid-input', 'Select a pass included in the validated request.')
     if pass_name == 'depth':
@@ -105,7 +106,8 @@ def create_preview(request, image, destination, *, pass_name, depth_range=None,
 
     metadata, pixels = decode_image(
         image, output=output, resolution=[width, height], pass_name=pass_name,
-        max_bytes=max_bytes, memory_bytes=memory_bytes)
+        max_bytes=min(max_bytes, resources['storage_bytes']),
+        memory_bytes=min(memory_bytes, resources['memory_bytes']))
     channels = (4 if output['alpha'] == 'straight' and 'A' in pixels else 3) if pass_name in ('combined', 'albedo', 'normal') else 1
     color_type = {1: 0, 3: 2, 4: 6}[channels]
     compressed = zlib.compressobj(level=6)

@@ -59,7 +59,10 @@ RGB otherwise. A depth pass is grayscale.
 
 ## Bounds and interpretation
 
-The source is decoded under the request's Render3D image and resource contract.
+The source is decoded under the request's Render3D image contract and its
+`storage_bytes` and `memory_bytes` resource limits. The request's render timeout
+does not apply because preview decoding does not start a render. The caller may
+set lower decoder budgets; higher values are capped by the request.
 Malformed images, unsupported pass/channel layouts, a pass absent from the
 request, and output destinations that already exist are errors. The output is
 published only to a fresh destination and is subject to a bounded PNG size;
