@@ -246,14 +246,16 @@ integrates these caps, and straight extrusion uses the same oriented boundaries.
 
 ## Straight extrusion
 
-`scripts/typography_3d.py` exposes `extrude_rings(rings, depth_m)` for unclosed planar outline
-rings. It returns a dictionary containing shared-topology `positions` in meters and triangle
+`scripts/typography_3d.py` exposes `extrude_rings(rings, depth_m, preset=None)` for unclosed planar
+outline rings. It returns a dictionary containing shared-topology `positions` in meters and triangle
 `faces`, per-face outward `normals`, and normalized per-corner `uvs`. The back is at z=0 and the
 front at z=`depth_m`. Outer boundaries and counters share the triangulator's even-odd winding,
 so the side walls preserve holes through the solid. One call is limited to the cap helper's 256
 total points; invalid, touching, crossing, collinear or collapsed outlines and depth outside
-(0, 10] meters are refused. This path is straight extrusion only; bevels, curved deformation
-and CAD export remain separate work.
+(0, 10] meters are refused. With an extrusion preset, a straight `chamfer` bevel is built on both
+cap rims using `bevel_steps`; offsets are limited by `miter_limit` and refused if they collapse,
+cross or change outline containment. A zero bevel uses the same straight extrusion path. Fillets,
+curved deformation and CAD export remain separate work.
 
 ## Built-in planar layout
 
