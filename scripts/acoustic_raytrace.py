@@ -6,6 +6,7 @@ room schema, synthesize a late tail, filter air or walls, or write audio.
 
 import itertools
 import math
+import numbers
 import operator
 
 import numpy as np
@@ -15,13 +16,22 @@ _WALLS = tuple((axis, side, f'{"xyz"[axis]}_{side}')
                for axis in range(3) for side in ('min', 'max'))
 
 
+def _is_real(value):
+    return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.timedelta64))
+
+
 def _vector(value, name, *, positive=False):
+    message = f'{name} must be three finite real numbers'
     try:
-        result = np.asarray(value, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f'{name} must be three finite numbers') from exc
-    if result.shape != (3,) or not np.isfinite(result).all():
-        raise ValueError(f'{name} must be three finite numbers')
+        # Preserve individual scalar types in mixed sequences until validated.
+        values = np.asarray(value, dtype=None if isinstance(value, np.ndarray) else object)
+        if values.shape != (3,) or not all(_is_real(v) for v in values):
+            raise ValueError(message)
+        result = values.astype(np.float64, copy=False)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(result).all():
+        raise ValueError(message)
     if positive and np.any(result <= 0):
         raise ValueError('dimensions must be strictly positive')
     return result
@@ -63,6 +73,12 @@ def _fold_coordinate(value, cell, extent):
     if cell % 2 == 0:
         return value - cell * extent
     return (cell + 1) * extent - value
+
+
+def _unit_direction(delta):
+    # A subnormal length can lose most of its precision before division.
+    scaled = delta / np.max(np.abs(delta))
+    return scaled / math.hypot(*scaled)
 
 
 def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, from_source):
@@ -110,7 +126,7 @@ def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, 
     length = math.hypot(*delta)
     if not math.isfinite(length) or length <= 0:
         return None
-    direction = delta / length
+    direction = _unit_direction(delta)
     if from_source:
         # Look back from the listener's image. Folding an odd number of
         # reflections on an axis cancels the reversal of that component.
@@ -133,7 +149,8 @@ def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, 
 def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
     """Return direct and visible specular paths through ``max_order`` bounces.
 
-    ``dimensions``, ``source`` and ``listener`` are three values in meters.
+    ``dimensions``, ``source`` and ``listener`` each contain three real numbers
+    in meters. ``sound_speed`` is a positive real scalar in meters per second.
     Results are dictionaries ordered by bounce count and then by the fixed
     wall order ``x_min, x_max, y_min, y_max, z_min, z_max``. A path's ``walls``
     and ``hits`` are in source-to-listener order. The arrival direction points
@@ -150,6 +167,8 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
         raise ValueError('source must be strictly inside the room')
     if np.any(listener <= 0) or np.any(listener >= dimensions):
         raise ValueError('listener must be strictly inside the room')
+    if not _is_real(sound_speed):
+        raise ValueError('sound_speed must be a real scalar')
     try:
         sound_speed = float(sound_speed)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -166,7 +185,7 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
         'order': 0,
         'walls': (),
         'hits': (),
-        'arrival_direction': tuple(float(v) for v in direct_delta / direct_length),
+        'arrival_direction': tuple(float(v) for v in _unit_direction(direct_delta)),
         'length': direct_length,
         'time': direct_length / sound_speed,
     }]

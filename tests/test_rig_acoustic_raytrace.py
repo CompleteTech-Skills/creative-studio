@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from acoustic_raytrace import trace_paths
 
@@ -112,6 +114,23 @@ class AcousticRaytraceTests(unittest.TestCase):
                     for component, start, end in zip(path['arrival_direction'], listener, target):
                         self.assertAlmostEqual(component, (end - start) / distance, places=12)
 
+    def test_subnormal_lengths_preserve_unit_arrival_directions(self):
+        u = math.ulp(0.0)
+        near, far = (u, u, 1), (2 * u, 2 * u, 1)
+        for source, listener, sign in ((far, near, 1), (near, far, -1)):
+            paths = trace_paths(self.dimensions, source, listener, max_order=1)
+            by_walls = {path['walls']: path for path in paths}
+            for walls, length, delta in (
+                    ((), u, (sign, sign, 0)),
+                    (('x_min',), 3 * u, (-3, sign, 0))):
+                with self.subTest(source=source, walls=walls):
+                    path = by_walls[walls]
+                    self.assertEqual(path['length'], length)
+                    direction = path['arrival_direction']
+                    self.assertAlmostEqual(math.hypot(*direction), 1.0, places=14)
+                    for actual, component in zip(direction, delta):
+                        self.assertAlmostEqual(actual, component / math.hypot(*delta), places=14)
+
     def test_multibounce_hits_are_ordered_visible_and_inside_faces(self):
         paths = trace_paths(self.dimensions, self.source, self.listener, max_order=2)
         multi = [path for path in paths if path['order'] == 2]
@@ -190,6 +209,25 @@ class AcousticRaytraceTests(unittest.TestCase):
         walls = [path['walls'] for path in paths]
         self.assertNotIn(('x_min', 'y_min'), walls)
         self.assertNotIn(('y_min', 'x_min'), walls)
+
+    def test_rejects_complex_geometry_and_speed_before_conversion(self):
+        geometry = dict(dimensions=self.dimensions, source=self.source, listener=self.listener)
+        for imag in (0.0, 1.0, math.inf, math.nan):
+            for name, vector in geometry.items():
+                value = np.array([complex(vector[0], imag), *vector[1:]])
+                with self.subTest(name=name, imag=imag), self.assertRaises(ValueError):
+                    trace_paths(**{**geometry, name: value}, max_order=1)
+            speed = np.complex128(complex(343, imag))
+            with self.subTest(speed=speed), self.assertRaises(ValueError):
+                trace_paths(**geometry, sound_speed=speed, max_order=1)
+
+    def test_requires_real_coordinates_and_scalar_speed(self):
+        for x in (True, '2', np.complex64(2 + 1j)):
+            with self.subTest(x=x), self.assertRaises(ValueError):
+                trace_paths(self.dimensions, (x, 3, 1), self.listener, max_order=1)
+        for speed in (True, '343', np.array([343.0])):
+            with self.subTest(speed=speed), self.assertRaises(ValueError):
+                trace_paths(self.dimensions, self.source, self.listener, speed, max_order=1)
 
     def test_rejects_invalid_geometry_and_limits(self):
         invalid = (
