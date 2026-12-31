@@ -135,7 +135,7 @@ def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=No
     and the same width/height or dpi arguments used for the decomposition.
     """
     document = svg.parse_svg(data)
-    if any(_has_clip(layer.node) for layer in document.layers if layer.node is not None):
+    if any(_has_clip(layer.node) for layer in document.layers if layer.visible and layer.node is not None):
         raise RigError('SVG_UNSUPPORTED', 'Cannot bind SVG artwork with clip paths.', stage='vector-svg')
     missing = svg.omitted(document)
     if missing:

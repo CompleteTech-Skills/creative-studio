@@ -47,6 +47,13 @@ class BindingTests(unittest.TestCase):
                                               cap='round', join='bevel', miter_limit=4))
         self.assertIsNone(rig['paths'][2]['stroke'])
 
+    def test_hidden_clipped_layer_does_not_block_visible_artwork(self):
+        data = artwork('<defs><clipPath id="clip"><rect width="4" height="4"/></clipPath></defs>'
+                       '<g id="hidden" display="none"><rect clip-path="url(#clip)" width="8" height="8"/></g>'
+                       '<rect id="visible" width="6" height="4"/>')
+        rig = bind_svg(data)
+        self.assertEqual([path['svg_id'] for path in rig['paths']], ['visible'])
+
     def test_child_rotation_and_scale_at_ten_times_zoom(self):
         data = artwork('<g id="base" transform="matrix(2 0 0 3 10 11)">'
                        '<g id="arm" transform="translate(5 7)" transform-origin="2 3">'
