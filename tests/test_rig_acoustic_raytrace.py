@@ -114,11 +114,12 @@ class AcousticRaytraceTests(unittest.TestCase):
                     for component, start, end in zip(path['arrival_direction'], listener, target):
                         self.assertAlmostEqual(component, (end - start) / distance, places=12)
 
-    def test_subnormal_lengths_preserve_unit_arrival_directions(self):
+    def test_subnormal_lengths_preserve_directions_and_times(self):
         u = math.ulp(0.0)
-        near, far = (u, u, 1), (2 * u, 2 * u, 1)
+        dimensions = (10 * u, 8 * u, 6 * u)
+        near, far = (u, u, u), (2 * u, 2 * u, u)
         for source, listener, sign in ((far, near, 1), (near, far, -1)):
-            paths = trace_paths(self.dimensions, source, listener, max_order=1)
+            paths = trace_paths(dimensions, source, listener, sound_speed=u, max_order=1)
             by_walls = {path['walls']: path for path in paths}
             for walls, length, delta in (
                     ((), u, (sign, sign, 0)),
@@ -126,10 +127,40 @@ class AcousticRaytraceTests(unittest.TestCase):
                 with self.subTest(source=source, walls=walls):
                     path = by_walls[walls]
                     self.assertEqual(path['length'], length)
+                    self.assertAlmostEqual(path['time'], math.hypot(*delta), places=14)
                     direction = path['arrival_direction']
                     self.assertAlmostEqual(math.hypot(*direction), 1.0, places=14)
                     for actual, component in zip(direction, delta):
                         self.assertAlmostEqual(actual, component / math.hypot(*delta), places=14)
+
+    def test_subnormal_time_is_rounded_after_scaling_the_norm(self):
+        # Each component divided by the speed rounds to zero, but the
+        # diagonal takes sqrt(2) / 2.5 units of the smallest float.
+        u = math.ulp(0.0)
+        paths = trace_paths(self.dimensions, (u, u, 1), (2 * u, 2 * u, 1),
+                            sound_speed=2.5, max_order=1)
+        self.assertEqual(paths[0]['time'], u)
+
+    def test_path_length_overflow_aborts_trace(self):
+        cases = (
+            # Direct diagonal, reflected component, and reflected diagonal.
+            ((1.5e308, 1.5e308, 6), (1, 1, 1), (1.4e308, 1.4e308, 1), 0),
+            ((1e308, 8, 6), (1, 3, 1), (2, 3, 1), 1),
+            ((1e308, 1.5e308, 6), (2e307, 1, 1), (4e307, 1.4e308, 1), 1),
+            ((9e307, 8, 6), (4e307, 3, 1), (5e307, 3, 1), 2),
+        )
+        for dimensions, start, end, order in cases:
+            with self.subTest(dimensions=dimensions, order=order):
+                with self.assertRaisesRegex(OverflowError, f'order {order} path length'):
+                    trace_paths(dimensions, start, end, max_order=max(1, order))
+
+    def test_path_time_overflow_aborts_trace(self):
+        # The direct path is one meter and the x_min reflection is three.
+        for speed, order in ((1e-309, 0), (1e-308, 1)):
+            with self.subTest(speed=speed):
+                with self.assertRaisesRegex(OverflowError, f'order {order} path time'):
+                    trace_paths(self.dimensions, (1, 3, 1), (2, 3, 1),
+                                sound_speed=speed, max_order=1)
 
     def test_multibounce_hits_are_ordered_visible_and_inside_faces(self):
         paths = trace_paths(self.dimensions, self.source, self.listener, max_order=2)

@@ -75,10 +75,27 @@ def _fold_coordinate(value, cell, extent):
     return (cell + 1) * extent - value
 
 
-def _unit_direction(delta):
-    # A subnormal length can lose most of its precision before division.
-    scaled = delta / np.max(np.abs(delta))
-    return scaled / math.hypot(*scaled)
+def _path_metrics(delta, scale, sound_speed, order):
+    # Normalize the integer displacement by a power of two before converting
+    # to floats. The largest scaled component has magnitude in [1, 2).
+    shift = max(abs(v) for v in delta).bit_length() - 1
+    divisor = 1 << shift
+    scaled = [v / divisor for v in delta]
+    norm = math.hypot(*scaled)
+    exponent = shift - (scale.bit_length() - 1)
+
+    # Restore the exponent separately for each result. A subnormal length
+    # may have lost significant bits that the travel time can represent.
+    try:
+        length = math.ldexp(norm, exponent)
+    except OverflowError as exc:
+        raise OverflowError(f'order {order} path length exceeds float range') from exc
+    speed, speed_exponent = math.frexp(sound_speed)
+    try:
+        travel_time = math.ldexp(norm / speed, exponent - speed_exponent)
+    except OverflowError as exc:
+        raise OverflowError(f'order {order} path time exceeds float range') from exc
+    return length, travel_time, [v / norm for v in scaled]
 
 
 def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, from_source):
@@ -119,14 +136,8 @@ def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, 
         hits.append(tuple(hit))
         current_cells[axis] = _step_cell(current_cells[axis], side)
 
-    try:
-        delta = np.array([(image[a] - start[a]) / scale for a in range(3)])
-    except OverflowError:
-        return None
-    length = math.hypot(*delta)
-    if not math.isfinite(length) or length <= 0:
-        return None
-    direction = _unit_direction(delta)
+    delta = [image[a] - start[a] for a in range(3)]
+    length, travel_time, direction = _path_metrics(delta, scale, sound_speed, len(sequence))
     if from_source:
         # Look back from the listener's image. Folding an odd number of
         # reflections on an axis cancels the reversal of that component.
@@ -140,9 +151,9 @@ def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, 
         'order': len(sequence),
         'walls': tuple(item[2] for item in sequence),
         'hits': tuple(hits),
-        'arrival_direction': tuple(float(v) for v in direction),
+        'arrival_direction': tuple(direction),
         'length': length,
-        'time': length / sound_speed,
+        'time': travel_time,
     }
 
 
@@ -159,6 +170,8 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
 
     Enumeration is capped at order five (9,330 candidate wall sequences).
     Invalid geometry or a nonpositive/nonfinite sound speed raises ``ValueError``.
+    If any visible path's length or time overflows, the whole call raises
+    ``OverflowError``. Very small times can round to zero.
     """
     dimensions = _vector(dimensions, 'dimensions', positive=True)
     source = _vector(source, 'source')
@@ -177,23 +190,15 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
         raise ValueError('sound_speed must be positive and finite')
     max_order = _order(max_order)
 
-    direct_delta = source - listener
-    direct_length = math.hypot(*direct_delta)
-    if direct_length == 0:
+    if np.array_equal(source, listener):
         raise ValueError('source and listener must be distinct')
-    paths = [{
-        'order': 0,
-        'walls': (),
-        'hits': (),
-        'arrival_direction': tuple(float(v) for v in _unit_direction(direct_delta)),
-        'length': direct_length,
-        'time': direct_length / sound_speed,
-    }]
     # Use the same unfolded segment in both directions.
     from_source = tuple(source) < tuple(listener)
     start, end = (source, listener) if from_source else (listener, source)
     scale, (dimensions, start, end) = _integer_geometry(dimensions, start, end)
-    for order in range(1, max_order + 1):
+    # The empty wall sequence is the direct path.
+    paths = []
+    for order in range(max_order + 1):
         for sequence in itertools.product(_WALLS, repeat=order):
             # Keep the existing listener-to-source enumeration order.
             if from_source:
