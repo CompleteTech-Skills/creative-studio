@@ -10,10 +10,10 @@ native transform contract, and the envelope's revision and digest must match
 the current in-memory SceneGraph before any command is considered for commit.
 
 The caller supplies the current native `SceneGraph` and `PrefabLibrary`.
-Targets name nodes in that graph; missing and locked targets are rejected
-before commit. SceneGraph's editability check also enforces inherited node,
-collection, and layer locks. Only this operation is accepted here; the other
-Editor3D command operations remain outside this adapter.
+SceneGraph rejects missing targets and targets whose own node lock is set.
+It also rejects an edit when the target or any ancestor belongs to a locked
+collection or layer. An ancestor's node lock alone does not block the edit.
+This adapter accepts only `set-transform`.
 
 For each target, the adapter captures the original **local** transform from
 the current native graph. It does not trust an inverse value supplied by the

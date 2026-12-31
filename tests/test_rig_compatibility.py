@@ -197,6 +197,33 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             self.assertNotIn('DensityTests', checks)
             self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
 
+    def test_volumetrics_acceptance_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        filename = 'test_rig_vfx_volumetrics_acceptance.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / filename).is_file())
+            self.assertNotIn(filename, regression_modules('2d'))
+            self.assertEqual(GROUPS['schema-math'].count(filename), 1)
+            self.assertIn(filename, regression_modules('all'))
+
+    def test_editor3d_commands_run_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        filename = 'test_rig_editor3d_commands.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            self.assertIn(filename, regression_modules('all'))
+            self.assertNotIn(filename, regression_modules('2d'))
+            self.assertNotIn('test_editor3d_commands.py', regression_modules('2d'))
+            gates = [gate for gate, files in GROUPS.items() for name in files if name == filename]
+            self.assertEqual(gates, ['schema-math'])
+
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         sys.path.insert(0, str(ROOT / 'scripts'))
