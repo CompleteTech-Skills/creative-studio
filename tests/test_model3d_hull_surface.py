@@ -164,6 +164,32 @@ class HullSurfaceTests(unittest.TestCase):
                                     {'view_id': 'b', 'contradictions': 2**53 - 1}])
         self.assertIs(type(evidence[1]['contradictions']), int)
 
+    def test_integer_bounds_must_survive_float64_conversion(self):
+        start = 2**53
+        cases = []
+        for axis in range(3):
+            for low, high in ((start + 1, start + 2), (-start - 2, -start - 1)):
+                bounds = [[0, 0, 0], [1, 1, 1]]
+                bounds[0][axis], bounds[1][axis] = low, high
+                cases.append(bounds)
+
+        # A neighboring float must not promote the integers before validation.
+        cases.extend((
+            [[np.int64(start + 1), 0.0, 0], [start + 2, 1, 1]],
+            [[0, np.array(start + 1), 0], [1, start + 2, 1]],
+            np.array([[0, 0, 0], [1, 1, 2**63 + 1]], dtype=np.uint64),
+        ))
+        for bounds in cases:
+            with self.subTest(bounds=bounds):
+                with self.assertRaises(RigError) as error:
+                    self.surface((1, 1, 1), [(0, 0, 0)], bounds=bounds)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
+        mesh = self.surface((1, 1, 1), [(0, 0, 0)], bounds=[[start, 0, 0], [start + 2, 1, 1]])
+        self.assertEqual({v[0] for v in mesh['vertices']}, {start, start + 2})
+        self.assertEqual(mesh['dimensions'], [2, 1, 1])
+        self.assertEqual(mesh['volume'], 2)
+
     def test_used_metric_planes_must_remain_distinct_and_finite(self):
         for width, cells, low, high in (
             (2, [0], 1e16, 1e16 + 2),

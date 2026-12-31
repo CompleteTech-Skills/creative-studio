@@ -13,7 +13,7 @@ import sys
 
 import numpy as np
 
-from rig_errors import require
+from rig_errors import RigError, require
 
 DEFAULT_MAX_FACES = 1_000_000
 DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024
@@ -58,6 +58,28 @@ def _check_vertex(lattice, occupied):
     solid = {i for i, cell in enumerate(local) if cell in occupied}
     require(_face_connected(solid) and _face_connected(set(range(8)) - solid),
             'MODEL3D_HULL_CONTACT', 'Edge or corner contact prevents a manifold solid.')
+
+
+def _metric_bounds(bounds):
+    # Preserve integers even in mixed rows until we can check the actual
+    # float64 coordinates. Later spacing checks only see the converted grid.
+    message = 'bounds must be finite [[min x,y,z], [max x,y,z]] with positive extents.'
+    try:
+        original = np.asarray(bounds, dtype=None if isinstance(bounds, np.ndarray) else object)
+        box = np.asarray(original, dtype=np.float64) if original.shape == (2, 3) else None
+    except (TypeError, ValueError, OverflowError):
+        raise RigError('MODEL3D_HULL_SURFACE', message) from None
+    require(box is not None and np.isfinite(box).all() and np.all(box[1] > box[0]),
+            'MODEL3D_HULL_SURFACE', message)
+    for value, coordinate in zip(original.flat, box.flat):
+        if isinstance(value, np.ndarray):
+            require(value.ndim == 0, 'MODEL3D_HULL_SURFACE', message)
+            value = value.item()
+        if isinstance(value, numbers.Integral):
+            # Compare Python integers to avoid NumPy promoting both to float.
+            require(not isinstance(value, np.timedelta64) and int(value) == int(coordinate),
+                    'MODEL3D_HULL_SURFACE', 'Integer bounds must be exactly representable as float64.')
+    return box
 
 
 def _metric_dimensions(origin, spacing, occupied):
@@ -110,17 +132,13 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
                        max_memory_bytes=DEFAULT_MAX_MEMORY_BYTES):
     """Build an indexed triangular mesh from retained visual-hull cell indices.
 
-    Coordinates retain the original metric grid. ``views`` accepts view IDs or
-    view/contradiction records. IDs and contradiction counts are retained as
-    evidence. Both ``count`` and ``contradictions`` must be nonnegative integers
+    Integer bounds must be exactly representable as float64 to preserve the
+    original metric grid. ``views`` accepts view IDs or view/contradiction records.
+    IDs and contradiction counts are retained as evidence.
+    Both ``count`` and ``contradictions`` must be nonnegative integers
     up to 2**53 - 1 when supplied. ``count`` takes precedence if both are present.
     """
-    try:
-        box = np.asarray(bounds, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError):
-        box = np.empty((0,))
-    require(box.shape == (2, 3) and np.isfinite(box).all() and np.all(box[1] > box[0]),
-            'MODEL3D_HULL_SURFACE', 'bounds must be finite [[min x,y,z], [max x,y,z]] with positive extents.')
+    box = _metric_bounds(bounds)
     require(isinstance(grid_shape, (list, tuple, np.ndarray)) and len(grid_shape) == 3,
             'MODEL3D_HULL_SURFACE', 'grid_shape must contain three dimensions.')
     shape = tuple(_whole(v, 'grid dimension', 1, 1_000_000) for v in grid_shape)
