@@ -641,17 +641,17 @@ def zero_restitution_rebound(world, tracks, bodies):
                 if has_competing_contact(heavy, light, frame):
                     continue
                 end = min(len(relative), frame+4)
-                lowest = min(relative[frame+1:end])
-                peak = max(relative[frame+1:])
-                relative_rise = peak-lowest
+                lowest_index = min(range(frame+1, end), key=relative.__getitem__)
+                lowest = relative[lowest_index]
+                relative_rise = max(relative[lowest_index+1:], default=lowest)-lowest
                 heavy_heights = [dot(pose, up) for pose in tracks[heavy['id']]]
-                heavy_lowest = min(heavy_heights[frame+1:end])
-                heavy_peak = max(heavy_heights[frame+1:])
+                heavy_lowest_index = min(range(frame+1, end), key=heavy_heights.__getitem__)
+                heavy_lowest = heavy_heights[heavy_lowest_index]
+                heavy_peak = max(heavy_heights[heavy_lowest_index+1:], default=heavy_lowest)
                 rise = min(relative_rise, heavy_peak-heavy_lowest)
                 if rise <= INELASTIC_REBOUND_TOLERANCE:
                     continue
-                peak_frame = relative.index(peak, frame+1)
-                if peak_frame <= frame+1 or not footprint_overlaps(heavy, light, frame+1):
+                if not footprint_overlaps(heavy, light, frame+1):
                     continue
                 result = (frame, 'Dynamic body '+heavy['id']+' rebounded from lighter dynamic support '+light['id']+
                           ' by '+format(rise, '.3g')+' m with zero restitution',

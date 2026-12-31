@@ -283,6 +283,20 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.assertIsNone(self.stack_rebound(.449,.586,driven=True))
         self.assertIsNone(self.stack_rebound(.449,.586,restitution=.2))
 
+    def test_rebound_requires_rises_after_each_minimum(self):
+        self.stack_rebound(.449,.586)
+        world,tracks,bodies=self.last_stack
+        native=self.native_bodies(world,[b['transform'] for b in bodies])
+        for heavy,light in [
+            ([.38,.35,.32,.29,.26,.23], [0,0,-.05,-.15,-.25,-.35]),
+            ([.38,.35,.36,.29,.35,.42], [0,0,0,0,.12,.25]),
+        ]:
+            with self.subTest(heavy=heavy,light=light):
+                tracks['heavy']=[(0,y,0) for y in heavy]
+                tracks['light']=[(0,y,0) for y in light]
+                tracks['floor']=[(0,-.5,0)]*len(heavy)
+                self.assertIsNone(self.worker['zero_restitution_rebound'](world,tracks,native))
+
     def test_supported_rebound_is_a_typed_worker_failure_with_both_bodies(self):
         self.stack_rebound(.449,.586)
         world,tracks,bodies=self.last_stack
