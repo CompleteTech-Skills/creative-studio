@@ -28,6 +28,32 @@ Coordinates remain right-handed +Y up, +Z actor forward, meters and XYZW unit qu
 
 The registry includes depth of field, motion blur, exposure, tone mapping, grading, LUT, bloom, glow, glare, halation, vignette, distortion/dispersion, seeded grain, volumetric fog, depth atmosphere, AO, contact shadows, reflection, refraction, alpha compositing, chroma key and Cryptomatte selection. A listed effect is a defined contract, **not an executed feature**. `default_status` is `unavailable` for every entry.
 
+## Shot-level exposure meter
+
+`cinematics3d_autoexposure.measure_luminance(pixels)` measures a bounded straight
+scene-linear RGBA array using linear Rec.709 luminance and alpha as coverage.
+Transparent RGB is ignored, and partial alpha weights the average. Negative
+channel values are accepted; a negative luminance contributes as black. A
+frame with no covered pixels returns `None`.
+
+`AutoExposure(target_luminance=..., response_seconds=..., min_stops=-8, max_stops=8)`
+returns measured luminance, requested stops and applied stops for each
+`sample(time, pixels, *, cut=False, keyed_stops=None)`. The correction is
+`log2(target) - log2(measured)`, clamped to the configured bounds. A black frame
+requests the maximum brightening; an uncovered frame reuses the preceding
+request (zero before the first covered frame). Applied values use exponential
+elapsed-time smoothing, where `response_seconds` is the time constant. `cut`
+resets the smoothing state to the new request. Authored `keyed_stops` bypasses
+the automatic correction on that sample and is returned exactly, without a
+second correction. Sample times must be finite and strictly increasing except
+when a cut resets the shot clock.
+
+The returned `applied_stops` can be assigned to the existing cinematic
+exposure effect and passed to `cinematics3d_exposure.apply_exposure`. This
+operation does not invoke a renderer or apply a view/display transform. Run
+`python -m unittest discover -s tests -p 'test_rig_cinematics3d_autoexposure.py' -v`
+for the focused numeric checks.
+
 `Registry([(relative_path, original_bytes), ...], external={path: original_bytes})` admits at most 1024 documents, 2 MiB per document/32 MiB aggregate JSON, 4096 external files/64 MiB external bytes, and rejects portable path aliases, missing or changed bytes, identity mismatches and cyclic references. It performs no filesystem discovery. External bytes are hash-bound opaque owner inputs; callers must invoke native semantic validators and freeze the bytes before execution. `get`, `reference` and `bytes` return copies. Relocating exact bytes preserves identity. Native external IDs retain their uppercase/dot/colon alphabet; authored cinematic IDs use the existing lowercase camera ID policy.
 
 `effective_stack(reference)` resolves at most 64 inheritance levels in scene → shot → object order. Children may replace an inherited effect ID with an explicit new version, or bypass an inherited ID. Unknown bypasses fail. Effects must match their stack's scope. Disabled effects remain preserved in source but do not execute. Enabled effects sort by scene, lens, linear-composite, grade, display, delivery stage and explicit order; ambiguous duplicate stage/order slots fail rather than silently depend on JSON order. Scene, shot and object bindings check their stack scopes.
