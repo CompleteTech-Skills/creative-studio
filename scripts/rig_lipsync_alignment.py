@@ -42,8 +42,8 @@ _CHAR.update(dict.fromkeys('nl', 'nn'))
 _CHAR.update(dict.fromkeys('kcgq', 'kk'))
 _CHAR.update(dict.fromkeys('szx', 'SS'))
 _CHAR.update({'j': 'CH', 'h': 'aa', 'r': 'RR', 'w': 'ou', 'y': 'ih'})
-# Ignore ordinary punctuation, but validate every complete bracketed group.
-_TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:'[^\W_]+)?", re.UNICODE)
+# Keep internal apostrophes so each word is validated as a whole.
+_TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
 
 
 def _tokens(transcript):
@@ -57,7 +57,7 @@ def _tokens(transcript):
 
 def _phones(token):
     bracketed = token.startswith('[') and token.endswith(']')
-    body = token[1:-1] if bracketed else token
+    body = token[1:-1] if bracketed else token.replace('’', "'")
     words = body.split()
     if any(not word.isascii() for word in words):
         return []

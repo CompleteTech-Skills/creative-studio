@@ -322,6 +322,25 @@ class LipSyncAlignmentTests(unittest.TestCase):
                 self.assertEqual(len(warnings), 1)
                 self.assertIn(repr(word), warnings[0])
 
+    def test_unsupported_apostrophized_words_take_no_speech_time(self):
+        windows = [(0., 1.)]
+        neighbors, _ = align_transcript('M P', 1., windows)
+        for word in ("Zürich's", 'Zürich’s', "O'Bríen's", "O’Bríen's", 'Pe\u030d’s', 'AA1’s'):
+            for transcript, expected in ((word, []), (f'M {word} P', neighbors)):
+                with self.subTest(transcript=transcript):
+                    cues, warnings = align_transcript(transcript, 1., windows)
+                    self.assertEqual(cues, expected)
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn(repr(word), warnings[0])
+
+    def test_curly_apostrophe_uses_the_same_graphemes_as_straight(self):
+        # A detached "er" would be interpreted as a single ARPAbet phone.
+        for word in ("o'er", 'o’er'):
+            with self.subTest(word=word):
+                cues, warnings = align_transcript(word, 1., [(0., 1.)])
+                self.assertEqual(warnings, [])
+                self.assertEqual([cue['viseme'] for cue in cues], ['oh', 'E', 'RR'])
+
     def test_digit_tokens_are_reported_without_partial_cues(self):
         cues, warnings = align_transcript('Room 2nd 66 B52', 1., [(.1, .9)])
         self.assertEqual([cue['viseme'] for cue in cues], ['RR', 'ou', 'PP'])
