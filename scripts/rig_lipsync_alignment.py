@@ -12,6 +12,11 @@ import unicodedata
 
 from rig_facial import VISEMES
 
+# For a rounded 5 ms PCM block of b >= 1 samples, rate <= 200*b + 100
+# <= 300*b. In 120 seconds there are at most 36,000 blocks, and separate
+# speech windows require at least one inactive block between them.
+_MAX_SPEECH_WINDOWS = 18_000
+
 _ARPA = {
     'P': 'PP', 'B': 'PP', 'M': 'PP', 'F': 'FF', 'V': 'FF',
     'TH': 'TH', 'DH': 'TH', 'T': 'DD', 'D': 'DD', 'N': 'nn', 'L': 'nn',
@@ -84,9 +89,9 @@ def _phones(token):
 def align_transcript(transcript, duration, speech_windows):
     """Return ordered timed viseme cues and explanations.
 
-    ``speech_windows`` is a sequence of measured, nonoverlapping ``(start,end)``
-    second pairs. Supported text tokens are distributed in order across those
-    windows in proportion to their duration. Explicit ARPAbet can be written
+    ``speech_windows`` is an ordered iterable of at most 18,000 nonoverlapping
+    ``(start, end)`` pairs in seconds. Supported tokens are distributed in order
+    across windows in proportion to their duration. Explicit ARPAbet can be written
     bracketed (``[B AE1 T]``) or as space-separated phone symbols (``B AE1 T``).
     Vowels accept one optional stress digit (0, 1 or 2).
     The returned cue dictionaries contain ``start``, ``end`` and ``viseme``.
@@ -107,6 +112,8 @@ def align_transcript(transcript, duration, speech_windows):
         raise ValueError('speech windows must be an ordered iterable of pairs') from None
     windows, previous = [], 0.0
     for pair in pairs:
+        if len(windows) >= _MAX_SPEECH_WINDOWS:
+            raise ValueError(f'at most {_MAX_SPEECH_WINDOWS} speech windows are supported')
         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
             raise ValueError('speech windows must be (start, end) pairs')
         start, end = pair
@@ -130,26 +137,28 @@ def align_transcript(transcript, duration, speech_windows):
     if not slots:
         return [], diagnostics
     total_duration = sum(end - start for start, end in windows)
-    # Assign each phone by the midpoint of its proportional slot in cumulative
-    # active time. This permits more windows than phones without creating an
-    # empty-window division, while preserving the order of both windows and cues.
-    grouped = [[] for _ in windows]
-    for index, phone in enumerate(slots):
-        position = (index + .5) * total_duration / len(slots)
-        elapsed = 0.0
-        for wi, (start, end) in enumerate(windows):
-            span = end - start
-            if position < elapsed + span or wi == len(windows) - 1:
-                grouped[wi].append(phone)
-                break
-            elapsed += span
+    # Slot midpoints increase in active time. Consume each window's run of
+    # phones in order, leaving exact boundary ties for the following window.
     cues = []
-    for (start, end), phones in zip(windows, grouped):
-        if not phones:
+    elapsed = 0.0
+    index = 0
+    for wi, (start, end) in enumerate(windows):
+        span = end - start
+        elapsed += span
+        first = index
+        while index < len(slots):
+            position = (index + .5) * total_duration / len(slots)
+            if position >= elapsed and wi < len(windows) - 1:
+                break
+            index += 1
+        count = index - first
+        if not count:
             continue
-        width = (end - start) / len(phones)
-        for offset, phone in enumerate(phones):
+        width = span / count
+        for offset in range(count):
             cues.append({'start': start + width * offset,
-                         'end': end if offset == len(phones) - 1 else start + width * (offset + 1),
-                         'viseme': phone})
+                         'end': end if offset == count - 1 else start + width * (offset + 1),
+                         'viseme': slots[first + offset]})
+        if index == len(slots):
+            break
     return cues, diagnostics

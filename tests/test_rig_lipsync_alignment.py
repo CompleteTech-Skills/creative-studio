@@ -279,6 +279,45 @@ class LipSyncAlignmentTests(unittest.TestCase):
         self.assertEqual(align_transcript('AA', 1., iter([(0, 1)])),
                          align_transcript('AA', 1., [(0, 1)]))
 
+    def test_speech_window_limit_stops_lazy_input(self):
+        def windows():
+            for i in range(18_001):
+                yield i / 18_001, (i + 1) / 18_001
+            self.fail('Read past the first excess speech window')
+
+        with self.assertRaisesRegex(ValueError, '18000'):
+            align_transcript('AA', 1., windows())
+
+    def test_speech_window_limit_preserves_midpoint_ties(self):
+        # Use exact binary fractions. Each midpoint falls on a boundary in
+        # active time and belongs to the window after the gap.
+        def window(i):
+            return i / 16384, (i + .5) / 16384
+
+        windows = (window(i) for i in range(18_000))
+        cues, warnings = align_transcript('M AA T', 2., windows)
+        self.assertEqual(warnings, [])
+        self.assertEqual([(c['start'], c['end'], c['viseme']) for c in cues],
+                         [(*window(3000), 'PP'), (*window(9000), 'aa'), (*window(15000), 'DD')])
+
+    def test_speech_windows_are_not_rescanned_per_phone(self):
+        # Count span calculations instead of depending on wall-clock speed.
+        class Time(float):
+            spans = 0
+
+            def __sub__(self, other):
+                Time.spans += 1
+                return super().__sub__(other)
+
+        windows = [(i, i + 1) for i in range(120)]
+        with patch('rig_lipsync_alignment.float', Time, create=True):
+            cues, warnings = align_transcript('ba' * 120, 120, windows)
+        self.assertEqual(warnings, [])
+        self.assertGreaterEqual(Time.spans, len(windows))
+        self.assertLessEqual(Time.spans, 4 * len(windows) + len(cues))
+        self.assertEqual([(c['start'], c['end'], c['viseme']) for c in cues],
+                         [(i / 2, (i + 1) / 2, 'aa' if i % 2 else 'PP') for i in range(240)])
+
     def test_invalid_alignment_times_raise_value_error(self):
         for value in (10**400, math.inf, math.nan):
             for duration, windows in ((value, []), (1., [(value, 1)]), (1., [(0, value)])):
