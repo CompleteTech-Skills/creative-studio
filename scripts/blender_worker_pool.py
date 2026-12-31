@@ -346,6 +346,8 @@ class WorkerPool:
             if not worker._lock.acquire(timeout=remaining):
                 raise TimeoutError('worker pool wait queue deadline expired')
             try:
+                if self._closed:
+                    raise RuntimeError('worker pool is closed')
                 # Reserve this worker within the queue deadline. Its RLock lets
                 # the existing serialized request path retain ownership.
                 if command != 'load_scene' and key is not None:

@@ -3,6 +3,7 @@ from pathlib import Path
 import io
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import sys
@@ -254,6 +255,75 @@ class BlenderWorkerPoolTests(unittest.TestCase):
             self.assertEqual(len(outcome), 1)
             self.assertIsInstance(outcome[0], RuntimeError)
             self.assertIsNone(pool._process)
+
+    def test_shutdown_rejects_request_already_waiting_for_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, events = self.pool_with_events(directory, worker_count=1, max_queue_size=1)
+            self.addCleanup(pool.close)
+            worker = pool._workers[0]
+            original_lock = worker._lock
+            waiting = threading.Event()
+            acquired = threading.Event()
+
+            class ObservedLock:
+                def acquire(self, *args, **kwargs):
+                    queued = threading.current_thread().name == 'queued-render'
+                    if queued:
+                        waiting.set()
+                    result = original_lock.acquire(*args, **kwargs)
+                    if queued and result:
+                        acquired.set()
+                    return result
+
+                def release(self):
+                    original_lock.release()
+
+                def __enter__(self):
+                    self.acquire()
+                    return self
+
+                def __exit__(self, *args):
+                    self.release()
+
+            worker._lock = ObservedLock()
+            active_outcome, queued_outcome = [], []
+            active = threading.Thread(target=self._capture_request,
+                                      args=(active_outcome, pool, {'tag': 'busy', 'delay': 8}, 10))
+            active.start()
+            deadline = time.monotonic() + 2
+            while not self.read_events(events) and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertTrue(self.read_events(events))
+            queued = threading.Thread(name='queued-render', target=self._capture_request,
+                                      args=(queued_outcome, pool, {'tag': 'queued', 'delay': 4}, 6))
+            queued.start()
+            self.assertTrue(waiting.wait(2))
+            original_close = worker.close
+
+            def close_after_queued_acquires():
+                acquired.wait(2)
+                original_close()
+
+            with patch.object(worker, 'close', side_effect=close_after_queued_acquires), \
+                    patch('blender_worker_pool.subprocess.Popen', wraps=subprocess.Popen) as popen:
+                closer = threading.Thread(target=pool.close)
+                closer.start()
+                closer.join(3)
+                finished_promptly = not closer.is_alive()
+                queued.join(7)
+                closer.join(3)
+                self.assertTrue(finished_promptly, 'close waited for the queued render')
+                self.assertEqual(popen.call_count, 0)
+            active.join(2)
+            self.assertFalse(active.is_alive())
+            self.assertFalse(queued.is_alive())
+            self.assertFalse(closer.is_alive())
+            self.assertEqual(len(active_outcome), 1)
+            self.assertIsInstance(active_outcome[0], RuntimeError)
+            self.assertEqual(len(queued_outcome), 1)
+            self.assertIsInstance(queued_outcome[0], RuntimeError)
+            self.assertIn('closed', str(queued_outcome[0]))
+            self.assertEqual([event['value'] for event in self.read_events(events)], ['busy'])
 
     @staticmethod
     def _capture_request(outcome, pool, payload, timeout):
