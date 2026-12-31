@@ -24,6 +24,8 @@ DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024
 _BYTES_PER_CELL = 384
 _BYTES_PER_QUAD = 1024  # used planes, shared vertices, index map and two triangles
 _BYTES_PER_VIEW = 256  # dictionary, count and list slot, excluding the ID
+_EMPTY_MESSAGE = 'Cannot build a surface from empty occupancy.'
+_CELL_LIMIT_MESSAGE = 'Cell memory budget exceeded.'
 _VIEW_LIMIT_MESSAGE = 'View evidence exceeds the mesh memory budget.'
 _METRIC_REL_TOL = 1e-9
 _MAX_WHOLE = 2**53 - 1
@@ -40,6 +42,15 @@ def _whole(value, name, minimum=1, maximum=_MAX_WHOLE):
     # NumPy can round an integer limit to the precision of a floating scalar.
     require(integer == value and minimum <= integer <= maximum, 'MODEL3D_HULL_SURFACE', message)
     return integer
+
+
+def _triple(values, message):
+    require(isinstance(values, (list, tuple, np.ndarray)), 'MODEL3D_HULL_SURFACE', message)
+    try:
+        x, y, z = values
+    except (TypeError, ValueError):
+        raise RigError('MODEL3D_HULL_SURFACE', message) from None
+    return x, y, z
 
 
 def _face_connected(octants):
@@ -175,23 +186,23 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
     up to 2**53 - 1 when supplied. ``count`` takes precedence if both are present.
     """
     box = _metric_bounds(bounds)
-    require(isinstance(grid_shape, (list, tuple, np.ndarray)) and len(grid_shape) == 3,
-            'MODEL3D_HULL_SURFACE', 'grid_shape must contain three dimensions.')
-    shape = tuple(_whole(v, 'grid dimension', 1, 1_000_000) for v in grid_shape)
+    grid_dimensions = _triple(grid_shape, 'grid_shape must contain three dimensions.')
+    shape = tuple(_whole(v, 'grid dimension', 1, 1_000_000) for v in grid_dimensions)
     face_limit = _whole(max_faces, 'max_faces')
     memory_limit = _whole(max_memory_bytes, 'max_memory_bytes')
-    require(isinstance(retained_cells, (list, tuple)) and len(retained_cells) > 0,
-            'MODEL3D_HULL_EMPTY', 'Cannot build a surface from empty occupancy.')
-    cell_bytes = len(retained_cells) * _BYTES_PER_CELL
-    require(cell_bytes <= memory_limit, 'MODEL3D_HULL_LIMIT',
-            'Cell memory budget exceeded before occupancy allocation.')
+    # A sequence subclass can yield a different count than its reported length.
+    reported_count = len(retained_cells) if isinstance(retained_cells, (list, tuple)) else 0
+    require(reported_count > 0, 'MODEL3D_HULL_EMPTY', _EMPTY_MESSAGE)
+    cell_limit = memory_limit // _BYTES_PER_CELL
+    require(reported_count <= cell_limit, 'MODEL3D_HULL_LIMIT', _CELL_LIMIT_MESSAGE)
     occupied = set()
     for cell in retained_cells:
-        require(isinstance(cell, (list, tuple, np.ndarray)) and len(cell) == 3,
-                'MODEL3D_HULL_SURFACE', 'Each retained cell must have three grid indices.')
-        index = tuple(_whole(v, 'cell index', 0, shape[i] - 1) for i, v in enumerate(cell))
+        require(len(occupied) < cell_limit, 'MODEL3D_HULL_LIMIT', _CELL_LIMIT_MESSAGE)
+        indices = _triple(cell, 'Each retained cell must have three grid indices.')
+        index = tuple(_whole(v, 'cell index', 0, shape[i] - 1) for i, v in enumerate(indices))
         require(index not in occupied, 'MODEL3D_HULL_SURFACE', 'Retained cell indices must be unique.')
         occupied.add(index)
+    require(bool(occupied), 'MODEL3D_HULL_EMPTY', _EMPTY_MESSAGE)
 
     # Each corner cycle has outward winding for its direction in right-handed xyz.
     sides = (
@@ -208,7 +219,7 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
     )
     face_count = exposed_quads * 2
     require(face_count <= face_limit, 'MODEL3D_HULL_LIMIT', 'Triangle face budget exceeded before mesh allocation.')
-    estimated_bytes = cell_bytes + exposed_quads * _BYTES_PER_QUAD
+    estimated_bytes = len(occupied) * _BYTES_PER_CELL + exposed_quads * _BYTES_PER_QUAD
     require(estimated_bytes <= memory_limit, 'MODEL3D_HULL_LIMIT',
             'Mesh memory budget exceeded before mesh allocation.')
 

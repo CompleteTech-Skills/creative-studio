@@ -128,6 +128,53 @@ class HullSurfaceTests(unittest.TestCase):
             self.surface((1, 1, 1), UnreadCells([(0, 0, 0)]), max_memory_bytes=64)
         self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
 
+    def test_cell_limit_stops_iteration_at_first_excess_cell(self):
+        class ExtraCells(tuple):
+            def __iter__(self):
+                yield from super().__iter__()
+                yield (1, 0, 0)
+                raise AssertionError('iteration continued after the cell budget was exhausted')
+
+        with self.assertRaises(RigError) as error:
+            self.surface((2, 1, 1), ExtraCells([(0, 0, 0)]), max_memory_bytes=384)
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
+
+    def test_nonzero_reported_length_cannot_hide_empty_occupancy(self):
+        class EmptyCells(list):
+            def __len__(self):
+                return 1
+
+        with self.assertRaises(RigError) as error:
+            self.surface((1, 1, 1), EmptyCells())
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_EMPTY')
+
+    def test_mesh_budget_charges_actual_occupancy(self):
+        class UnderreportedCells(list):
+            def __len__(self):
+                return 1
+
+        cells = UnderreportedCells(product(range(8), repeat=3))
+        with self.assertRaises(RigError) as error:
+            self.surface((8, 8, 8), cells, max_memory_bytes=400 * 1024)
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
+
+        budget = 512 * 384 + 384 * 1024
+        mesh = self.surface((8, 8, 8), cells, max_memory_bytes=budget)
+        self.assertEqual(len(mesh['retained_cells']), 512)
+
+    def test_grid_and_cell_must_yield_exactly_three_values(self):
+        class ReportedTriple(tuple):
+            def __len__(self):
+                return 3
+
+        for size in (2, 4):
+            for shape, cell in ((ReportedTriple([1] * size), (0, 0, 0)),
+                                ((1, 1, 1), ReportedTriple([0] * size))):
+                with self.subTest(shape=shape, cell=cell):
+                    with self.assertRaises(RigError) as error:
+                        self.surface(shape, [cell], bounds=[[0, 0, 0], [1, 1, 1]])
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
     def test_dense_block_charges_cells_and_surface_together(self):
         cells = list(product(range(8), repeat=3))
         # The 384 exposed quads fit in 400 KiB on their own.
