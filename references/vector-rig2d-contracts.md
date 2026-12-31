@@ -3,7 +3,7 @@
 Three strict, versioned records describe vector artwork that stays vector: a puppet of cubic
 Bezier paths on a bone hierarchy, a Lottie export profile and a pack of 9-slice UI frames.
 The validator checks records only. Separate tools bind SVG artwork, evaluate bone transforms,
-bake rest poses and pack nine-slice frames. They do not morph paths or export Lottie.
+bake rest poses, interpolate shape keys and pack nine-slice frames. They do not export Lottie.
 
 ```sh
 python scripts/vector_rig2d.py capabilities

@@ -235,5 +235,6 @@ def interpolate_shape_key(rig, shape_key_id, weight, easing='linear'):
                 vertices.append(vertex)
             blended.append({'closed': source_sub['closed'], 'vertices': vertices})
         path['outline'] = blended
+    validate_contract(result)
     return result
 

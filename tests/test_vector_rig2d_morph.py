@@ -5,12 +5,13 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from rig_errors import RigError
 from vector_rig2d_bind import bind_svg, evaluate_outlines
-from vector_rig2d_contracts import validate_contract
+from vector_rig2d_contracts import LIMITS, validate_contract
 from vector_rig2d_morph import interpolate_shape_key
 
 
@@ -126,6 +127,16 @@ class ShapeKeyInterpolationTests(unittest.TestCase):
         rig['shape_keys'][0]['targets'][0]['outline'][0]['closed'] = True
         with self.assertRaisesRegex(RigError, 'closed|topology'):
             interpolate_shape_key(rig, 'smile', .5)
+
+    def test_resampling_cannot_exceed_the_rig_wide_vertex_budget(self):
+        rig, _ = rig_with_key()
+        rig['shape_keys'][0]['targets'][0]['outline'][0]['vertices'].pop(1)
+        # The input uses five vertices total; merged breakpoints expand the path
+        # while the original two-vertex target remains in the returned rig.
+        validate_contract(rig)
+        with patch.dict(LIMITS, vertices=5):
+            with self.assertRaisesRegex(RigError, 'too many vertices'):
+                interpolate_shape_key(rig, 'smile', .5)
 
 
 if __name__ == '__main__':
