@@ -1,0 +1,11 @@
+{
+  "points": [
+    {
+      "i": 0,
+      "point": "The binder accepts clipped shapes and groups, then records unclipped outlines as complete rig geometry.",
+      "done": "bind_svg now refuses any clipped layer node before binding; test_clipped_shapes_and_groups_are_refused covers clipped paths and groups, and the focused binder suite passed all 17 tests."
+    }
+  ],
+  "tests": "Python 3.12.3 in the session venv; installed repo/requirements-delivery.txt. From repo/: python -m unittest discover -s tests -p 'test_vector_rig2d_bind.py' -v passed (17 tests). python scripts/test_rig_gate.py compatibility ran 4,234 tests and ended FAILED: test_page_in_browser errored because Playwright Chromium was not installed; test_movie_color_patches_at_sd_hd_and_odd_dimensions failed at 1280x720 and 1920x1080 (expected (32, 48, 64), got (28, 46, 62)). Seven tests skipped. No test was run after the compatibility gate.",
+  "left": []
+}

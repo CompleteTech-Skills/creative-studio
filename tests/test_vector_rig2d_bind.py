@@ -197,6 +197,18 @@ class BindingTests(unittest.TestCase):
             read.assert_called_once_with(data)
             self.assertIs(error.exception, refusal)
 
+    def test_clipped_shapes_and_groups_are_refused(self):
+        cases = (
+            '<defs><clipPath id="frame"><rect width="4" height="8"/></clipPath></defs>'
+            '<path d="M0 0 H8 V8 H0 Z" clip-path="url(#frame)"/>',
+            '<defs><clipPath id="frame"><rect width="4" height="8"/></clipPath></defs>'
+            '<g clip-path="url(#frame)"><rect width="8" height="8"/></g>',
+        )
+        for content in cases:
+            with self.subTest(content=content), self.assertRaises(RigError) as error:
+                bind_svg(artwork(content))
+            self.assertEqual(error.exception.report['code'], 'SVG_UNSUPPORTED')
+
     def test_no_silent_omissions_or_compositing_changes(self):
         for attributes in ('opacity=".6"', 'stroke="red" stroke-dasharray="1 2"'):
             with self.subTest(attributes=attributes), self.assertRaises(RigError):

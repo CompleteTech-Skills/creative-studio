@@ -42,6 +42,13 @@ def _needs_binding(node):
     return bool(node.subpaths)
 
 
+def _has_clip(node):
+    """Clips are not represented in the bound rig's path contract."""
+    return node.clip is not None or (
+        isinstance(node, svg.Group) and any(_has_clip(child) for child in node.children)
+    )
+
+
 def _segments(subpath):
     # The reader keeps M…Z for stroke caps. Treat it as a zero-length line
     # so bounds, the vertex budget and the two-vertex outline agree.
@@ -128,6 +135,8 @@ def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=No
     and the same width/height or dpi arguments used for the decomposition.
     """
     document = svg.parse_svg(data)
+    if any(_has_clip(layer.node) for layer in document.layers if layer.node is not None):
+        raise RigError('SVG_UNSUPPORTED', 'Cannot bind SVG artwork with clip paths.', stage='vector-svg')
     missing = svg.omitted(document)
     if missing:
         raise RigError('SVG_UNSUPPORTED', 'Cannot bind unsupported visible SVG features: ' +
