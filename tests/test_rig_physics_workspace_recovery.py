@@ -112,6 +112,41 @@ class PreparedWorkspaceRecoveryTests(unittest.TestCase):
             workspace.close()
             reclaim.assert_not_called()
 
+    def test_busy_collector_skips_reclaim_without_blocking(self):
+        import fcntl
+
+        source_root = Path(__file__).resolve().parents[1]
+        child_code = (
+            'import sys; '
+            f"sys.path.insert(0, {str(source_root / 'scripts')!r}); "
+            'import physics_workspace_recovery as r; '
+            f"w=r.reserve({str(self.parent)!r}, prefix={self.prefix!r}); "
+            'print(w.path, flush=True)'
+        )
+        # The child exits without closing its lease, leaving a recoverable directory.
+        abandoned = Path(subprocess.check_output(
+            [sys.executable, '-c', child_code], text=True, timeout=10).strip())
+        self.assertTrue(abandoned.is_dir())
+        parent_fd = os.open(self.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.skipTest('Directory advisory locks are unavailable.')
+            # A separate process ensures a blocking collector lock cannot hang the suite.
+            result = subprocess.run([sys.executable, '-c', child_code + '; w.close()'],
+                                    capture_output=True, text=True, timeout=5, check=True)
+            self.assertTrue(result.stdout.strip())
+            self.assertTrue(abandoned.is_dir())
+        finally:
+            os.close(parent_fd)
+
+        workspace = recovery.reserve(self.parent, prefix=self.prefix)
+        try:
+            self.assertFalse(abandoned.exists())
+        finally:
+            workspace.close()
+
     def test_closed_workspace_leaves_parent_empty(self):
         workspace = recovery.reserve(self.parent, prefix=self.prefix)
         workspace.close()

@@ -137,7 +137,7 @@ def reserve(parent=None, prefix='hatch-physics-prepared-'):
     try:
         try:
             collector = _collector(pfd)
-            fcntl.flock(collector, fcntl.LOCK_EX)
+            fcntl.flock(collector, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             if collector is not None:
                 os.close(collector)
