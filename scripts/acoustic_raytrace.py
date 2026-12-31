@@ -163,4 +163,3 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
             if path is not None:
                 paths.append(path)
     return paths
-
