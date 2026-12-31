@@ -324,16 +324,18 @@ class WorkerPool:
         if not self._slots.acquire(timeout=duration):
             raise TimeoutError('worker pool wait queue deadline expired')
         try:
+            key = scene_key if scene_key is not None else (
+                payload.get('scene_key') if command == 'load_scene' else None)
+            if key is not None:
+                key = str(key)
             with self._scene_lock:
-                owner = self._scene_owners.get(scene_key) if scene_key else None
+                owner = self._scene_owners.get(key) if key is not None else None
             if owner:
                 index, generation = owner
                 worker = self._workers[index]
-                if worker.generation != generation:
-                    with self._scene_lock:
-                        self._scene_owners.pop(scene_key, None)
-                    raise RuntimeError('scene worker was recycled; load the scene again')
             else:
+                if key is not None and command != 'load_scene':
+                    raise RuntimeError('scene not loaded; load the scene again')
                 with self._dispatch_lock:
                     index = self._next
                     self._next = (self._next + 1) % len(self._workers)
@@ -346,13 +348,30 @@ class WorkerPool:
             try:
                 # Reserve this worker within the queue deadline. Its RLock lets
                 # the existing serialized request path retain ownership.
+                if command != 'load_scene' and key is not None:
+                    worker._start()
+                    with self._scene_lock:
+                        current = self._scene_owners.get(key)
+                        if current != owner or worker.generation != generation:
+                            if current == owner:
+                                self._scene_owners.pop(key, None)
+                            raise RuntimeError('scene worker was recycled or replaced; load the scene again')
+                if command == 'load_scene':
+                    # A load may replace the current scene even if it fails.
+                    with self._scene_lock:
+                        self._scene_owners = {
+                            k: v for k, v in self._scene_owners.items()
+                            if v[0] != index and k != key
+                        }
                 reply = worker.request(command, payload, timeout=max(0.001, deadline - time.monotonic()))
+                if command == 'load_scene' and key is not None:
+                    with self._scene_lock:
+                        if reply.get('ok') is True:
+                            self._scene_owners[key] = (index, worker.generation)
+                        else:
+                            self._scene_owners.pop(key, None)
             finally:
                 worker._lock.release()
-            key = scene_key or (payload.get('scene_key') if command == 'load_scene' else None)
-            if command == 'load_scene' and key is not None:
-                with self._scene_lock:
-                    self._scene_owners[str(key)] = (index, worker.generation)
             return reply
         finally:
             self._slots.release()

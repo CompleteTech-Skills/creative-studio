@@ -64,6 +64,9 @@ for raw in sys.stdin.buffer:
     if command == "shutdown":
         reply = {"id": request["id"], "ok": True}
         sys.stdout.write(json.dumps(reply) + "\n"); sys.stdout.flush(); break
+    if command == "load_scene" and payload.get("fail"):
+        reply = {"id": request["id"], "ok": False}
+        sys.stdout.write(json.dumps(reply) + "\n"); sys.stdout.flush(); continue
     if command == "load_scene":
         scene = payload.get("scene")
     if command == "render_frame":
@@ -131,6 +134,77 @@ class BlenderWorkerPoolTests(unittest.TestCase):
             self.assertEqual(red['payload']['loaded_scene'], 'red')
             self.assertEqual(blue['payload']['loaded_scene'], 'blue')
             self.assertNotEqual(first['pid'], second['pid'])
+
+    def test_replaced_and_unknown_scene_keys_cannot_render(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, _ = self.pool_with_events(directory)
+            self.addCleanup(pool.close)
+            pool.request('load_scene', {'scene': 'red'}, scene_key='red')
+            pool.request('load_scene', {'scene': 'blue'}, scene_key='blue')
+            for key in ('red', 'green'):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'scene.*load'):
+                    pool.request('render_frame', {}, scene_key=key)
+            self.assertEqual(pool.request('render_frame', {}, scene_key='blue')['payload']['loaded_scene'], 'blue')
+            pool.request('load_scene', {'scene': 'unkeyed'})
+            with self.assertRaisesRegex(RuntimeError, 'scene.*load'):
+                pool.request('render_frame', {}, scene_key='blue')
+
+    def test_failed_load_invalidates_both_old_and_requested_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, _ = self.pool_with_events(directory)
+            self.addCleanup(pool.close)
+            pool.request('load_scene', {'scene': 'red'}, scene_key='red')
+            self.assertFalse(pool.request('load_scene', {'scene': 'blue', 'fail': True}, scene_key='blue')['ok'])
+            for key in ('red', 'blue'):
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'scene.*load'):
+                    pool.request('render_frame', {}, scene_key=key)
+            pool.request('load_scene', {'scene': 'blue'}, scene_key='blue')
+            self.assertEqual(pool.request('render_frame', {}, scene_key='blue')['payload']['loaded_scene'], 'blue')
+            self.assertFalse(pool.request('load_scene', {'fail': True}, scene_key='blue')['ok'])
+            with self.assertRaisesRegex(RuntimeError, 'scene.*load'):
+                pool.request('render_frame', {}, scene_key='blue')
+
+    def test_idle_worker_exit_requires_scene_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, _ = self.pool_with_events(directory)
+            self.addCleanup(pool.close)
+            pool.request('load_scene', {'scene': 'red'}, scene_key='red')
+            process = pool._process
+            process.kill()
+            process.wait(timeout=2)
+            with self.assertRaisesRegex(RuntimeError, 'scene.*load'):
+                pool.request('render_frame', {}, scene_key='red')
+            pool.request('load_scene', {'scene': 'red'}, scene_key='red')
+            self.assertEqual(pool.request('render_frame', {}, scene_key='red')['payload']['loaded_scene'], 'red')
+
+    def test_waiting_render_rechecks_scene_after_another_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, _ = self.pool_with_events(directory, max_queue_size=2)
+            self.addCleanup(pool.close)
+            pool.request('load_scene', {'scene': 'red'}, scene_key='red')
+            looked_up = threading.Event()
+            class Owners(dict):
+                def get(self, key, default=None):
+                    result = super().get(key, default)
+                    if threading.current_thread().name == 'waiting-render':
+                        looked_up.set()
+                    return result
+            pool._scene_owners = Owners(pool._scene_owners)
+            result = []
+            def render():
+                try:
+                    result.append(pool.request('render_frame', {}, scene_key='red'))
+                except Exception as exc:
+                    result.append(exc)
+            with pool._workers[0]._lock:
+                thread = threading.Thread(target=render, name='waiting-render')
+                thread.start()
+                self.assertTrue(looked_up.wait(1))
+                pool.request('load_scene', {'scene': 'blue'}, scene_key='blue')
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(result), 1)
+            self.assertIsInstance(result[0], RuntimeError)
 
     @unittest.skipUnless(os.path.isdir('/proc/self'), 'resident memory tracking requires Linux procfs')
     def test_resident_growth_retires_worker_and_cancels_active_request(self):
