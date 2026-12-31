@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 import math
 import sys
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class IKResult:
     joints: tuple
     residual: float
     iterations: int
+    reachable: Optional[bool] = None
 
 
 def _point(value):
@@ -271,6 +273,79 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         # overflow because scaling can round off subnormal links.
         return _iterate_fabrik(points, root, target, lengths, checked, tolerance,
                                max_iterations, scaled=True)
+
+
+def solve_sequence(joints, roots, target, *, bend_sign=1, limits=None,
+                   tolerance=1e-5, max_iterations=1000, max_frames=10000,
+                   max_total_iterations=1000000):
+    """Solve ordered root poses while keeping ``target`` fixed in world space.
+
+    Each returned frame uses the previous solved pose as its seed. Limits are
+    relative turns and apply to chains with more than two links; two-link
+    chains use ``bend_sign``. Work limits and every root are checked before the
+    first solve, so invalid or oversized sequences cannot partially run.
+    """
+    points, target, _, lengths = _input(joints, target, None)
+    if not isinstance(roots, (tuple, list)) or not roots:
+        raise ValueError('roots must be a non-empty ordered list or tuple of points')
+    if (type(max_frames) is not int or max_frames < 0 or
+            type(max_total_iterations) is not int or max_total_iterations < 0):
+        raise ValueError('work limits must be non-negative integers')
+    if len(roots) > max_frames:
+        raise ValueError('sequence exceeds max_frames')
+    if (type(max_iterations) is not int or max_iterations < 1 or
+            type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance <= 0):
+        raise ValueError('iteration count and tolerance must be positive')
+    if len(lengths) == 2:
+        if type(bend_sign) is not int or bend_sign not in (-1, 1):
+            raise ValueError('two links require a bend sign of +1 or -1')
+        if limits is not None:
+            raise ValueError('joint limits apply only to chains with more than two links')
+        frame_budget = 1
+    else:
+        if limits is None:
+            limits = [(-math.pi, math.pi)] * (len(lengths)-1)
+        if not isinstance(limits, (list, tuple)) or len(limits) != len(lengths)-1:
+            raise ValueError('one limit pair is required per internal joint')
+        checked = []
+        for limit in limits:
+            lo, hi = _point(limit)
+            if not -math.pi <= lo <= hi <= math.pi:
+                raise ValueError('limits must be ordered within [-pi, pi]')
+            checked.append((lo, hi))
+        limits = checked
+        frame_budget = max_iterations
+    if len(roots) * frame_budget > max_total_iterations:
+        raise ValueError('sequence exceeds max_total_iterations')
+    checked_roots = tuple(_point(root) for root in roots)
+
+    def reseed(seed, root):
+        # Rebuild from retained directions and initial link lengths so solver
+        # rounding cannot accumulate as the sequence advances.
+        rebuilt = [root]
+        for index, length in enumerate(lengths):
+            old_a, old_b = seed[index], seed[index+1]
+            dx, dy = _direction_delta(old_b, old_a)
+            ux, uy = _unit(dx, dy)
+            rebuilt.append(_advance(rebuilt[-1], length, ux, uy))
+        return rebuilt
+
+    output = []
+    seed = points
+    for root in checked_roots:
+        try:
+            seed = reseed(seed, root)
+        except _FabrikOverflow as exc:
+            raise ValueError('insufficient world-coordinate precision to preserve sequence lengths') from exc
+        if len(lengths) == 2:
+            result = solve_two_link(seed, target, bend_sign=bend_sign, root=root)
+        else:
+            result = solve_fabrik(seed, target, root=root, limits=limits,
+                                  tolerance=tolerance, max_iterations=max_iterations)
+        seed = result.joints
+        output.append(IKResult(result.joints, result.residual, result.iterations,
+                               result.residual <= tolerance))
+    return tuple(output)
 
 
 def _iterate_fabrik(world_seed, root, world_target, world_lengths, checked, tolerance,

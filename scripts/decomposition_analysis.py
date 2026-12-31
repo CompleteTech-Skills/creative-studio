@@ -29,6 +29,8 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 4_000_000
 MAX_JOBS = 64
 MODEL_FILES = ('haarcascade_frontalface_default.xml', 'haarcascade_eye.xml')
+SMILE_MODEL_FILE = 'haarcascade_smile.xml'
+SMILE_TAXONOMY = 'face/mouth-region'
 MODEL = obj({'provider': TEXT, 'name': TEXT, 'version': TEXT,
              'files': array(obj({'name': TEXT, 'sha256': HASH}), 32),
              'identity_evidence': TEXT})
@@ -170,7 +172,7 @@ def schemas():
         for name, value in [('request', REQUEST), ('response', RESPONSE), ('state', STATE)]}
 
 
-def _capture_model():
+def _capture_model(include_smile=False):
     """Capture the exact bounded XML bytes used to identify and load a model."""
     try:
         import cv2
@@ -185,7 +187,8 @@ def _capture_model():
     from rig_errors import open_payload
     root = Path(cv2.data.haarcascades).resolve()
     captured = {}
-    for name in MODEL_FILES:
+    names = MODEL_FILES + ((SMILE_MODEL_FILE,) if include_smile else ())
+    for name in names:
         with open_payload(root, name) as (stream, info):
             if info.st_size > MAX_RESPONSE_BYTES:
                 raise ValueError('OpenCV cascade exceeds the 8 MiB model byte quota')
@@ -193,15 +196,20 @@ def _capture_model():
             if len(payload) > MAX_RESPONSE_BYTES:
                 raise ValueError('OpenCV cascade exceeds the 8 MiB model byte quota')
         captured[name] = payload
-    model = {'provider': 'local-opencv', 'name': 'opencv-haar-face-eye', 'version': cv2.__version__,
+    model = {'provider': 'local-opencv', 'name': 'opencv-haar-face-eye-mouth' if include_smile else 'opencv-haar-face-eye', 'version': cv2.__version__,
              'files': [{'name': name, 'sha256': hashlib.sha256(captured[name]).hexdigest()}
-                       for name in MODEL_FILES],
+                       for name in names],
              'identity_evidence': 'Installed OpenCV version and exact cascade bytes; not a remote call.'}
     return model, captured
 
 
 def _model():
     return _capture_model()[0]
+
+
+def _model_for_taxonomy(taxonomy):
+    """Keep the legacy model seam for face/eye jobs; bind smile bytes on opt-in."""
+    return _capture_model(True)[0] if SMILE_TAXONOMY in taxonomy else _model()
 
 
 def _classifier_from_xml(cv2, payload, name):
@@ -229,7 +237,7 @@ def capabilities():
     result = {'schema_version': 1, 'default': 'disabled', 'external': {
         'available': True, 'execution': 'verified structured-response ingest only; no automatic remote calls'},
         'opencv-haar': {'available': False,
-        'limitations': 'Frontal photographic human face and eye regions only; coarse rectangles, not pixel segmentation, anatomy, identity or approval.'}}
+        'limitations': 'Frontal photographic human face and eye regions, with an opt-in smile-cascade mouth proposal; coarse rectangles, not pixel segmentation, anatomy, identity or approval.'}}
     try:
         result['opencv-haar'].update(available=True, model=_model())
     except (ImportError, ValueError, AttributeError) as exc:
@@ -341,19 +349,21 @@ def prepare(root, backend, *, enabled=False, taxonomy=None, prompt='', max_secon
     if not enabled:
         raise ValueError('analysis is disabled; explicit --enable-analysis is required')
     manifest = load_decomposition(root)
-    model = _model() if backend == 'opencv-haar' else expected_model
+    requested_taxonomy = taxonomy or ['face/region', 'face/eye-region']
+    model = (_model_for_taxonomy(requested_taxonomy)
+             if backend == 'opencv-haar' else expected_model)
     request = {'base_manifest_sha256': _record_sha(root / 'decomposition.json', MAX_JSON_BYTES), 'schema_version': 1, 'kind': 'decomposition-analysis-request',
         'source': {key: manifest['source'][key] for key in ('path', 'sha256')},
         'references': [{'role': 'foreground', **manifest['foreground']['mask']}],
-        'taxonomy': taxonomy or ['face/region', 'face/eye-region'], 'backend': backend,
+        'taxonomy': requested_taxonomy, 'backend': backend,
         'model': model, 'prompt': prompt,
         'parameters': parameters if parameters is not None else ({'scale_factor': scale_factor, 'min_neighbors': min_neighbors} if backend == 'opencv-haar' else {}),
         'policy': {'enabled': True, 'network_allowed': False, 'max_cost': 0,
                    'max_seconds': max_seconds, 'max_pixels': MAX_PIXELS}}
     request['source'].update({key: manifest['canvas'][key] for key in ('width', 'height')})
     _source(root, request)
-    if backend == 'opencv-haar' and (prompt or any(x not in ('face/region', 'face/eye-region') for x in request['taxonomy'])):
-        raise ValueError('OpenCV supports only fixed face/eye taxonomy and no text prompt')
+    if backend == 'opencv-haar' and (prompt or any(x not in ('face/region', 'face/eye-region', SMILE_TAXONOMY) for x in request['taxonomy'])):
+        raise ValueError('OpenCV supports only fixed face/eye/mouth taxonomy and no text prompt')
     # Applying this exact analysis changes the manifest revision. Repeating the
     # high-level analyze command must still reuse that accepted result instead
     # of spending another detector/provider call on its own output revision.
@@ -657,7 +667,7 @@ def run(root, identifier):
         return status(root, identifier)
     if state['status'] != 'ready':
         return info
-    if _model() != request['model']:
+    if _model_for_taxonomy(request['taxonomy']) != request['model']:
         raise ValueError('local model changed after request')
     if state['attempts'] >= 3:
         raise ValueError('analysis retry quota exhausted')
@@ -764,21 +774,23 @@ def retry(root, identifier):
 
 
 def _worker(root, identifier):
-    import cv2
-    import numpy as np
-    from PIL import Image
     root = Path(root)
     job = _job(root, identifier)
     request = _record_json(job / 'request.json')
     _source(root, request)
-    model, captured = _capture_model()
+    wants_smile = SMILE_TAXONOMY in request['taxonomy']
+    model, captured = _capture_model(wants_smile)
     if model != request['model']:
         raise ValueError('local cascade identity changed')
+    # Reject stale prepared jobs before loading the optional inference stack.
+    import cv2
+    import numpy as np
     started = time.monotonic()
     cv2.setNumThreads(1)
     rgb = np.asarray(_source_image(root, request))
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     face, eyes = [_classifier_from_xml(cv2, captured[name], name) for name in MODEL_FILES]
+    smile = _classifier_from_xml(cv2, captured[SMILE_MODEL_FILE], SMILE_MODEL_FILE) if wants_smile else None
     parts = []
     def add(identifier, name, category, box, parent=None):
         x,y,w,h = map(int, box)
@@ -796,11 +808,18 @@ def _worker(root, identifier):
         if 'face/eye-region' in request['taxonomy']:
             for j, (ex,ey,ew,eh) in enumerate(eye_boxes[:2]):
                 add(f'eye-region-{i+1}-{j+1}', f'Eye region {i+1}.{j+1}', 'face/eye-region', (x+ex,y+ey,ew,eh), ident if 'face/region' in request['taxonomy'] else None)
+        if wants_smile:
+            # Smile cascade coordinates are face-local. Keep one deterministic
+            # candidate per face; a Haar rectangle is uncertain evidence only.
+            smile_boxes = sorted(smile.detectMultiScale(gray[y:y+h,x:x+w], scaleFactor=params['scale_factor'], minNeighbors=params['min_neighbors'], minSize=(12,6)), key=lambda r: tuple(map(int,r)))
+            if smile_boxes:
+                sx,sy,sw,sh = map(int, smile_boxes[0])
+                add(f'mouth-region-{i+1}', f'Mouth region {i+1}', SMILE_TAXONOMY, (x+sx,y+sy,sw,sh), ident if 'face/region' in request['taxonomy'] else None)
     response = {'schema_version': 1, 'kind': 'decomposition-analysis-response',
         'request_sha256': identifier, 'source_sha256': request['source']['sha256'],
         'status': 'proposed' if parts else 'unsupported', 'model': model,
         'annotation': {'schema_version': 1, 'source_sha256': request['source']['sha256'],
-            'author': 'Local OpenCV Haar detector', 'note': 'Actual local inference; coarse human face/eye regions only, not general character segmentation.', 'components': parts},
+            'author': 'Local OpenCV Haar detector', 'note': 'Actual local inference; coarse human face/eye/mouth regions only, not general character segmentation.', 'components': parts},
         'evidence': {'execution': 'local', 'call_id': None,
             'unavailable_reason': 'Local cascade inference does not issue provider call IDs.',
             'elapsed_seconds': time.monotonic()-started, 'cost': 0,

@@ -166,7 +166,6 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for gate, filename in (
             ('schema-math', 'test_rig_robotics_mjcf_sdf.py'),
-            ('schema-math', 'test_rig_robotics_sim_bridge_acceptance.py'),
             ('skinning', 'test_rig_jpeg_work.py'),
             ('schema-math', 'test_rig_camera3d_vr360_acceptance.py'),
             ('animation-ik', 'test_rig_nla_evaluator.py'),
@@ -197,6 +196,24 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             self.assertIn('ValidationTests', checks)
             self.assertNotIn('DensityTests', checks)
             self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
+
+    def test_robotics_and_volumetrics_acceptance_run_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            delivery_2d = regression_modules('2d')
+            delivery_all = regression_modules('all')
+            for filename in ('test_rig_robotics_sim_bridge_acceptance.py',
+                             'test_rig_vfx_volumetrics_acceptance.py'):
+                with self.subTest(filename=filename):
+                    self.assertTrue((ROOT / 'tests' / filename).is_file())
+                    self.assertNotIn(filename, delivery_2d)
+                    self.assertIn(filename, delivery_all)
+                    matches = [name for name, files in GROUPS.items() for file in files if file == filename]
+                    self.assertEqual(matches, ['schema-math'])
 
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
