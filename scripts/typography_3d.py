@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from typography_caps import (MAX_POINTS, triangulate_rings, _containers, _edges,
-                             _signed_area2, _validate_rings)
+                             _signed_area2, _usable_cap_triangle, _validate_rings)
 from typography_contracts import BEVEL_PROFILES, LIMITS, bevel_steps
 
 # Room for 256 points on both ends of a 32-step bevel, including hole bridges.
@@ -135,6 +135,17 @@ def _quad(a, b, c, d, sign):
     return (a, c, b), (a, d, c)
 
 
+def _ledge(positions, corners, sign):
+    """Choose an outward split in XY before reversing the back rim."""
+    # Clamping a miter can make the ledge concave even with two valid rings.
+    # Rotating the corners once selects the other diagonal.
+    for a, b, c, d in (corners, corners[1:] + corners[:1]):
+        if (_usable_cap_triangle(positions[a], positions[b], positions[c], 0)
+                and _usable_cap_triangle(positions[a], positions[c], positions[d], 0)):
+            return _quad(a, b, c, d, sign)
+    raise ValueError('Bevel ledge folds or collapses.')
+
+
 def _beveled_mesh(planar, boundaries, cap_count, depth_m, preset):
     count = len(planar)
     samples = _bevel_samples(preset, depth_m, count, cap_count)
@@ -165,8 +176,13 @@ def _beveled_mesh(planar, boundaries, cap_count, depth_m, preset):
         for k in range(len(levels) - 1):
             a = base + k * count
             b = a + count
+            horizontal = samples[k][1] == samples[k + 1][1]
             for i, j in edges:
-                faces.extend(_quad(a + i, a + j, b + j, b + i, sign))
+                corners = (a + i, a + j, b + j, b + i)
+                if horizontal:
+                    faces.extend(_ledge(positions, corners, sign))
+                    continue
+                faces.extend(_quad(*corners, sign))
                 if preset['bevel_profile'] == 'fillet':
                     ai, aj = _fillet_edge(levels[k], levels[0], levels[-1], i, j,
                                           samples[k], depth, sign)

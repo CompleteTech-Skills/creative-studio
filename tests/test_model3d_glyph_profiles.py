@@ -13,6 +13,7 @@ from typography_contracts import bevel_steps, LIMITS
 
 OUTER = [(0, 0), (.02, 0), (.02, .03), (0, .03)]
 COUNTER = [(.006, .006), (.014, .006), (.014, .024), (.006, .024)]
+ACUTE = [(0, 0), (.004, 0), (.006, .003)]
 DEPTH = .008
 BEVEL = .001
 
@@ -40,6 +41,10 @@ class GlyphProfileTests(unittest.TestCase):
             ac = [y - x for x, y in zip(a, c)]
             cross = (ab[1]*ac[2] - ab[2]*ac[1], ab[2]*ac[0] - ab[0]*ac[2],
                      ab[0]*ac[1] - ab[1]*ac[0])
+            # Horizontal ledges and caps must point away from the midplane,
+            # independently of the normals computed from the same winding.
+            if a[2] == b[2] == c[2]:
+                self.assertGreater(cross[2] * (a[2] - DEPTH / 2), 0)
             volume += math.sumprod(a, cross) / 6
             self.assertEqual(len(corners), 3)
             for vector in (normal, *corners):
@@ -109,6 +114,26 @@ class GlyphProfileTests(unittest.TestCase):
         for normal, corners in zip(mesh['normals'], mesh['corner_normals']):
             self.assertEqual(list(corners), [normal] * 3)
             self.assertEqual(sum(abs(v) > 1e-12 for v in normal), 1)
+
+    def test_concave_step_ledge_uses_the_other_diagonal_on_both_rims(self):
+        for segments in (1, 4):
+            with self.subTest(segments=segments):
+                mesh = extrude_rings([ACUTE], DEPTH, preset('step', segments))
+                self.assert_solid(mesh)
+
+    def test_step_ledge_retries_a_zero_area_split(self):
+        # The first corner and both ends of the first inset edge are collinear.
+        triangle = [(0, 0), (.006, 0), (0, .006)]
+        inset = [(.001, .001), (.002, .002), (.001, .003)]
+        with patch('typography_3d._offset_ring', return_value=inset):
+            mesh = extrude_rings([triangle], DEPTH, preset('step', 1))
+        self.assert_solid(mesh)
+
+    def test_step_rejects_a_fold_when_neither_diagonal_works(self):
+        # At seven eighths of the inset the first edge has already turned
+        # past the clamped corner's direction of travel.
+        with self.assertRaisesRegex(ValueError, 'ledge'):
+            extrude_rings([ACUTE], DEPTH, preset('step', 8))
 
     def test_zero_depth_and_repeated_samples_do_not_duplicate_faces(self):
         straight = extrude_rings([OUTER], DEPTH)
