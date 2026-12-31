@@ -28,6 +28,7 @@ from extract_strip_frames import atomic_json
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 4_000_000
 MAX_JOBS = 64
+DETECTOR_BACKGROUND = (128, 128, 128)
 MODEL_FILES = ('haarcascade_frontalface_default.xml', 'haarcascade_eye.xml')
 SMILE_MODEL_FILE = 'haarcascade_smile.xml'
 SMILE_TAXONOMY = 'face/mouth-region'
@@ -773,6 +774,24 @@ def retry(root, identifier):
     return status(root, identifier)
 
 
+def _visible_detections(candidates, remaining_alpha):
+    """Keep rectangles with source pixels left under default annotation ordering."""
+    # Later proposals are in front. An eye can own all the visible pixels
+    # inside its face, even when the face rectangle is much larger.
+    parts = []
+    for bounds, part in reversed(candidates):
+        if remaining_alpha.crop(bounds).getbbox() is None:
+            continue
+        parts.append(part)
+        remaining_alpha.paste(0, bounds)
+    kept = {part['id'] for part in parts}
+    for part in parts:
+        if part['parent_id'] not in kept:
+            part['parent_id'] = None
+    parts.reverse()
+    return parts
+
+
 def _worker(root, identifier):
     root = Path(root)
     job = _job(root, identifier)
@@ -785,19 +804,24 @@ def _worker(root, identifier):
     # Reject stale prepared jobs before loading the optional inference stack.
     import cv2
     import numpy as np
+    from PIL import Image
     started = time.monotonic()
     cv2.setNumThreads(1)
-    rgb = np.asarray(_source_image(root, request))
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    source = _source_image(root, request, mode='RGBA')
+    alpha = source.getchannel('A')
+    rgb = Image.new('RGB', source.size, DETECTOR_BACKGROUND)
+    rgb.paste(source, mask=alpha)
+    gray = cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2GRAY)
     face, eyes = [_classifier_from_xml(cv2, captured[name], name) for name in MODEL_FILES]
     smile = _classifier_from_xml(cv2, captured[SMILE_MODEL_FILE], SMILE_MODEL_FILE) if wants_smile else None
-    parts = []
+    candidates = []
     def add(identifier, name, category, box, parent=None):
         x,y,w,h = map(int, box)
-        parts.append({'id': identifier, 'name': name, 'category': category, 'parent_id': parent,
+        part = {'id': identifier, 'name': name, 'category': category, 'parent_id': parent,
             'mask': {'polygons': [[[x,y],[x+w-1,y],[x+w-1,y+h-1],[x,y+h-1]]]},
             'confidence': 0.5, 'notes': ['Uncalibrated detector confidence is unknown; 0.5 is a conservative proposal placeholder, not a probability.',
-            'Coarse detector rectangle includes background/other features; requires mask correction and semantic review.']})
+            'Coarse detector rectangle includes background/other features; requires mask correction and semantic review.']}
+        candidates.append(((x, y, x+w, y+h), part))
     params = request['parameters']
     boxes = sorted(face.detectMultiScale(gray, scaleFactor=params['scale_factor'], minNeighbors=params['min_neighbors'], minSize=(24,24)), key=lambda r: tuple(map(int,r)))
     for i, (x,y,w,h) in enumerate(boxes[:32]):
@@ -815,6 +839,7 @@ def _worker(root, identifier):
             if smile_boxes:
                 sx,sy,sw,sh = map(int, smile_boxes[0])
                 add(f'mouth-region-{i+1}', f'Mouth region {i+1}', SMILE_TAXONOMY, (x+sx,y+sy,sw,sh), ident if 'face/region' in request['taxonomy'] else None)
+    parts = _visible_detections(candidates, alpha)
     response = {'schema_version': 1, 'kind': 'decomposition-analysis-response',
         'request_sha256': identifier, 'source_sha256': request['source']['sha256'],
         'status': 'proposed' if parts else 'unsupported', 'model': model,
@@ -823,8 +848,9 @@ def _worker(root, identifier):
         'evidence': {'execution': 'local', 'call_id': None,
             'unavailable_reason': 'Local cascade inference does not issue provider call IDs.',
             'elapsed_seconds': time.monotonic()-started, 'cost': 0,
-            'note': 'Executed fixed installed cascades on original source RGB; detector rectangles are proposals.'},
-        'errors': [] if parts else ['No supported frontal human face detected. Manual decomposition remains available.']}
+            'note': f'Local cascades used source RGBA composited over neutral gray RGB {DETECTOR_BACKGROUND} '
+                    'for detection only. Rectangles are proposals.'},
+        'errors': [] if parts else ['No requested region with visible source pixels detected. Manual decomposition remains available.']}
     _validated_response(root, identifier, response)
     atomic_json(job / 'worker-response.json', response)
 
