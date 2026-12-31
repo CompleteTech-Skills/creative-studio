@@ -8,8 +8,10 @@ The output is a list of dictionaries containing level, major and X/Y/Z points;
 closed paths repeat their first point. SVG projects +X right and +Z down.
 """
 from fractions import Fraction
+import json
 from itertools import groupby
 import math
+import struct
 import sys
 from xml.etree import ElementTree as ET
 
@@ -215,3 +217,104 @@ def render_svg(terrain, contours):
             ET.SubElement(group, 'path', d=' '.join(commands),
                           **{'data-elevation': str(contour['level'])})
     return ET.tostring(root, encoding='unicode')
+
+
+def _overlay_records(contours):
+    """Validate extracted contour polylines for stable interchange exports."""
+    if not isinstance(contours, (list, tuple)):
+        raise ValueError('Contours must be a sequence')
+    def finite_number(value):
+        if type(value) not in (int, float):
+            return False
+        try:
+            return math.isfinite(value)
+        except OverflowError:
+            return False
+
+    records = []
+    segments = 0
+    for contour in contours:
+        if not isinstance(contour, dict) or set(contour) != {'level', 'major', 'points'}:
+            raise ValueError('Invalid contour record')
+        level = contour['level']
+        if not finite_number(level):
+            raise ValueError('Contour levels must be finite numbers')
+        if type(contour['major']) is not bool:
+            raise ValueError('Contour classification must be boolean')
+        points = contour['points']
+        if not isinstance(points, (list, tuple)) or len(points) < 2:
+            raise ValueError('Contour paths need at least two points')
+        normalized = []
+        for point in points:
+            if (not isinstance(point, (list, tuple)) or len(point) != 3 or
+                    any(not finite_number(value)
+                        for value in point)):
+                raise ValueError('Contour points must be finite X/Y/Z numbers')
+            x, y, z = point
+            if y != level:
+                raise ValueError('Contour point elevation must match its level')
+            normalized.append([x, y, z])
+        segments += len(normalized) - 1
+        if segments > MAX_SEGMENTS:
+            raise ValueError('Contour segment budget exceeded')
+        records.append({'level': level, 'major': contour['major'], 'points': normalized})
+    return records
+
+
+def export_polyline_json(contours):
+    """Return deterministic compact JSON for extracted contour polylines."""
+    document = {'coordinate_system': 'world_x_elevation_y_world_z_m',
+                'contours': _overlay_records(contours),
+                'format': 'hatch-terrain-contours', 'version': 1}
+    try:
+        return json.dumps(document, allow_nan=False, ensure_ascii=True,
+                          separators=(',', ':'), sort_keys=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('Contour data cannot be represented as JSON') from exc
+
+
+def export_glb_lines(contours):
+    """Return a GLB with one independent glTF LINE_STRIP per contour path."""
+    records = _overlay_records(contours)
+    binary = bytearray()
+    accessors, views, primitives = [], [], []
+    for record in records:
+        positions = record['points']
+        flattened = [coordinate for point in positions for coordinate in point]
+        try:
+            packed = struct.pack('<' + 'f' * len(flattened), *flattened)
+            decoded = struct.unpack('<' + 'f' * len(flattened), packed)
+        except (OverflowError, struct.error) as exc:
+            raise ValueError('Contour coordinates are not representable as GLB float32') from exc
+        if not all(math.isfinite(value) for value in decoded):
+            raise ValueError('Contour coordinates are not representable as GLB float32')
+        packed_level = struct.unpack('<f', struct.pack('<f', record['level']))[0]
+        if any(decoded[index * 3 + 1] != packed_level
+               for index in range(len(positions))):
+            raise ValueError('Contour elevation is not representable consistently as GLB float32')
+        offset = len(binary)
+        binary.extend(packed)
+        view_index = len(views)
+        views.append({'buffer': 0, 'byteOffset': offset, 'byteLength': len(packed)})
+        xyz = [decoded[i:i+3] for i in range(0, len(decoded), 3)]
+        accessor_index = len(accessors)
+        accessors.append({'bufferView': view_index, 'componentType': 5126,
+                          'count': len(positions), 'type': 'VEC3',
+                          'min': [min(point[axis] for point in xyz) for axis in range(3)],
+                          'max': [max(point[axis] for point in xyz) for axis in range(3)]})
+        primitives.append({'attributes': {'POSITION': accessor_index}, 'mode': 3,
+                           'extras': {'level': record['level'], 'major': record['major']}})
+    document = {'asset': {'version': '2.0', 'generator': 'Creative Studio terrain contours'},
+                'scene': 0, 'scenes': [{'nodes': [0] if primitives else []}]}
+    if primitives:
+        document.update({'nodes': [{'mesh': 0}], 'meshes': [{'primitives': primitives}],
+                         'accessors': accessors, 'bufferViews': views,
+                         'buffers': [{'byteLength': len(binary)}]})
+    json_chunk = json.dumps(document, allow_nan=False, separators=(',', ':'),
+                            sort_keys=True).encode('utf-8')
+    json_chunk += b' ' * (-len(json_chunk) % 4)
+    binary.extend(b'\0' * (-len(binary) % 4))
+    chunks = struct.pack('<II', len(json_chunk), 0x4E4F534A) + json_chunk
+    if primitives:
+        chunks += struct.pack('<II', len(binary), 0x004E4942) + binary
+    return struct.pack('<4sII', b'glTF', 2, 12 + len(chunks)) + chunks

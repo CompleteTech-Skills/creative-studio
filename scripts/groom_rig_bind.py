@@ -2,6 +2,13 @@
 from __future__ import annotations
 
 import numpy as np
+from copy import deepcopy
+
+from rig_contracts import merge_limits
+from rig_math import bone_matrix, decompose
+from rig_models import Mesh, SkinWeights
+from rig_skeleton import evaluate_fk, validate_skeleton
+from rig_skinning import validate_skin
 
 
 def guide_skin_influences(guide, head_joint, chain_joints, vertex_locations):
@@ -58,3 +65,73 @@ def guide_skin_influences(guide, head_joint, chain_joints, vertex_locations):
     indices[:, 0], indices[:, 1] = lower, lower + 1
     weights[:, 0], weights[:, 1] = 1 - blend, blend
     return joints, indices, weights
+
+
+def bind_guide(skeleton, head_id, mesh, guide, vertex_locations, child_joint_ids, *, limits=None):
+    """Add an evenly spaced guide chain below ``head_id`` and bind one card.
+
+    Guide and mesh positions are in canonical world space. The caller owns the
+    explicit child IDs, which are rejected if any already exists in the rig.
+    The input skeleton is never modified.
+    """
+    limits = merge_limits(limits)
+    validate_skeleton(skeleton, limits)
+    if not isinstance(mesh, Mesh):
+        raise ValueError('mesh must be a native Mesh')
+    if not isinstance(head_id, str) or head_id not in {b['id'] for b in skeleton['bones']}:
+        raise ValueError('head ID must identify a bone in the skeleton')
+    if not isinstance(child_joint_ids, (list, tuple)) or not child_joint_ids:
+        raise ValueError('at least one child joint ID is required')
+    existing = {b['id'] for b in skeleton['bones']}
+    if any(not isinstance(j, str) or not j for j in child_joint_ids) or len(set(child_joint_ids)) != len(child_joint_ids):
+        raise ValueError('child joint IDs must be unique nonempty strings')
+    if existing.intersection(child_joint_ids):
+        raise ValueError('child joint ID already exists in the skeleton')
+    if len(skeleton['bones']) + len(child_joint_ids) > limits['bones']:
+        raise ValueError('bone budget exceeded')
+
+    points = np.asarray(guide, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 2 or not np.isfinite(points).all():
+        raise ValueError('guide must contain at least two finite 3D points')
+    delta = np.diff(points, axis=0)
+    lengths = np.linalg.norm(delta, axis=1)
+    cumulative = np.r_[0., np.cumsum(lengths)]
+    if not np.isfinite(cumulative).all() or np.any(lengths <= 0) or cumulative[-1] <= 0:
+        raise ValueError('guide segments must have positive finite lengths')
+    stations = np.linspace(0., cumulative[-1], len(child_joint_ids) + 1)[1:]
+    heads = []
+    for distance in stations:
+        i = min(int(np.searchsorted(cumulative, distance, side='right') - 1), len(lengths)-1)
+        heads.append(points[i] + delta[i] * ((distance-cumulative[i]) / lengths[i]))
+    heads = np.asarray(heads)
+    tails = np.vstack((heads[1:], points[-1]))
+    # Skeleton bones need distinct head/tail positions. The final child joint
+    # sits at the guide tip, so continue its display/deform axis by one station
+    # interval along the guide's terminal tangent.
+    interval = cumulative[-1] / len(child_joint_ids)
+    tails[-1] = points[-1] + delta[-1] / lengths[-1] * interval
+
+    result = deepcopy(skeleton)
+    worlds = evaluate_fk(result)
+    parent_id = head_id
+    additions = []
+    for name, head, tail in zip(child_joint_ids, heads, tails):
+        world_matrix = bone_matrix(head, tail)
+        parent_world = worlds[parent_id]
+        local = np.linalg.inv(parent_world) @ world_matrix
+        length = float(np.linalg.norm(tail-head))
+        bone = dict(schema_version=1, id=name, role='hair', parent=parent_id,
+                    rest=decompose(local), head=head.tolist(), tail=tail.tolist(), length=length,
+                    roll=0., deform=True, mirror=None,
+                    evidence=dict(source='procedural-fixture', reference='Explicit hair guide', confidence=1.))
+        additions.append(bone)
+        worlds[name] = world_matrix
+        parent_id = name
+    result['bones'].extend(additions)
+    validate_skeleton(result, limits)
+    joints, indices, weights = guide_skin_influences(guide, head_id, list(child_joint_ids), vertex_locations)
+    rest = evaluate_fk(result)
+    skin = SkinWeights(mesh.id, joints, indices, weights,
+                       np.asarray([np.linalg.inv(rest[j]) for j in joints]))
+    validate_skin(skin, mesh, result, limits)
+    return result, skin

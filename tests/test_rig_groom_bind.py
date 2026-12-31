@@ -6,14 +6,63 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from groom_rig_bind import guide_skin_influences
+from groom_rig_bind import bind_guide, guide_skin_influences
 from rig_models import Mesh, SkinWeights
 from rig_skeleton import evaluate_fk
 from rig_skinning import deform_mesh, validate_skin
 from test_rig_math import chain_skeleton
+from rig_math import axis_angle, transform_points
+from rig_skeleton import validate_skeleton
 
 
 class GroomBindTests(unittest.TestCase):
+    def test_bind_guide_builds_head_parented_arc_chain_and_native_skin(self):
+        source = chain_skeleton(1)
+        head = source['bones'][0]
+        head['rest']['translation'] = [4.0, -2.0, 1.5]
+        head['rest']['rotation'] = axis_angle([0, 0, 1], np.pi / 2).tolist()
+        head['head'] = [4.0, -2.0, 1.5]
+        head['tail'] = [4.0, -1.0, 1.5]
+        validate_skeleton(source)
+        head_world = evaluate_fk(source)['b0']
+
+        # Segment lengths are 1 and 3. Child joints must land at total-arc
+        # stations 2 and 4, including the bend, in world space.
+        local_guide = np.array([[0., 1., 0.], [0., 2., 0.], [3., 2., 0.]])
+        guide = transform_points(head_world, local_guide)
+        locations = [[0, 0], [0, 1], [1, 1/3], [1, 1]]
+        positions = np.array([guide[0], guide[1], guide[1] + (guide[2]-guide[1])/3, guide[2]])
+        mesh = Mesh('card', positions, np.array([[0, 1, 2], [1, 2, 3]]))
+        bound, skin = bind_guide(source, 'b0', mesh, guide, locations, ['g1', 'g2'])
+
+        self.assertEqual([b['id'] for b in source['bones']], ['b0'])
+        self.assertEqual([b['id'] for b in bound['bones']], ['b0', 'g1', 'g2'])
+        self.assertEqual([b['parent'] for b in bound['bones'][1:]], ['b0', 'g1'])
+        np.testing.assert_allclose(evaluate_fk(bound)['g1'][:3, 3], transform_points(head_world, [[1., 2., 0.]])[0])
+        np.testing.assert_allclose(evaluate_fk(bound)['g2'][:3, 3], guide[2])
+        self.assertEqual(skin.mesh, 'card')
+        self.assertEqual(skin.joints, ['b0', 'g1', 'g2'])
+        np.testing.assert_allclose(skin.weights.sum(axis=1), 1.)
+        rest = evaluate_fk(bound)
+        validate_skin(skin, mesh, bound)
+        np.testing.assert_allclose(deform_mesh(mesh, skin, rest), positions, atol=1e-8)
+        posed = {joint: matrix.copy() for joint, matrix in rest.items()}
+        posed['g2'][:3, 3] += [0., 0., 1.]
+        moved = deform_mesh(mesh, skin, posed)
+        self.assertGreater(np.linalg.norm(moved[-1] - positions[-1]), .1)
+
+    def test_bind_guide_rejects_degenerate_collision_and_bone_budget(self):
+        source = chain_skeleton(1)
+        guide = np.array([[0., 1., 0.], [1., 1., 0.]])
+        mesh = Mesh('card', guide.copy(), np.array([[0, 1, 1]]))
+        locations = [[0, 0], [0, 1]]
+        for bad_guide, ids, limits in (
+                (np.array([[0., 1., 0.], [0., 1., 0.]]), ['g1'], None),
+                (guide, ['b0'], None),
+                (guide, ['g1'], {'bones': 1})):
+            with self.subTest(ids=ids, limits=limits), self.assertRaises(ValueError):
+                bind_guide(source, 'b0', mesh, bad_guide, locations, ids, limits=limits)
+
     def test_bent_uneven_guide_rows_and_motion(self):
         guide = [[0, 0, 0], [0, 1, 0], [3, 1, 0]]
         # Coordinates are (segment index, fraction). Two vertices share each row.

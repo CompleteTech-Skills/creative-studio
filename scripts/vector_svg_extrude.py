@@ -3,8 +3,9 @@
 The supplied matrix is the complete shape-to-output SVG transform (including
 any ancestor transforms). Coordinates are transformed, scaled to meters and
 flipped to Y up; the back is at Z=0 and the front is at positive thickness.
-Only closed straight segments are supported. The cap triangulator bounds the
-input to 256 corners and rejects crossing, touching or degenerate contours.
+Curves require an explicit output-meter tolerance and are flattened under the
+same 256-corner cap as straight contours. The cap triangulator rejects
+crossing, touching or degenerate contours.
 """
 import math
 from fractions import Fraction
@@ -13,7 +14,7 @@ import numpy as np
 
 from rig_models import Geometry, Mesh
 from typography_caps import MAX_POINTS, _containers, _validate_rings, triangulate_rings
-from vector_svg import Shape, _apply
+from vector_svg import Shape, _apply, flatten
 
 
 def _source_topology(exact_rings):
@@ -56,22 +57,33 @@ def _source_topology(exact_rings):
     return signs, _containers(exact_rings)
 
 
-def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
+def extrude_shape(shape, matrix, meters_per_unit, thickness_m, *, curve_tolerance_m=None,
+                  unsupported_features=()):
     """Return indexed Geometry for one filled Shape, or raise ValueError.
 
     The transform is supplied explicitly so callers can compose ancestor and
     shape matrices exactly once. Fill opacity and color do not affect geometry.
+    Curves require ``curve_tolerance_m``, the maximum flattening error in
+    output meters; omitting it retains the straight-only contract. Pass the
+    reader's ``SvgDocument.unsupported`` entries so clipped paths are rejected.
     """
     if not isinstance(shape, Shape) or shape.fill is None:
         raise ValueError('Expected one filled SVG Shape.')
     if shape.fill_rule not in ('evenodd', 'nonzero'):
         raise ValueError('Unsupported SVG fill rule.')
+    if any(getattr(feature, 'feature', feature) == 'clip-path'
+           for feature in unsupported_features):
+        raise ValueError('Clipped SVG geometry cannot be extruded.')
     for value in (meters_per_unit, thickness_m):
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise ValueError('Scale and thickness must be finite and positive.')
     if (not isinstance(matrix, (tuple, list)) or len(matrix) != 6 or
             any(type(v) not in (int, float) or not math.isfinite(v) for v in matrix)):
         raise ValueError('Transform must contain six finite numbers.')
+    if curve_tolerance_m is not None and (
+            type(curve_tolerance_m) not in (int, float) or
+            not math.isfinite(curve_tolerance_m) or curve_tolerance_m <= 0):
+        raise ValueError('Curve tolerance must be finite and positive.')
     exact_matrix = tuple(map(Fraction, matrix))
     scale = Fraction(meters_per_unit)
     a, b, c, d = exact_matrix[:4]
@@ -85,14 +97,31 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
     for subpath in shape.subpaths:
         if not subpath.closed:
             raise ValueError('Open SVG subpath cannot be extruded.')
-        count += len(subpath.segments) + 1
+        curved = any(len(segment) != 1 for segment in subpath.segments)
+        if curved and curve_tolerance_m is None:
+            raise ValueError('Curved SVG segments are unsupported without curve_tolerance_m.')
+        if any(len(segment) not in (1, 3) for segment in subpath.segments):
+            raise ValueError('Unsupported SVG segment.')
+        if curved:
+            # flatten() measures its fixed 0.1-unit tolerance after this linear
+            # transform. Scale it so that 0.1 output units equal the requested
+            # maximum error in meters; translation has no bearing on precision.
+            try:
+                factor = float(meters_per_unit) * .1 / float(curve_tolerance_m)
+            except OverflowError as exc:
+                raise ValueError('Curve tolerance is outside the supported range.') from exc
+            if not math.isfinite(factor):
+                raise ValueError('Curve tolerance is outside the supported range.')
+            precision_matrix = tuple(float(v) * factor for v in exact_matrix[:4]) + (0., 0.)
+            if not all(math.isfinite(v) for v in precision_matrix):
+                raise ValueError('Curve tolerance is outside the supported range.')
+            points, _corners = flatten(subpath, precision_matrix)
+        else:
+            points = [subpath.start]
+            points.extend(segment[0] for segment in subpath.segments)
+        count += len(points)
         if count > MAX_POINTS + len(source_rings) + 1:
-            raise ValueError('Too many outline points.')
-        points = [subpath.start]
-        for segment in subpath.segments:
-            if len(segment) != 1:
-                raise ValueError('Curved SVG segments are unsupported.')
-            points.append(segment[0])
+            raise ValueError('Curve subdivision exceeds the outline point budget.')
         if len(points) > 1 and points[-1] == points[0]:
             points.pop()
         if sum(map(len, source_rings)) + len(points) > MAX_POINTS:

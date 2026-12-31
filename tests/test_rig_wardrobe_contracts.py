@@ -83,6 +83,7 @@ class WardrobeContractTests(unittest.TestCase):
             Path(__file__).name,
             "test_rig_wardrobe_loadout.py",
             "test_rig_vfx_volume_fields.py",
+            "test_rig_vfx_volumetrics_acceptance.py",
             "test_rig_vrm_humanoid.py",
             "test_rig_audio_spatial_3d.py",
             "test_rig_scene3d_track_conversion.py",
@@ -93,7 +94,8 @@ class WardrobeContractTests(unittest.TestCase):
             "test_rig_camera3d_lens_forward_oracle.py",
         ):
             with self.subTest(filename=filename):
-                self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
+                gates = [gate for gate, files in GROUPS.items() for name in files if name == filename]
+                self.assertEqual(gates, ["schema-math"])
 
     def test_valid_records(self):
         for value in (ITEM, LOADOUT):

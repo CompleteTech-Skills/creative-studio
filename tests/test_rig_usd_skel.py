@@ -5,8 +5,9 @@ import numpy as np
 
 from rig_errors import RigError
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights
-from rig_skeleton import evaluate_fk, skeleton_from_heads
-from usd_skel import convert_rig
+from rig_skeleton import evaluate_fk, neutral_pose, skeleton_from_heads
+from rig_animation import clip_from_poses, evaluate_animation
+from usd_skel import convert_clip, convert_rig
 
 
 def fixture():
@@ -29,6 +30,74 @@ def fixture():
 
 
 class UsdSkelTests(unittest.TestCase):
+    @staticmethod
+    def animated_fixture():
+        rig = fixture()
+        rig.manifest['id'] = 'usd-fixture'
+        poses = []
+        for angle in (0., .8, 1.25):
+            pose = neutral_pose(rig.skeleton)
+            # Absolute local quaternion overrides exercise the native evaluator
+            # on the nonidentity rest transforms in this parented chain.
+            pose['bones']['parent'] = {'rotation': [0., 0., np.sin(angle / 2), np.cos(angle / 2)]}
+            pose['bones']['child'] = {'rotation': [np.sin(angle / 4), 0., 0., np.cos(angle / 4)]}
+            poses.append(pose)
+        clip = clip_from_poses(rig, 'turn', [0., .375, 1.125], poses)
+        # Make the child track sparse: native evaluation must fill its endpoint
+        # and retain the rest translation and scale channels.
+        child = next(track for track in clip['tracks'] if track['target'] == 'child')
+        child['times'] = [0., 1.125]
+        child['values'] = [child['values'][0], child['values'][-1]]
+        return rig, clip
+
+    def test_clip_samples_match_native_fk_at_fractional_times(self):
+        rig, clip = self.animated_fixture()
+        before = convert_rig(rig)
+        result = convert_clip(rig, clip, [0, 4.5, 27], time_codes_per_second=24)
+        # Authored keys and terminal boundary are included; 4.5 stage codes
+        # remain distinct from their .1875 second evaluator time.
+        np.testing.assert_allclose(result['time_codes'], [0, 4.5, 9, 27])
+        np.testing.assert_allclose(result['times_seconds'], [0, .1875, .375, 1.125])
+        self.assertEqual(result['translations'].shape, (4, 2, 3))
+        self.assertEqual(result['rotations'].shape, (4, 2, 4))
+        self.assertEqual(result['scales'].shape, (4, 2, 3))
+        self.assertTrue(np.all(result['rotations'][..., 0] >= 0))
+        for sample, seconds in enumerate(result['times_seconds']):
+            pose = evaluate_animation(rig, clip, float(seconds))['pose']
+            native = evaluate_fk(rig.skeleton, pose)
+            # Compare complete world transforms reconstructed from returned
+            # local TRS arrays using the same row-vector convention as convert_rig.
+            from rig_math import transform_matrix
+            world = []
+            for joint, name in enumerate(('parent', 'child')):
+                trs = dict(translation=result['translations'][sample, joint].tolist(),
+                           rotation=np.roll(result['rotations'][sample, joint], -1).tolist(),
+                           scale=result['scales'][sample, joint].tolist())
+                matrix = transform_matrix(trs).T
+                world.append(matrix if joint == 0 else matrix @ world[0])
+                np.testing.assert_allclose(world[-1], native[name].T, atol=1e-9)
+        after = convert_rig(rig)
+        for key in ('joints', 'rest_transforms', 'bind_transforms'):
+            np.testing.assert_equal(after[key], before[key])
+        for mesh in before['skins']:
+            np.testing.assert_equal(after['skins'][mesh]['joint_indices'], before['skins'][mesh]['joint_indices'])
+            np.testing.assert_equal(after['skins'][mesh]['joint_weights'], before['skins'][mesh]['joint_weights'])
+
+    def test_clip_rejects_malformed_and_over_budget_samples(self):
+        rig, clip = self.animated_fixture()
+        malformed = deepcopy(clip)
+        malformed['tracks'][0]['times'] = [0., 0.]
+        with self.assertRaises((RigError, ValueError)):
+            convert_clip(rig, malformed, [0, 1], time_codes_per_second=24)
+        with self.assertRaises((RigError, ValueError)):
+            convert_clip(rig, clip, list(range(100)), time_codes_per_second=24, max_samples=10)
+
+    def test_clip_reports_interpolation_semantics_loss(self):
+        rig, clip = self.animated_fixture()
+        next(track for track in clip['tracks'] if track['path'] != 'weights')['interpolation'] = 'STEP'
+        result = convert_clip(rig, clip, [0, 27], time_codes_per_second=24)
+        self.assertTrue(any('STEP' in loss for loss in result['losses']))
+
     def test_reconstruct_centers_and_vertices_with_reordered_palettes(self):
         rig = fixture()
         result = convert_rig(rig)
