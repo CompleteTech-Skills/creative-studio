@@ -152,6 +152,41 @@ class PreparedWorkspaceRecoveryTests(unittest.TestCase):
         workspace.close()
         self.assertEqual(list(self.parent.iterdir()), [])
 
+    def test_failed_reservation_preserves_an_existing_marker(self):
+        marker = self.parent / (self.prefix + 'collision.hatch-lock')
+        marker.write_text('keep')
+        with patch.object(recovery.secrets, 'token_hex', return_value='collision'):
+            with self.assertRaises(FileExistsError):
+                recovery.reserve(self.parent, prefix=self.prefix)
+        self.assertEqual(list(self.parent.iterdir()), [marker])
+        self.assertEqual(marker.read_text(), 'keep')
+
+    def test_failed_reservation_preserves_a_replaced_marker(self):
+        def replace_before_failure(fd):
+            marker, = self.parent.glob('*.hatch-lock')
+            marker.unlink()
+            marker.write_text('keep')
+            raise OSError('sync failed')
+
+        with patch.object(os, 'fsync', replace_before_failure):
+            with self.assertRaisesRegex(OSError, 'sync failed'):
+                recovery.reserve(self.parent, prefix=self.prefix)
+        replacement, = self.parent.iterdir()
+        self.assertEqual(replacement.read_text(), 'keep')
+
+    def test_failed_reservation_preserves_a_replaced_directory(self):
+        def replace_before_failure(fd):
+            workspace, = (path for path in self.parent.iterdir() if path.is_dir())
+            workspace.rename(self.parent / 'displaced')
+            workspace.mkdir()
+            raise OSError('sync failed')
+
+        with patch.object(os, 'fsync', replace_before_failure):
+            with self.assertRaisesRegex(OSError, 'sync failed'):
+                recovery.reserve(self.parent, prefix=self.prefix)
+        replacement, = self.parent.glob(self.prefix + '*')
+        self.assertTrue(replacement.is_dir())
+
     def test_missing_marker_and_symlink_entries_are_untouched(self):
         missing = self.parent / (self.prefix + 'missing-marker')
         missing.mkdir()
@@ -260,6 +295,32 @@ class PreparedWorkspaceRecoveryTests(unittest.TestCase):
             finally:
                 backend.cleanup(prepared)
             self.assertFalse(prepared.root.exists())
+
+    def test_collector_cannot_lock_marker_before_its_owner(self):
+        marker = recovery._marker
+        reclaim = recovery._reclaim
+
+        def reserve_during_scan(pfd, prefix, fcntl):
+            # The first reservation holds the parent lock. Resume its scan
+            # just after the second creates its marker, before it can flock.
+            def interleave(parent_fd, name, create=False):
+                fd = marker(parent_fd, name, create)
+                if create:
+                    reclaim(pfd, prefix, fcntl)
+                else:
+                    # Keep any probe lock alive until the owner tries to lock.
+                    self.addCleanup(os.close, os.dup(fd))
+                return fd
+
+            with patch.object(recovery, '_marker', interleave):
+                with recovery.reserve(self.parent, prefix=prefix) as owner:
+                    self.assertTrue(owner.path.is_dir())
+
+        with patch.object(recovery, '_reclaim', side_effect=reserve_during_scan) as scan:
+            with recovery.reserve(self.parent, prefix=self.prefix) as collector:
+                self.assertTrue(collector.path.is_dir())
+            scan.assert_called_once()
+        self.assertEqual(list(self.parent.iterdir()), [])
 
     def test_concurrent_reservations_and_collectors_complete(self):
         barrier = threading.Barrier(4)

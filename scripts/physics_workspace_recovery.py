@@ -30,6 +30,12 @@ def _marker(pfd, name, create=False):
     except BaseException:
         os.close(fd); raise
 
+def _unlink_marker(pfd, name, expected):
+    try:
+        current = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        if _same(current, expected): os.unlink(name, dir_fd=pfd)
+    except OSError: pass
+
 def _remove_tree(pfd, name, expected):
     try:
         named = os.stat(name, dir_fd=pfd, follow_symlinks=False)
@@ -63,9 +69,12 @@ def _reclaim(pfd, prefix, fcntl):
             fd = _marker(pfd, marker_name)
         except OSError: continue
         try:
+            # reserve() writes only after locking. An empty marker may still
+            # be between exclusive creation and the owner's first flock.
+            marker_info = os.fstat(fd)
+            if marker_info.st_size == 0: continue
             try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError: continue
-            marker_info = os.fstat(fd)
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 record = json.loads(os.read(fd, 512).decode('ascii'))
@@ -82,10 +91,7 @@ def _reclaim(pfd, prefix, fcntl):
             except OSError:
                 continue
             if removed:
-                try:
-                    current = os.stat(marker_name, dir_fd=pfd, follow_symlinks=False)
-                    if _same(current, marker_info): os.unlink(marker_name, dir_fd=pfd)
-                except OSError: pass
+                _unlink_marker(pfd, marker_name, marker_info)
         finally: os.close(fd)
 
 class PreparedWorkspace:
@@ -109,10 +115,7 @@ class PreparedWorkspace:
                 except OSError:
                     pass
             if not original_remains:
-                try:
-                    marker = os.stat(marker_name, dir_fd=self._pfd, follow_symlinks=False)
-                    if _same(marker, self._marker): os.unlink(marker_name, dir_fd=self._pfd)
-                except OSError: pass
+                _unlink_marker(self._pfd, marker_name, self._marker)
         finally:
             os.close(self._fd); os.close(self._pfd)
     def __enter__(self): return self
@@ -133,7 +136,9 @@ def reserve(parent=None, prefix='hatch-physics-prepared-'):
         raise OSError('Advisory workspace locks are unavailable.') from exc
     if not prefix or '/' in prefix or '\\' in prefix: raise ValueError('Invalid workspace prefix.')
     parent = Path(parent or tempfile.gettempdir()).resolve()
-    pfd = _parent(parent); collector = fd = None; name = prefix + secrets.token_hex(12); made = False
+    name = prefix + secrets.token_hex(12)
+    pfd = _parent(parent)
+    collector = fd = directory = None
     try:
         try:
             collector = _collector(pfd)
@@ -144,7 +149,7 @@ def reserve(parent=None, prefix='hatch-physics-prepared-'):
                 collector = None
         if collector is not None:
             _reclaim(pfd, prefix, fcntl)
-        os.mkdir(name, 0o700, dir_fd=pfd); made = True
+        os.mkdir(name, 0o700, dir_fd=pfd)
         directory = os.stat(name, dir_fd=pfd, follow_symlinks=False)
         marker_name = name + _SUFFIX
         fd = _marker(pfd, marker_name, True)
@@ -155,10 +160,17 @@ def reserve(parent=None, prefix='hatch-physics-prepared-'):
         os.write(fd, json.dumps(data, sort_keys=True).encode('ascii')); os.fsync(fd); os.fsync(pfd)
         return PreparedWorkspace(parent, pfd, fd, name, directory, marker)
     except BaseException:
-        if fd is not None: os.close(fd)
-        if made:
-            try: os.rmdir(name, dir_fd=pfd); os.unlink(name + _SUFFIX, dir_fd=pfd)
-            except OSError: pass
-        os.close(pfd); raise
+        try:
+            if directory is not None:
+                current = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                if _same(current, directory):
+                    os.rmdir(name, dir_fd=pfd)
+            if fd is not None:
+                _unlink_marker(pfd, marker_name, os.fstat(fd))
+        except OSError: pass
+        finally:
+            if fd is not None: os.close(fd)
+            os.close(pfd)
+        raise
     finally:
         if collector is not None: os.close(collector)
