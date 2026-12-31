@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import numpy as np
 from rig_errors import require
-from rig_ik import solve_ik
+from rig_ik import carried_pole, carried_pole_cutoff, solve_ik
 from rig_math import decompose, qinverse, qmatrix, qmul, transform_matrix
 from rig_skeleton import evaluate_fk
 
@@ -59,7 +59,10 @@ def solve_grasp(rig, pose, chain_id: str, socket_id: str, object_transform: dict
     grip = transform_matrix(object_transform) @ transform_matrix(grip_transform)
     desired_q = qmul(decompose(grip)['rotation'], qinverse(socket['transform']['rotation']))
     hand_target = grip[:3, 3]-qmatrix(desired_q) @ np.asarray(socket['transform']['translation'])
-    result = solve_ik(rig.skeleton, pose, chain, hand_target, orientation=desired_q,
+    result = solve_ik(rig.skeleton, pose, chain, hand_target,
+                      pole=carried_pole(rig.skeleton, pose, chain),
+                      pole_cutoff=carried_pole_cutoff(rig.skeleton, pose, chain),
+                      orientation=desired_q,
                       constraints=rig.manifest['controllers']['constraints'])
     actual = socket_world(rig, result.pose, socket_id)
     return dict(pose=result.pose, residual_m=float(np.linalg.norm(actual[:3, 3]-grip[:3, 3])),

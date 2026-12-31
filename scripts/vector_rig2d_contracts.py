@@ -10,11 +10,11 @@ from copy import deepcopy
 from functools import lru_cache
 import math
 from pathlib import PurePosixPath
-import unicodedata
 
 from animation3d_time import rate
 from rig_contracts import arr, obj, ref
-from rig_errors import RigError, finite_json, portable_name, require
+from rig_errors import RigError, finite_json, require
+from _vector2d_shared import EASING_MODES, check_files, check_structure, extension_schema, schema_records
 
 VERSION = '1.0.0'
 RIG, PROFILE, NINE_SLICE = KINDS = ('vector-puppet-rig', 'lottie-export-profile', 'nine-slice-ui-pack')
@@ -26,7 +26,6 @@ STROKE_WIDTH_MODES = ('transform', 'uniform', 'fixed')
 OMITTED_FEATURES = ('blend-mode', 'clip-path', 'dash-pattern', 'filter', 'gradient', 'group-opacity', 'image',
                     'marker', 'mask', 'paint-order', 'pattern', 'text', 'unsupported-feature')
 LAYER_MODES = ('per-bone', 'per-path')
-EASING_MODES = ('hold', 'linear', 'cubic-bezier')
 UNSUPPORTED_FEATURE_POLICIES = ('reject',)
 NINE_SLICE_SUFFIXES = {'svg': '.svg', 'png': '.png'}
 SIDES = ('left', 'top', 'right', 'bottom')
@@ -45,18 +44,10 @@ def _nullable(schema):
 
 @lru_cache(maxsize=1)
 def _definitions():
-    identifier = dict(type='string', pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}' + _END)
-    version = dict(type='string', maxLength=64,
-                   pattern=r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' + _END)
+    identifier, version, file = schema_records(LIMITS['file_bytes'])
     label = dict(type='string', minLength=1, maxLength=1024,
                  pattern=r'^[^\x00-\x1f\x7f\ud800-\udfff]+' + _END)
     # Relative and slash-separated. No component ends in a dot or space, which also excludes "." and "..".
-    character = r'[^/\\:<>"|?*\x00-\x1f\x7f\ud800-\udfff'
-    component = character + ']*' + character + r' .]'
-    path = dict(type='string', minLength=1, maxLength=1024,
-                pattern='^(?!~)' + component + '(?:/' + component + ')*' + _END)
-    file = obj(dict(path=path, sha256=dict(type='string', pattern='^[0-9a-f]{64}' + _END),
-                    bytes=dict(type='integer', minimum=1, maximum=LIMITS['file_bytes'])))
     number = dict(type='number', minimum=-LIMITS['coordinate'], maximum=LIMITS['coordinate'])
     positive = dict(type='number', exclusiveMinimum=0, maximum=LIMITS['coordinate'])
     fraction = dict(type='number', minimum=0, maximum=1)
@@ -67,7 +58,7 @@ def _definitions():
         fields = dict(schema_version=dict(type='integer', const=1), kind={'const': kind},
                       id=identifier, version=version, **fields)
         # The Model3D extension list: later work can attach payloads without a new version.
-        return obj(dict(fields, extensions=arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)),
+        return obj(dict(fields, extensions=extension_schema(identifier, ref('file'), arr)),
                    list(fields))
 
     vertex = obj(dict(point=point, handle_in=point, handle_out=point, mode={'enum': list(VERTEX_MODES)}))
@@ -255,16 +246,7 @@ def file_references(value):
 
 
 def _files(value):
-    files, aliases = {}, {}
-    for asset, item in file_references(value):
-        path = item['path']
-        try:
-            portable = portable_name(path, profile='scene3d') == unicodedata.normalize('NFC', path)
-        except RigError:
-            portable = False
-        _check(portable and aliases.setdefault(path.casefold(), path) == path, 'PATH',
-               'Paths must be portable, use Unicode NFC and not differ only by letter case.', asset)
-        _check(files.setdefault(path, item) == item, 'HASH_CONFLICT', 'Conflicting records for the same path.', asset)
+    check_files(file_references(value), _check)
 
 
 def _pointer(path):
@@ -272,29 +254,7 @@ def _pointer(path):
 
 
 def _structure(value, schema):
-    try:
-        from jsonschema import Draft202012Validator, validators
-    except ImportError as exc:
-        raise RigError('VECTOR_RIG2D_DEPENDENCY', 'Install jsonschema from requirements-delivery.txt or '
-                       'requirements-rig.txt for contract validation.', stage='vector-rig2d') from exc
-    # JSON Schema calls 8.0 an integer; exporters need the JSON spelling to be one too.
-    strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
-    try:
-        error = next(validators.extend(Draft202012Validator, type_checker=strict)(schema).iter_errors(value), None)
-    except ValueError as exc:
-        # Python refuses to print an integer of more than 4300 digits in the library's message.
-        raise RigError('VECTOR_RIG2D_SCHEMA', 'A number is far outside its allowed range.',
-                       stage='vector-rig2d') from exc
-    if error is None:
-        return
-    # Library messages repeat the rejected value or field name. Only a missing field's name comes from the schema.
-    message, expected = 'This value is not valid here.', {error.validator: error.validator_value}
-    if error.validator == 'required':
-        message, expected = error.message, None
-    elif error.validator == 'additionalProperties':
-        message, expected = 'This object has an unknown field.', list(error.schema['properties'])
-    raise RigError('VECTOR_RIG2D_SCHEMA', message, stage='vector-rig2d', expected=expected,
-                   asset=_pointer(error.absolute_path))
+    check_structure(value, schema, code='VECTOR_RIG2D_SCHEMA', stage='vector-rig2d', pointer=_pointer)
 
 
 def validate_contract(value):
