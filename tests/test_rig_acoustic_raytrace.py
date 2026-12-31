@@ -44,6 +44,16 @@ class AcousticRaytraceTests(unittest.TestCase):
                 self.assertEqual(len(path['arrival_direction']), 3)
                 self.assertAlmostEqual(sum(c * c for c in path['arrival_direction']), 1.0, places=12)
 
+    def test_arrival_points_from_listener_to_source_or_last_hit(self):
+        for source, listener in ((self.source, self.listener), (self.listener, self.source)):
+            paths = trace_paths(self.dimensions, source, listener, max_order=3)
+            for path in paths:
+                with self.subTest(listener=listener, walls=path['walls']):
+                    target = path['hits'][-1] if path['hits'] else source
+                    distance = math.dist(target, listener)
+                    for component, start, end in zip(path['arrival_direction'], listener, target):
+                        self.assertAlmostEqual(component, (end - start) / distance, places=12)
+
     def test_multibounce_hits_are_ordered_visible_and_inside_faces(self):
         paths = trace_paths(self.dimensions, self.source, self.listener, max_order=2)
         multi = [path for path in paths if path['order'] == 2]
@@ -71,19 +81,32 @@ class AcousticRaytraceTests(unittest.TestCase):
         self.assertTrue(all(0 <= path['order'] <= 3 for path in first))
         self.assertTrue(any(path['order'] == 3 for path in first))
 
-    def test_source_listener_exchange_preserves_path_lengths(self):
-        forward = trace_paths(self.dimensions, self.source, self.listener, max_order=3)
-        reverse = trace_paths(self.dimensions, self.listener, self.source, max_order=3)
-        # Reversing source and listener reverses the chronological wall order.
-        key = lambda path: (path['order'], tuple(path['walls']),
-                            round(path['length'], 10))
-        reverse_key = lambda path: (path['order'], tuple(reversed(path['walls'])),
-                                    round(path['length'], 10))
-        self.assertEqual(sorted(key(path) for path in forward),
-                         sorted(reverse_key(path) for path in reverse))
-        for a, b in zip(sorted(forward, key=key),
-                        sorted(reverse, key=reverse_key)):
-            self.assertAlmostEqual(a['time'], b['time'], places=12)
+    def test_source_listener_exchange_reverses_paths(self):
+        cases = (
+            (self.dimensions, self.source, self.listener, 5),
+            ((9.5, 9.5, 5), (9, 8.99999999, 2), (1, 1, 2), 2),
+        )
+        for dimensions, source, listener, order in cases:
+            with self.subTest(source=source, listener=listener):
+                forward = trace_paths(dimensions, source, listener, max_order=order)
+                reverse = trace_paths(dimensions, listener, source, max_order=order)
+                by_walls = {path['walls'][::-1]: path for path in reverse}
+                self.assertCountEqual([path['walls'] for path in forward], by_walls.keys())
+                for path in forward:
+                    other = by_walls[path['walls']]
+                    self.assertEqual(path['hits'], other['hits'][::-1])
+                    self.assertEqual(path['length'], other['length'])
+                    self.assertEqual(path['time'], other['time'])
+
+    def test_near_edge_hits_remain_distinct_but_exact_edge_hits_are_omitted(self):
+        dimensions = (9.5, 9.5, 5)
+        listener = (1, 1, 2)
+        near = trace_paths(dimensions, (9, 8.99999999, 2), listener, max_order=2)
+        self.assertIn(('y_min', 'x_min'), [path['walls'] for path in near])
+        for source, receiver in (((9, 9, 2), listener), (listener, (9, 9, 2))):
+            paths = trace_paths(dimensions, source, receiver, max_order=2)
+            for path in paths:
+                self.assertNotEqual(set(path['walls']), {'x_min', 'y_min'})
 
     def test_rejects_invalid_geometry_and_limits(self):
         invalid = (
@@ -92,6 +115,7 @@ class AcousticRaytraceTests(unittest.TestCase):
             (self.dimensions, (-0.1, 3, 1), self.listener),
             (self.dimensions, self.source, (7, 8, 4)),
             (self.dimensions, (2, float('nan'), 1), self.listener),
+            (self.dimensions, self.source, self.source),
         )
         for dimensions, source, listener in invalid:
             with self.subTest(dimensions=dimensions, source=source, listener=listener):

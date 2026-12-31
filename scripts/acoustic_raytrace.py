@@ -58,9 +58,9 @@ def _fold_coordinate(value, cell, extent):
     return (cell + 1) * extent - value
 
 
-def _path_for_sequence(dimensions, source, listener, sequence, sound_speed):
+def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, from_source):
     """Unfold a sequence and return it only when every hit is visible."""
-    image = source.copy()
+    image = end.copy()
     cells = [0, 0, 0]
     transitions = []
     for axis, side, label in sequence:
@@ -69,13 +69,11 @@ def _path_for_sequence(dimensions, source, listener, sequence, sound_speed):
         transitions.append((axis, side, label, plane))
         cells[axis] = _step_cell(cells[axis], side)
 
-    delta = image - listener
-    length = float(np.linalg.norm(delta))
+    delta = image - start
+    length = math.hypot(*delta)
     if not math.isfinite(length) or length <= 0:
         return None
 
-    # The candidate sequence is listener-to-source in the unfolded tiling.
-    # Folding the ray back to the room reverses it into physical path order.
     hits = []
     previous_t = 0.0
     current_cells = [0, 0, 0]
@@ -84,10 +82,10 @@ def _path_for_sequence(dimensions, source, listener, sequence, sound_speed):
         denominator = delta[axis]
         if abs(denominator) <= np.finfo(np.float64).tiny:
             return None
-        t = float((plane - listener[axis]) / denominator)
+        t = float((plane - start[axis]) / denominator)
         if not (previous_t + _GEOMETRY_TOLERANCE < t < 1.0 - _GEOMETRY_TOLERANCE):
             return None
-        point = listener + t * delta
+        point = start + t * delta
         # A simultaneous crossing of another room plane is an ambiguous corner
         # hit. Excluding it keeps the wall sequence deterministic.
         for other in range(3):
@@ -106,12 +104,19 @@ def _path_for_sequence(dimensions, source, listener, sequence, sound_speed):
         current_cells[axis] = _step_cell(current_cells[axis], side)
         previous_t = t
 
-    # Hits accumulated listener-to-source; expose source-to-listener order.
-    hits.reverse()
-    direction = (listener - image) / length
+    direction = delta / length
+    if from_source:
+        # Look back from the listener's image. Folding an odd number of
+        # reflections on an axis cancels the reversal of that component.
+        for axis, cell in enumerate(cells):
+            if cell % 2 == 0:
+                direction[axis] *= -1
+    else:
+        hits.reverse()
+        sequence = sequence[::-1]
     return {
         'order': len(sequence),
-        'walls': tuple(item[2] for item in reversed(sequence)),
+        'walls': tuple(item[2] for item in sequence),
         'hits': tuple(hits),
         'arrival_direction': tuple(float(v) for v in direction),
         'length': length,
@@ -125,8 +130,9 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
     ``dimensions``, ``source`` and ``listener`` are three values in meters.
     Results are dictionaries ordered by bounce count and then by the fixed
     wall order ``x_min, x_max, y_min, y_max, z_min, z_max``. A path's ``walls``
-    and ``hits`` are in source-to-listener order. Corner hits are omitted
-    because a corner does not identify one unambiguous reflecting face.
+    and ``hits`` are in source-to-listener order. The arrival direction points
+    from the listener toward the last hit or the direct source. Corner hits
+    are omitted because a corner does not identify one reflecting face.
 
     Enumeration is capped at order five (9,330 candidate wall sequences).
     Invalid geometry or a nonpositive/nonfinite sound speed raises ``ValueError``.
@@ -146,20 +152,29 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
         raise ValueError('sound_speed must be positive and finite')
     max_order = _order(max_order)
 
-    direct_delta = listener - source
-    direct_length = float(np.linalg.norm(direct_delta))
+    direct_delta = source - listener
+    direct_length = math.hypot(*direct_delta)
+    if direct_length == 0:
+        raise ValueError('source and listener must be distinct')
     paths = [{
         'order': 0,
         'walls': (),
         'hits': (),
-        'arrival_direction': tuple(float(v) for v in (
-            direct_delta / direct_length if direct_length else np.zeros(3))),
+        'arrival_direction': tuple(float(v) for v in direct_delta / direct_length),
         'length': direct_length,
         'time': direct_length / sound_speed,
     }]
+    # Always trace from the lexicographically smaller endpoint so swapping
+    # endpoints cannot change rounding at a visibility threshold.
+    from_source = tuple(source) < tuple(listener)
+    start, end = (source, listener) if from_source else (listener, source)
     for order in range(1, max_order + 1):
         for sequence in itertools.product(_WALLS, repeat=order):
-            path = _path_for_sequence(dimensions, source, listener, sequence, sound_speed)
+            # Keep the existing listener-to-source enumeration order.
+            if from_source:
+                sequence = sequence[::-1]
+            path = _path_for_sequence(dimensions, start, end, sequence, sound_speed,
+                                      from_source=from_source)
             if path is not None:
                 paths.append(path)
     return paths
