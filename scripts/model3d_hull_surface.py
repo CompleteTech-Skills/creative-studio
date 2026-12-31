@@ -24,16 +24,22 @@ DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024
 _BYTES_PER_CELL = 384
 _BYTES_PER_QUAD = 1024  # used planes, shared vertices, index map and two triangles
 _BYTES_PER_VIEW = 256  # dictionary, count and list slot, excluding the ID
+_VIEW_LIMIT_MESSAGE = 'View evidence exceeds the mesh memory budget.'
 _METRIC_REL_TOL = 1e-9
 _MAX_WHOLE = 2**53 - 1
 
 
 def _whole(value, name, minimum=1, maximum=_MAX_WHOLE):
-    require(isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
-            and math.isfinite(float(value)) and int(value) == value
-            and minimum <= value <= maximum,
-            'MODEL3D_HULL_SURFACE', f'{name} must be a whole number in [{minimum}, {maximum}].')
-    return int(value)
+    message = f'{name} must be a whole number in [{minimum}, {maximum}].'
+    require(isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_, np.timedelta64)),
+            'MODEL3D_HULL_SURFACE', message)
+    try:
+        integer = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise RigError('MODEL3D_HULL_SURFACE', message) from None
+    # NumPy can round an integer limit to the precision of a floating scalar.
+    require(integer == value and minimum <= integer <= maximum, 'MODEL3D_HULL_SURFACE', message)
+    return integer
 
 
 def _face_connected(octants):
@@ -130,11 +136,19 @@ def _metric_grid(box, shape, occupied):
     return axes, dimensions, volume
 
 
-def _view_record(view):
+def _view_record(view, remaining_bytes):
     identifier = view.get('id', view.get('view_id')) if isinstance(view, dict) else view
     record = {}
     if isinstance(identifier, str):
-        # Retain only the string, even if its subclass carries other data.
+        # Copying a subclass strips attached data but allocates its text.
+        available = remaining_bytes - _BYTES_PER_VIEW
+        length = str.__len__(identifier)
+        require(length <= available, 'MODEL3D_HULL_LIMIT', _VIEW_LIMIT_MESSAGE)
+        if type(identifier) is not str and 4 * length > available and not str.isascii(identifier):
+            # Only scan when the Unicode storage width could put the copy over budget.
+            largest = max(str.__iter__(identifier))
+            width = 4 if largest > '\uffff' else 2 if largest > '\xff' else 1
+            require(width * length <= available, 'MODEL3D_HULL_LIMIT', _VIEW_LIMIT_MESSAGE)
         record['view_id'] = str.__str__(identifier)
     if isinstance(view, dict):
         for field in ('count', 'contradictions'):
@@ -219,13 +233,12 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
 
     view_evidence = []
     for view in views:
-        record = _view_record(view)
+        record = _view_record(view, memory_limit - estimated_bytes)
         if record:
             estimated_bytes += _BYTES_PER_VIEW
             if 'view_id' in record:
                 estimated_bytes += sys.getsizeof(record['view_id'])
-            require(estimated_bytes <= memory_limit, 'MODEL3D_HULL_LIMIT',
-                    'View evidence exceeds the mesh memory budget.')
+            require(estimated_bytes <= memory_limit, 'MODEL3D_HULL_LIMIT', _VIEW_LIMIT_MESSAGE)
             view_evidence.append(record)
     return {
         'vertices': vertices,

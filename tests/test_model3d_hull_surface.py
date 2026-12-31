@@ -5,6 +5,7 @@ from itertools import permutations, product
 import math
 from pathlib import Path
 import sys
+import tracemalloc
 import unittest
 
 import numpy as np
@@ -101,6 +102,23 @@ class HullSurfaceTests(unittest.TestCase):
                 mesh = self.surface((2, 2, 2), ring + [corner])
                 self.assertEqual(mesh['volume'], 7.0)
 
+    def test_cell_index_limits_do_not_round_to_float16(self):
+        # In float16 the maximum valid index 8191 rounds up to 8192.
+        with self.assertRaises(RigError) as error:
+            self.surface((8192, 1, 1), [(np.float16(8192), 0, 0)])
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
+        mesh = self.surface((8193, 1, 1), [(np.float16(8192), 0, 0)])
+        self.assertEqual({v[0] for v in mesh['vertices']}, {8192, 8193})
+
+    def test_budget_limits_use_whole_numbers_in_range(self):
+        for key in ('max_faces', 'max_memory_bytes'):
+            for value in (np.float32(2**53), 2**4096, np.timedelta64(8192, 'D')):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(RigError) as error:
+                        self.surface((1, 1, 1), [(0, 0, 0)], **{key: value})
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
     def test_cell_memory_limit_precedes_occupancy_construction(self):
         class UnreadCells(list):
             def __iter__(self):
@@ -139,6 +157,29 @@ class HullSurfaceTests(unittest.TestCase):
                     self.surface((1, 1, 1), [(0, 0, 0)], views=stream, max_memory_bytes=budget)
                 self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
                 self.assertIsNotNone(next(stream, None))
+
+    def test_oversized_view_id_is_rejected_before_copying_its_text(self):
+        class ViewID(str):
+            def __len__(self):
+                return 1
+
+        used = 384 + 6 * 1024 + 256 + sys.getsizeof('front')
+        for identifier, budget in (
+            (ViewID('a' * 1_000_000), 8192),
+            (ViewID('a' * 1_000_000), used + 1_000_000),  # No room for the record.
+            (ViewID('🌐' * 250_000), used + 500_000),  # Four bytes per character.
+        ):
+            with self.subTest(budget=budget):
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(RigError) as error:
+                        self.surface((1, 1, 1), [(0, 0, 0)], views=['front', {'id': identifier}],
+                                     max_memory_bytes=budget)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
+                self.assertLess(peak, 500_000)
 
     def test_view_evidence_drops_unbudgeted_string_attributes(self):
         class ViewID(str):
