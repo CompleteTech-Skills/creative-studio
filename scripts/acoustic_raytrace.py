@@ -23,6 +23,9 @@ def _is_real(value):
 def _vector(value, name, *, positive=False):
     message = f'{name} must be three finite real numbers'
     try:
+        # np.asarray would discard the mask and expose missing coordinates.
+        if np.ma.is_masked(value):
+            raise ValueError(message)
         # Preserve individual scalar types in mixed sequences until validated.
         values = np.asarray(value, dtype=None if isinstance(value, np.ndarray) else object)
         if values.shape != (3,) or not all(_is_real(v) for v in values):
@@ -38,9 +41,9 @@ def _vector(value, name, *, positive=False):
 
 
 def _order(value):
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError('max_order must be an integer from 1 through 5')
     try:
+        if isinstance(value, (bool, np.bool_)) or np.ma.is_masked(value):
+            raise ValueError('max_order must be an integer from 1 through 5')
         result = operator.index(value)
     except TypeError as exc:
         raise ValueError('max_order must be an integer from 1 through 5') from exc

@@ -241,6 +241,21 @@ class AcousticRaytraceTests(unittest.TestCase):
         self.assertNotIn(('x_min', 'y_min'), walls)
         self.assertNotIn(('y_min', 'x_min'), walls)
 
+    def test_rejects_masked_geometry_before_conversion(self):
+        geometry = dict(dimensions=self.dimensions, source=self.source, listener=self.listener)
+        for name, vector in geometry.items():
+            value = np.ma.array(vector, mask=[True, False, False])
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                trace_paths(**{**geometry, name: value}, max_order=1)
+
+        complete = {name: np.ma.array(v, mask=False) for name, v in geometry.items()}
+        self.assertEqual(trace_paths(**complete, max_order=1), trace_paths(**geometry, max_order=1))
+
+    def test_rejects_masked_order_before_conversion(self):
+        with self.assertRaisesRegex(ValueError, 'max_order'):
+            trace_paths(self.dimensions, self.source, self.listener,
+                        max_order=np.ma.array(1, mask=True))
+
     def test_rejects_complex_geometry_and_speed_before_conversion(self):
         geometry = dict(dimensions=self.dimensions, source=self.source, listener=self.listener)
         for imag in (0.0, 1.0, math.inf, math.nan):
