@@ -195,7 +195,7 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
         from rig_lipsync_alignment import align_transcript
         windows = _speech_windows(samples, rate)
         try:
-            cues, _warnings = align_transcript(transcript, duration, windows)
+            cues, _warnings = align_transcript(transcript, duration, windows, _sample_rate=rate)
         except (TypeError, ValueError):
             raise RigError('RIG_LIPSYNC_TRANSCRIPT', 'Transcript is malformed or unsupported.') from None
         return timed_cues_to_clip(rig, cues, duration, fps=fps, identifier=identifier)

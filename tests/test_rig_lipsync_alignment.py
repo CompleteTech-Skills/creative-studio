@@ -288,6 +288,32 @@ class LipSyncAlignmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '18000'):
             align_transcript('AA', 1., windows())
 
+    def test_midpoint_ties_follow_the_pause(self):
+        for windows, start, end in (
+                ([(0., .7), (1.7, 2.4)], 1.7, 2.05),
+                # A slightly shorter second window puts AA before the pause.
+                ([(0., .7), (1.7, math.nextafter(2.4, 0.))], .35, .7),
+                ([(0., .1), (.2, .4), (1.1, 1.4)], 1.1, 1.25)):
+            with self.subTest(windows=windows):
+                cues, warnings = align_transcript('M AA P', windows[-1][1], windows)
+                self.assertEqual(warnings, [])
+                self.assertEqual(cues[1], {'start': start, 'end': end, 'viseme': 'aa'})
+
+    def test_pcm_midpoint_ties_use_sample_counts(self):
+        # Both bursts fill whole blocks. At 44.1 kHz, even subtracting the
+        # endpoints in seconds makes the second burst look shorter.
+        for rate, burst, gap in ((8000, 5600, 8000), (44100, 6600, 44000)):
+            with self.subTest(rate=rate):
+                pcm = np.zeros(2 * burst + gap, dtype='<i2')
+                pcm[:burst] = pcm[-burst:] = 24000
+                self.wav(pcm, rate)
+                clip = generate_lipsync(self.rig, self.audio, transcript='M AA P')
+                before = self.weights(clip, .75 * burst / rate)
+                after = self.weights(clip, (gap + 1.25 * burst) / rate)
+                self.assertEqual(before['viseme_aa'], 0.)
+                self.assertGreater(after['viseme_aa'], 0.)
+                self.assertEqual(after['jawOpen'], after['viseme_aa'])
+
     def test_speech_window_limit_preserves_midpoint_ties(self):
         # Use exact binary fractions. Each midpoint falls on a boundary in
         # active time and belongs to the window after the gap.

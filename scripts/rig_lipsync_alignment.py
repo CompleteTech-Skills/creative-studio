@@ -7,6 +7,7 @@ Cues are confined to measured speech windows, so words never animate silence.
 from __future__ import annotations
 
 from collections.abc import Mapping, Set
+from fractions import Fraction
 import re
 import unicodedata
 
@@ -86,13 +87,15 @@ def _phones(token):
     return result
 
 
-def align_transcript(transcript, duration, speech_windows):
+def align_transcript(transcript, duration, speech_windows, *, _sample_rate=None):
     """Return ordered timed viseme cues and explanations.
 
     ``speech_windows`` is an ordered iterable of at most 18,000 nonoverlapping
     ``(start, end)`` pairs in seconds. Supported tokens are distributed in order
-    across windows in proportion to their duration. Explicit ARPAbet can be written
-    bracketed (``[B AE1 T]``) or as space-separated phone symbols (``B AE1 T``).
+    across windows in proportion to their duration. A phone whose midpoint
+    falls exactly on a boundary in active time goes to the following window.
+    Explicit ARPAbet can be written in brackets (``[B AE1 T]``) or as
+    space-separated phone symbols (``B AE1 T``).
     Vowels accept one optional stress digit (0, 1 or 2).
     The returned cue dictionaries contain ``start``, ``end`` and ``viseme``.
     Malformed arguments raise ``ValueError``; unsupported tokens are omitted and
@@ -136,25 +139,27 @@ def align_transcript(transcript, duration, speech_windows):
         return [], diagnostics
     if not slots:
         return [], diagnostics
-    total_duration = sum(end - start for start, end in windows)
-    # Slot midpoints increase in active time. Consume each window's run of
-    # phones in order, leaving exact boundary ties for the following window.
+    # Recover integer PCM offsets before subtraction. For caller-supplied
+    # seconds, sum the decimal timestamps exactly to avoid boundary drift.
+    if _sample_rate is not None:
+        spans = [round(end * _sample_rate) - round(start * _sample_rate) for start, end in windows]
+    else:
+        spans = [Fraction(str(end)) - Fraction(str(start)) for start, end in windows]
+    total_duration = sum(spans)
+    # Cross-multiply so division cannot round a midpoint into the prior window.
     cues = []
-    elapsed = 0.0
+    elapsed = 0
     index = 0
-    for wi, (start, end) in enumerate(windows):
-        span = end - start
+    for (start, end), span in zip(windows, spans):
         elapsed += span
+        boundary = 2 * len(slots) * elapsed
         first = index
-        while index < len(slots):
-            position = (index + .5) * total_duration / len(slots)
-            if position >= elapsed and wi < len(windows) - 1:
-                break
+        while index < len(slots) and (2 * index + 1) * total_duration < boundary:
             index += 1
         count = index - first
         if not count:
             continue
-        width = span / count
+        width = (end - start) / count
         for offset in range(count):
             cues.append({'start': start + width * offset,
                          'end': end if offset == count - 1 else start + width * (offset + 1),
