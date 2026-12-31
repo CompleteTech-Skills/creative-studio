@@ -774,9 +774,6 @@ def retry(root, identifier):
 
 
 def _worker(root, identifier):
-    import cv2
-    import numpy as np
-    from PIL import Image
     root = Path(root)
     job = _job(root, identifier)
     request = _record_json(job / 'request.json')
@@ -785,6 +782,9 @@ def _worker(root, identifier):
     model, captured = _capture_model(wants_smile)
     if model != request['model']:
         raise ValueError('local cascade identity changed')
+    # Reject stale prepared jobs before loading the optional inference stack.
+    import cv2
+    import numpy as np
     started = time.monotonic()
     cv2.setNumThreads(1)
     rgb = np.asarray(_source_image(root, request))

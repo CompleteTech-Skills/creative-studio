@@ -80,7 +80,8 @@ class SmileProposalTests(unittest.TestCase):
         job = self._prepare()
         changed = copy.deepcopy(self.model)
         changed['files'][-1]['sha256'] = 'f' * 64
-        with mock.patch.object(analysis, '_capture_model', return_value=(changed, self.captured)):
+        with mock.patch.dict(sys.modules, {'cv2': None}), \
+             mock.patch.object(analysis, '_capture_model', return_value=(changed, self.captured)):
             with self.assertRaisesRegex(ValueError, 'identity changed'):
                 analysis._worker(self.root, job['job'])
 
