@@ -152,20 +152,20 @@ def input_dimensions(data, role):
         raise RigError('TEXTURE_DECODE', 'Texture cannot be decoded safely: ' + str(exc)) from exc
 
 
-def read_inputs(paths, limits, max_resolution):
+def read_inputs(paths, limits, max_resolution, target=None, return_sizes=False):
     """Admit the aggregate working set before decoding any raster."""
     selected = [(role, path) for role, path in paths.items() if path is not None]
     require(selected, 'TEXTURE_PACK', 'At least one input map is required to determine dimensions.')
     payloads = {}
     dimensions = None
+    source_sizes = {}
     total = 0
     metadata_bytes = 0
     count = len(selected)
-    # Every valid input is at least 1x1; once the first image header is read, all
-    # inputs must share those dimensions. Covers resident decoded arrays, the
-    # most expensive shared decoder, and packing/encoding temporaries, plus two
-    # copies of the encoded inputs/output buffers.
-    pixel_cost = 160 * count + 128
+    # Reserve output storage up front for explicit-size packs. Source decode
+    # costs are added from each header independently below because resized
+    # inputs can have different dimensions.
+    pixel_cost = ((target[0] * target[1] * (96 * count + 128)) if target else 0)
     for role, path in selected:
         remaining_encoded = limits.encoded_bytes - total
         require(remaining_encoded > 0, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
@@ -185,16 +185,44 @@ def read_inputs(paths, limits, max_resolution):
         width, height = input_dimensions(data, role)
         require(0 < width <= max_resolution and 0 < height <= max_resolution and width * height <= limits.pixels,
                 'TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.')
+        source_sizes[role] = (width, height)
         if dimensions is None:
             dimensions = (width, height)
-            pixel_cost = width * height * (160 * count + 128)
+            target_width, target_height = target or dimensions
+            require(target_width <= max_resolution and target_height <= max_resolution
+                    and target_width * target_height <= limits.pixels,
+                    'TEXTURE_LIMIT', 'Target exceeds resolution or pixel limit.')
+        # Account this source's decoded raster and resampling temporary from
+        # its own header. For implicit output dimensions, matching inputs share
+        # the prior aggregate estimate; explicit targets can mix source sizes.
+        if target is None:
+            if dimensions == (width, height) and len(source_sizes) == 1:
+                pixel_cost = width * height * (160 * count + 128)
+        else:
+            pixel_cost += width * height * 256
+        if len(source_sizes) == 1 or target is not None:
             require(pixel_cost + metadata_bytes + 2 * total <= limits.working_bytes,
                     'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
-        else:
+        elif target is None:
             require((width, height) == dimensions, 'TEXTURE_PACK', 'Input maps must have matching dimensions.')
         payloads[role] = data
-    width, height = dimensions
-    return payloads, width, height
+    width, height = target or dimensions
+    return (payloads, width, height, source_sizes) if return_sizes else (payloads, width, height)
+
+
+def resample_data(pixels, width, height):
+    """Center-aligned bilinear interpolation of normalized data values."""
+    import numpy as np
+    source_height, source_width = pixels.shape[:2]
+    x = (np.arange(width, dtype=np.float64) + 0.5) * source_width / width - 0.5
+    y = (np.arange(height, dtype=np.float64) + 0.5) * source_height / height - 0.5
+    x = np.clip(x, 0, source_width - 1); y = np.clip(y, 0, source_height - 1)
+    x0 = np.floor(x).astype(np.intp); y0 = np.floor(y).astype(np.intp)
+    x1 = np.minimum(x0 + 1, source_width - 1); y1 = np.minimum(y0 + 1, source_height - 1)
+    fx = (x - x0)[None, :, None]; fy = (y - y0)[:, None, None]
+    top = pixels[y0[:, None], x0[None, :]] * (1 - fx) + pixels[y0[:, None], x1[None, :]] * fx
+    bottom = pixels[y1[:, None], x0[None, :]] * (1 - fx) + pixels[y1[:, None], x1[None, :]] * fx
+    return (top * (1 - fy) + bottom * fy).astype(np.float32)
 
 
 def execute(args):
@@ -205,7 +233,19 @@ def execute(args):
     require(Path(args.output).suffix.lower() == '.png', 'TEXTURE_FORMAT', 'Output must be a PNG file.')
     paths = ({name: getattr(args, name) for name in ('occlusion', 'roughness', 'metallic')}
              if args.command == 'pack-orm' else {'normal': args.input})
-    payloads, width, height = read_inputs(paths, limits, args.max_resolution)
+    target = None
+    if args.command == 'pack-orm':
+        target_width, target_height = getattr(args, 'width', None), getattr(args, 'height', None)
+        require((target_width is None) == (target_height is None), 'TEXTURE_PACK',
+                'Specify both target width and height.')
+        if target_width is not None:
+            require(type(target_width) is int and type(target_height) is int
+                    and 0 < target_width <= 16384 and 0 < target_height <= 16384
+                    and target_width & (target_width - 1) == 0
+                    and target_height & (target_height - 1) == 0,
+                    'TEXTURE_DIMENSIONS', 'Target dimensions must be powers of two in 1..16384.')
+            target = (target_width, target_height)
+    payloads, width, height, source_sizes = read_inputs(paths, limits, args.max_resolution, target, True)
     decoded = {role: decode_texture(data, role=role, encoding='data',
                                     limits=replace(limits, encoded_bytes=len(data)))
                for role, data in payloads.items()}
@@ -216,13 +256,20 @@ def execute(args):
             if role in decoded:
                 require(decoded[role].bit_depth == 8, 'TEXTURE_FORMAT',
                         'ORM packing requires 8-bit inputs to preserve samples.')
-                textures.append(decoded[role])
+                texture = decoded[role]
+                if (texture.width, texture.height) != (width, height):
+                    texture.pixels = resample_data(texture.pixels, width, height)
+                textures.append(texture)
             else:
                 pixels = np.broadcast_to(np.array([default] * 4, dtype=np.float32), (height, width, 4))
                 textures.append(DecodedTexture(pixels, 'default', '', role, 'data'))
                 sources[role] = {'default': default}
         output = pack_channels(textures, limits=limits)
         receipt = {'operation': 'pack-orm', 'sources': sources}
+        if any(size != (width, height) for size in source_sizes.values()):
+            for role, size in source_sizes.items():
+                receipt['sources'][role]['size'] = list(size)
+            receipt.update(target_size=[width, height], filter='bilinear-data')
     else:
         texture = decoded['normal']
         require(texture.bit_depth == 8, 'TEXTURE_FORMAT', 'Normal conversion requires 8-bit input to preserve samples.')
@@ -260,6 +307,8 @@ def main():
     pack = sub.add_parser('pack-orm', help='Pack 8-bit red channels into ORM; missing maps use white, white, black.')
     for role in ('occlusion', 'roughness', 'metallic'):
         pack.add_argument('--' + role)
+    pack.add_argument('--width', type=int, help='Power-of-two output width for ORM resizing.')
+    pack.add_argument('--height', type=int, help='Power-of-two output height for ORM resizing.')
     normal = sub.add_parser('convert-normal', help='Flip the green channel of an 8-bit RGB or RGBA normal map.')
     normal.add_argument('--input', required=True)
     normal.add_argument('--direction', required=True, choices=('directx-to-opengl', 'opengl-to-directx'))
