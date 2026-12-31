@@ -1,4 +1,6 @@
 """Metric indexed surfaces generated from calibrated visual hull occupancy."""
+from decimal import Decimal
+from fractions import Fraction
 from itertools import permutations, product
 import math
 from pathlib import Path
@@ -190,11 +192,47 @@ class HullSurfaceTests(unittest.TestCase):
         self.assertEqual(mesh['dimensions'], [2, 1, 1])
         self.assertEqual(mesh['volume'], 2)
 
+    def test_exact_bounds_must_survive_float64_conversion(self):
+        start = 2**53
+        cases = [
+            [[Fraction(start + 1, 1), 0, 0], [start + 2, 1, 1]],
+            [[0, 0, 0], [1, Fraction(1, 3), 1]],
+            [[0, 0, -start - 2], [1, 1, Decimal(-start - 1)]],
+        ]
+        if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+            cases.append(np.array([[start + 1, 0, 0], [start + 2, 1, 1]], dtype=np.longdouble))
+        for bounds in cases:
+            with self.subTest(bounds=bounds):
+                with self.assertRaises(RigError) as error:
+                    self.surface((1, 1, 1), [(0, 0, 0)], bounds=bounds)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
+        bounds = [[Fraction(1, 2), 0, 0], [Decimal('1.5'), np.longdouble(1), 1]]
+        mesh = self.surface((1, 1, 1), [(0, 0, 0)], bounds=bounds)
+        self.assertEqual({v[0] for v in mesh['vertices']}, {0.5, 1.5})
+        self.assertEqual(mesh['volume'], 1)
+
+    def test_last_cell_preserves_both_planes_when_extent_rounds(self):
+        mesh = self.surface((3, 1, 1), [(2, 0, 0)], bounds=[[-2**53, 0, 0], [1, 1, 1]])
+        width = (2**53 + 1) // 3
+        self.assertEqual({v[0] for v in mesh['vertices']}, {1 - width, 1})
+        self.assertEqual(mesh['dimensions'], [width, 1, 1])
+        self.assertEqual(mesh['volume'], width)
+
+    def test_interior_planes_round_only_once(self):
+        mesh = self.surface((10, 10, 10), [(2, 2, 2)], bounds=[[0, 0, 0], [1, 1, 1]])
+        self.assertEqual(set(mesh['vertices']), set(product((0.2, 0.3), repeat=3)))
+        self.assertEqual(mesh['dimensions'], [0.3 - 0.2] * 3)
+
+    def test_volume_uses_exact_grid_spacing(self):
+        mesh = self.surface((10, 10, 10), [(0, 0, 0)], bounds=[[0, 0, 0], [1, 1, 1]])
+        self.assertEqual(mesh['volume'], 0.001)
+
     def test_used_metric_planes_must_remain_distinct_and_finite(self):
         for width, cells, low, high in (
             (2, [0], 1e16, 1e16 + 2),
             (6, [2, 5], 1e16, 1e16 + 6),  # The gap between cells collapses.
-            (3, [2], 0, sys.float_info.max),  # Last plane overflows.
+            (3, [2], 0, sys.float_info.max),  # Rounded step times three overflows.
         ):
             with self.subTest(width=width):
                 with self.assertRaises(RigError) as error:
