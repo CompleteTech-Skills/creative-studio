@@ -119,10 +119,10 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
     require(estimated_bytes <= memory_limit, 'MODEL3D_HULL_LIMIT',
             'Mesh memory budget exceeded before mesh allocation.')
 
-    extent = box[1] - box[0]
-    require(np.isfinite(extent).all(), 'MODEL3D_HULL_SURFACE',
+    grid_extent = box[1] - box[0]
+    require(np.isfinite(grid_extent).all(), 'MODEL3D_HULL_SURFACE',
             'Metric bounds must have finite representable extents.')
-    spacing = extent / np.asarray(shape, dtype=np.float64)
+    spacing = grid_extent / np.asarray(shape, dtype=np.float64)
     vertices, vertex_ids, triangles = [], {}, []
     for cell in sorted(occupied):
         for delta, corners in sides:
@@ -156,7 +156,7 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
         'vertices': vertices,
         'faces': [tuple(face) for face in triangles],
         'volume': float(len(occupied) * np.prod(spacing)),
-        'dimensions': [float(v) for v in extent],
+        'dimensions': [float(v) for v in np.ptp(np.asarray(vertices, dtype=np.float64), axis=0)],
         'occupancy_label': 'inferred',
         'view_evidence': view_evidence,
         'grid_shape': list(shape),

@@ -69,7 +69,7 @@ class HullSurfaceTests(unittest.TestCase):
         mesh = build_hull_surface(bounds, [2, 2, 2], carved['retained_cells'], views=views)
         self.assertEqual(carved['retained_count'], 4)
         self.assertAlmostEqual(mesh['volume'], 4.0)
-        np.testing.assert_allclose(mesh['dimensions'], [2, 2, 2])
+        np.testing.assert_allclose(mesh['dimensions'], [2, 2, 1])
         self.assertEqual(mesh['occupancy_label'], 'inferred')
         self.assertEqual([v['view_id'] for v in mesh['view_evidence']], ['front', 'side'])
         # Project the eight extreme mesh corners into each calibrated raster.
