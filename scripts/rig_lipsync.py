@@ -246,14 +246,13 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
             and np.float32(duration) > 0, 'RIG_LIPSYNC_DURATION',
             'Cue duration is invalid or exceeds the animation limit.')
     bindings, incompatible = _bindings(rig, _SPEECH_VISEMES)
-    allowed = set(VISEMES)
     validated = []
     require(isinstance(cues, (list, tuple)), 'RIG_LIPSYNC_TRANSCRIPT', 'Cues must be an ordered list.')
     for cue in cues:
         require(isinstance(cue, dict) and set(cue) == {'start', 'end', 'viseme'}
                 and type(cue['start']) in (int, float) and type(cue['end']) in (int, float)
-                and math.isfinite(cue['start']) and math.isfinite(cue['end'])
-                and 0 <= cue['start'] < cue['end'] <= duration and cue['viseme'] in allowed,
+                and 0 <= cue['start'] < cue['end'] <= duration
+                and isinstance(cue['viseme'], str) and cue['viseme'] in VISEMES,
                 'RIG_LIPSYNC_TRANSCRIPT', 'Timed cue is malformed or outside the audio duration.')
         require(not validated or cue['start'] >= validated[-1]['end'], 'RIG_LIPSYNC_TRANSCRIPT',
                 'Timed cues must be ordered and non-overlapping.')

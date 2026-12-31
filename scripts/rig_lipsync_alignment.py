@@ -6,7 +6,7 @@ Cues are confined to measured speech windows, so words never animate silence.
 """
 from __future__ import annotations
 
-import math
+from collections.abc import Mapping, Set
 import re
 import unicodedata
 
@@ -42,7 +42,8 @@ _CHAR.update(dict.fromkeys('nl', 'nn'))
 _CHAR.update(dict.fromkeys('kcgq', 'kk'))
 _CHAR.update(dict.fromkeys('szx', 'SS'))
 _CHAR.update({'j': 'CH', 'h': 'aa', 'r': 'RR', 'w': 'ou', 'y': 'ih'})
-_TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:'[^\W_]+)?|[^\w\s]", re.UNICODE)
+# Ignore ordinary punctuation, but validate every complete bracketed group.
+_TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:'[^\W_]+)?", re.UNICODE)
 
 
 def _tokens(transcript):
@@ -94,25 +95,29 @@ def align_transcript(transcript, duration, speech_windows):
     """
     if not isinstance(transcript, str) or len(transcript) > 4096:
         raise ValueError('transcript must be text of at most 4096 characters')
-    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 < duration <= 120:
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 0 < duration <= 120:
         raise ValueError('duration must be finite and in (0, 120]')
     if not transcript.strip():
         raise ValueError('transcript must contain at least one token')
+    if isinstance(speech_windows, (str, bytes, bytearray, Mapping, Set)):
+        raise ValueError('speech windows must be an ordered iterable of pairs')
+    try:
+        pairs = iter(speech_windows)
+    except TypeError:
+        raise ValueError('speech windows must be an ordered iterable of pairs') from None
     windows, previous = [], 0.0
-    for pair in speech_windows:
+    for pair in pairs:
         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
             raise ValueError('speech windows must be (start, end) pairs')
         start, end = pair
-        if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in pair):
+        if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in pair):
             raise ValueError('speech window times must be finite numbers')
-        if start < previous or start < 0 or end <= start or end > duration:
+        if not previous <= start < end <= duration:
             raise ValueError('speech windows must be ordered, nonoverlapping, and within duration')
         windows.append((float(start), float(end)))
         previous = end
     diagnostics, slots = [], []
     for token in _tokens(transcript):
-        if not any(char.isalnum() for char in token):
-            continue
         phones = _phones(token)
         if phones:
             slots.extend(phones)

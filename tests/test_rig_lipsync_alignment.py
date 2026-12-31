@@ -256,6 +256,45 @@ class LipSyncAlignmentTests(unittest.TestCase):
         cues, warnings = align_transcript('M AA P', 1., [])
         self.assertEqual(cues, []); self.assertTrue(warnings)
 
+    def test_bracketed_punctuation_is_reported_once(self):
+        windows = [(0, 1)]
+        expected, warnings = align_transcript('M, P', 1., windows)
+        self.assertEqual(warnings, [])
+        self.assertEqual([cue['viseme'] for cue in expected], ['PP', 'PP'])
+        for token in ('[???]', '[]', '[   ]', '[!]'):
+            with self.subTest(token=token):
+                cues, warnings = align_transcript(f'M {token} P', 1., windows)
+                self.assertEqual(cues, expected)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(repr(token), warnings[0])
+
+    def test_invalid_window_collections_are_distinct_from_silence(self):
+        for windows in (None, 1, '', 'text', b'', bytearray(), {}, set()):
+            with self.subTest(windows=windows), self.assertRaises(ValueError):
+                align_transcript('AA', 1., windows)
+        cues, warnings = align_transcript('AA', 1., [])
+        self.assertEqual(cues, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('no speech windows', warnings[0])
+        self.assertEqual(align_transcript('AA', 1., iter([(0, 1)])),
+                         align_transcript('AA', 1., [(0, 1)]))
+
+    def test_invalid_alignment_times_raise_value_error(self):
+        for value in (10**400, math.inf, math.nan):
+            for duration, windows in ((value, []), (1., [(value, 1)]), (1., [(0, value)])):
+                with self.subTest(duration=duration, windows=windows), self.assertRaises(ValueError):
+                    align_transcript('AA', duration, windows)
+
+    def test_invalid_timed_cue_fields_report_transcript_error(self):
+        for field, value in (('viseme', []), ('viseme', {}), ('viseme', 'unknown'),
+                             ('start', -(10**400)), ('end', 10**400), ('end', math.nan)):
+            with self.subTest(field=field, value=value):
+                cue = {'start': 0, 'end': 1, 'viseme': 'aa'}
+                cue[field] = value
+                with self.assertRaises(RigError) as error:
+                    timed_cues_to_clip(self.rig, [cue], 1.)
+                self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_TRANSCRIPT')
+
     def test_bracketed_arpabet_generates_bound_viseme_cues(self):
         rate = 8000; t = np.arange(rate) / rate
         pcm = np.where((t >= .1) & (t < .9), 19000*np.sin(2*math.pi*220*t), 0).astype('<i2')
