@@ -173,6 +173,23 @@ class WardrobeContractTests(unittest.TestCase):
         for direction in ([.6, -.8, 0], [0, -1 - 2**-52, 0]):
             validate_contract(edit(ITEM, path, direction))
 
+    def test_unit_length_tolerance_includes_both_endpoints(self):
+        for document, path, size, code in (
+                (ITEM, 'reference_bone/direction', 3, 'WARDROBE_DIRECTION'),
+                (ITEM, 'mesh_to_bone/rotation', 4, 'WARDROBE_ROTATION'),
+                (LOADOUT, 'slots/helmet/offset/rotation', 4, 'WARDROBE_ROTATION'),
+                (standalone_loadout(standalone_item()), 'equipped/0/socket_offset/rotation_xyzw', 4,
+                 'WARDROBE_ROTATION')):
+            # Split the length across two components to stay within the schema's component bounds.
+            for length in (.999999, 1.000001, math.nextafter(.999999, 0), math.nextafter(1.000001, 2)):
+                with self.subTest(path=path, length=length):
+                    vector = [.6 * length, .8 * length] + [0] * (size - 2)
+                    value = edit(document, path, vector)
+                    if length in (.999999, 1.000001):
+                        validate_contract(value)
+                    else:
+                        self.rejects(value, code)
+
     def test_only_a_sided_slot_can_be_pushed_sideways(self):
         self.assertEqual(SIDED_SLOTS, ('pauldron_left', 'pauldron_right', 'hand_left', 'hand_right'))
         for slot in SLOTS:
@@ -246,7 +263,13 @@ class WardrobeContractTests(unittest.TestCase):
 
     def test_paths_are_decomposed_before_casefolding(self):
         # Both spellings are NFC. Folding first puts the iota before the accent.
-        upper, lower = 'items/\u1fbc\u0342', 'items/\u1fb7'
+        self.check_path_aliases('items/\u1fbc\u0342', 'items/\u1fb7')
+
+    def test_paths_are_also_casefolded_without_decomposition(self):
+        # These NFC names fold alike only when the iota stays before the accent.
+        self.check_path_aliases('items/\u1fbc\u0342', 'items/\u03b1\u1fd6')
+
+    def check_path_aliases(self, upper, lower):
         for mesh, payload in ((upper + '.glb', lower + '.glb'),
                               (upper + '.glb', lower + '.glb/notes.json'),
                               (upper + '/helmet.glb', lower + '/notes.json')):

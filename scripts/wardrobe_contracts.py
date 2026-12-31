@@ -18,6 +18,7 @@ import unicodedata
 
 import rig_errors
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
+from portable_paths import name_keys
 from rig_contracts import COORDINATES, arr, obj, ref
 from rig_errors import RigError, finite_json, object_hash, portable_name, require
 
@@ -136,8 +137,12 @@ def _need(condition, code, message, **details):
     require(condition, 'WARDROBE_' + code, message, stage=STAGE, **details)
 
 
+def _is_unit(vector):
+    return 1 - UNIT_TOLERANCE <= math.hypot(*vector) <= 1 + UNIT_TOLERANCE
+
+
 def _rotation(value, label):
-    _need(abs(math.hypot(*value['rotation']) - 1) <= UNIT_TOLERANCE, 'ROTATION',
+    _need(_is_unit(value['rotation']), 'ROTATION',
           'Rotation must be a unit XYZW quaternion.', asset=label)
 
 
@@ -145,7 +150,7 @@ def _item(value):
     _need(PurePosixPath(value['mesh']['path']).suffix.lower() == '.glb', 'FORMAT',
           'A wearable mesh must be one GLB file.', asset=value['mesh']['path'], expected='.glb')
     direction = value['reference_bone']['direction']
-    _need(abs(math.hypot(*direction) - 1) <= UNIT_TOLERANCE, 'DIRECTION',
+    _need(_is_unit(direction), 'DIRECTION',
           'Reference bone direction must be a unit head-to-tail vector.', asset='reference_bone/direction')
     _rotation(value['mesh_to_bone'], 'mesh_to_bone')
     # A sign taken from x is meaningless on the midline, where copysign would silently pick +X.
@@ -185,11 +190,11 @@ def _check_paths(files, *, allow_shared=False, reserved=()):
         parts = path.split('/')
         directory = root
         for index, part in enumerate(parts):
-            # Canonical caseless matching requires decomposition before and after folding.
-            key = unicodedata.normalize('NFD', unicodedata.normalize('NFD', part).casefold())
+            keys = tuple(name_keys(part))
+            node = next((directory[key] for key in keys if key in directory), None)
             leaf = reference if index == len(parts) - 1 else None
-            if key in directory:
-                spelling, previous, children = directory[key]
+            if node is not None:
+                spelling, previous, children = node
                 _need(spelling == part, 'PATH', 'Use one spelling for each file and directory.',
                       asset=path, observed=spelling)
                 _need((previous is None) == (leaf is None), 'PATH',
@@ -200,7 +205,7 @@ def _check_paths(files, *, allow_shared=False, reserved=()):
                       'File paths must be distinct ignoring case.', asset=path)
             else:
                 children = {}
-                directory[key] = (part, leaf, children)
+                directory.update(dict.fromkeys(keys, (part, leaf, children)))
             directory = children
 
 
@@ -382,7 +387,7 @@ def _validate_standalone(value):
                   asset=f'/equipped/{i}/slot_id')
             seen.add(entry['slot_id'])
             rotation = entry['socket_offset']['rotation_xyzw']
-            _need(abs(math.hypot(*rotation) - 1) <= UNIT_TOLERANCE, 'ROTATION',
+            _need(_is_unit(rotation), 'ROTATION',
                   'Rotation must be a unit quaternion.', asset=f'/equipped/{i}/socket_offset/rotation_xyzw')
     return value
 
