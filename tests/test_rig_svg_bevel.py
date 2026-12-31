@@ -30,6 +30,17 @@ class SvgBevelTests(unittest.TestCase):
     def build(self, points=SQUARE, matrix=IDENTITY, bevel=.1, depth=.5):
         return bevel_shape(shape(polygon(points)), matrix, .1, depth, bevel)
 
+    def test_documented_example_svg_parses(self):
+        reference = Path(__file__).resolve().parents[1] / 'references' / 'vector-svg-bevel.md'
+        source = reference.read_text(encoding='utf-8')
+        example = source.split("document = parse_svg(b'''", 1)[1].split("''')", 1)[0]
+        document = parse_svg(example.encode())
+        self.assertEqual(len(document.layers), 1)
+
+    def test_skill_entry_links_bevel_reference(self):
+        skill = Path(__file__).resolve().parents[1] / 'SKILL.md'
+        self.assertIn('references/vector-svg-bevel.md', skill.read_text(encoding='utf-8'))
+
     def test_square_metric_cross_sections_and_volume(self):
         mesh = self.build().meshes[0]
         # One meter square, a 0.1 m bevel at both faces, and 0.5 m total depth.

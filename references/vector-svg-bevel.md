@@ -12,7 +12,7 @@ from vector_svg import IDENTITY, parse_svg
 from vector_svg_bevel import bevel_shape
 from model3d_interchange import export_mesh
 
-document = parse_svg(b'''<svg xmlns="http://www.w3.org/2000/svg">
+document = parse_svg(b'''<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
   <path fill="#d94a32" d="M0 0 L20 0 L20 12 L0 12 Z"/>
 </svg>''')
 shape = document.layers[0].node
