@@ -47,7 +47,11 @@ class AcousticRaytraceTests(unittest.TestCase):
     def test_all_six_first_reflections_near_either_endpoint(self):
         step = 2.0 ** -34
         tiny = sys.float_info.min / 2
+        gap = 2.0 ** -52
         cases = (
+            ((1, 4, 1), (2, gap, 1), 'y_min', (2, 0, 1)),
+            ((1, 4, 3), (2, gap, gap), 'y_min', (2, 0, 1.75 * gap)),
+            ((math.ulp(0.0), 3, 1), (7, 3, 1), 'x_min', (0, 3, 1)),
             ((5e-10, 3, 1), (7, 3, 1), 'x_min', (0, 3, 1)),
             ((3, 3, 1), (10 - 5e-10, 3, 1), 'x_max', (10, 3, 1)),
             ((5e-10, 3, 1), (5e-10, 5, 1), 'y_min', (5e-10, 0, 1)),
@@ -64,6 +68,13 @@ class AcousticRaytraceTests(unittest.TestCase):
                                           [(name,) for name in walls])
                     reflection = next(path for path in first if path['walls'] == (wall,))
                     self.assertEqual(reflection['hits'], (hit,))
+
+    def test_last_crossing_near_upper_wall_after_another_bounce(self):
+        end = (2, math.nextafter(8, 0), 1)
+        paths = trace_paths(self.dimensions, (1, 4, 1), end, max_order=2)
+        hits = {path['walls']: path['hits'] for path in paths}
+        self.assertIn(('y_min', 'y_max'), hits)
+        self.assertEqual(hits[('y_min', 'y_max')][-1], (2, 8, 1))
 
     def test_shallow_crossing_is_distinct_from_an_earlier_hit(self):
         # The y hit is close to x_min, but their crossing times are 3/8 and 1/2.
@@ -154,6 +165,23 @@ class AcousticRaytraceTests(unittest.TestCase):
             paths = trace_paths(dimensions, source, receiver, max_order=2)
             for path in paths:
                 self.assertNotEqual(set(path['walls']), {'x_min', 'y_min'})
+
+    def test_distinct_crossings_separated_by_a_few_ulps_or_rounded_equal(self):
+        # y crosses at n/(4n + 1), just before x at 1/4. Keep the
+        # denominator exact even when 4 + 1/n would round to 4.
+        for n in (2 ** 48, 2 ** 51):
+            start, end = (1, 1, 1), (3, 3 + 1 / n, 1)
+            walls = ('y_min', 'x_min')
+            expected = ((1 / (4 * n + 1), 0, 1), (0, 1 / (4 * n), 1))
+            for source, listener, order, points in (
+                    (start, end, walls, expected),
+                    (end, start, walls[::-1], expected[::-1])):
+                with self.subTest(source=source, listener=listener):
+                    paths = trace_paths(self.dimensions, source, listener, max_order=2)
+                    hits = {path['walls']: path['hits'] for path in paths}
+                    self.assertIn(order, hits)
+                    self.assertEqual(hits[order], points)
+                    self.assertNotIn(order[::-1], hits)
 
     def test_equal_crossing_times_rounded_one_ulp_apart_are_omitted(self):
         # Both coordinates cross zero at 1/3, but 0.3 / (0.3 + 0.6)

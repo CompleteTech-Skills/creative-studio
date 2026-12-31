@@ -13,7 +13,6 @@ import numpy as np
 
 _WALLS = tuple((axis, side, f'{"xyz"[axis]}_{side}')
                for axis in range(3) for side in ('min', 'max'))
-_GEOMETRY_TOLERANCE = 1e-10
 
 
 def _vector(value, name, *, positive=False):
@@ -40,7 +39,15 @@ def _order(value):
     return result
 
 
-def _wall_plane(cell, axis, side, extent):
+def _integer_geometry(*vectors):
+    """Express all binary64 inputs exactly in the same units."""
+    ratios = [[value.as_integer_ratio() for value in vector] for vector in vectors]
+    # Every denominator is a power of two, so the largest covers them all.
+    scale = max(d for vector in ratios for _, d in vector)
+    return scale, [tuple(n * (scale // d) for n, d in vector) for vector in ratios]
+
+
+def _wall_plane(cell, side, extent):
     """Return this physical wall's plane in the current unfolded cell."""
     if (cell % 2 == 0) == (side == 'min'):
         return cell * extent
@@ -58,50 +65,51 @@ def _fold_coordinate(value, cell, extent):
     return (cell + 1) * extent - value
 
 
-def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, from_source):
+def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, scale, from_source):
     """Unfold a sequence and return it only when every hit is visible."""
-    delta = end - start
+    image = list(end)
     cells = [0, 0, 0]
     transitions = []
     for axis, side, _ in sequence:
-        # Measure to the plane and then from it to the reflected endpoint.
-        # Adding these offsets preserves small distances near an upper wall.
-        offset = _wall_plane(cells[axis], axis, side, dimensions[axis]) - start[axis]
+        cell = cells[axis]
+        plane = _wall_plane(cell, side, dimensions[axis])
+        transitions.append((axis, side, plane - start[axis]))
+        cells[axis] = _step_cell(cell, side)
         remaining = end[axis] if side == 'min' else dimensions[axis] - end[axis]
-        delta[axis] = offset + math.copysign(remaining, offset)
-        transitions.append((axis, side, offset))
-        cells[axis] = _step_cell(cells[axis], side)
+        image[axis] = plane + remaining if cells[axis] > cell else plane - remaining
 
+    hits = []
+    previous_num, previous_den = 0, 1
+    current_cells = [0, 0, 0]
+    for axis, side, offset in transitions:
+        # Compare exact crossing ratios. Only a true tie is an edge hit.
+        total = image[axis] - start[axis]
+        if total < 0:
+            offset, total = -offset, -total
+        if not 0 < offset < total or offset * previous_den <= previous_num * total:
+            return None
+        previous_num, previous_den = offset, total
+
+        # Weight both endpoints before dividing so even a tiny last segment
+        # contributes to the hit. Fold and check bounds before rounding.
+        remaining = total - offset
+        hit = []
+        for a, extent in enumerate(dimensions):
+            point = remaining * start[a] + offset * image[a]
+            folded = _fold_coordinate(point, current_cells[a], total * extent)
+            if not 0 <= folded <= total * extent:
+                return None
+            hit.append(folded / (total * scale))
+        hits.append(tuple(hit))
+        current_cells[axis] = _step_cell(current_cells[axis], side)
+
+    try:
+        delta = np.array([(image[a] - start[a]) / scale for a in range(3)])
+    except OverflowError:
+        return None
     length = math.hypot(*delta)
     if not math.isfinite(length) or length <= 0:
         return None
-
-    hits = []
-    previous_t = 0.0
-    current_cells = [0, 0, 0]
-    for axis, side, offset in transitions:
-        denominator = delta[axis]
-        if denominator == 0:
-            return None
-        t = float(offset / denominator)
-        if not (previous_t < t < 1.0):
-            return None
-        # A visible sequence lists every plane crossing in order, so an
-        # edge hit must tie two adjacent crossings. Allow a few ulps for
-        # unfolding and division, without comparing to the ray endpoints.
-        if hits and t - previous_t <= 8 * math.ulp(t):
-            return None
-        point = start + t * delta
-        folded = np.array([_fold_coordinate(point[a], current_cells[a], dimensions[a])
-                           for a in range(3)], dtype=np.float64)
-        folded[axis] = 0.0 if side == 'min' else dimensions[axis]
-        if np.any(folded < -_GEOMETRY_TOLERANCE) or np.any(
-                folded > dimensions + _GEOMETRY_TOLERANCE):
-            return None
-        hits.append(tuple(float(v) for v in folded))
-        current_cells[axis] = _step_cell(current_cells[axis], side)
-        previous_t = t
-
     direction = delta / length
     if from_source:
         # Look back from the listener's image. Folding an odd number of
@@ -162,17 +170,17 @@ def trace_paths(dimensions, source, listener, sound_speed=343.0, max_order=5):
         'length': direct_length,
         'time': direct_length / sound_speed,
     }]
-    # Always trace from the lexicographically smaller endpoint so swapping
-    # endpoints cannot change rounding at a visibility threshold.
+    # Use the same unfolded segment in both directions.
     from_source = tuple(source) < tuple(listener)
     start, end = (source, listener) if from_source else (listener, source)
+    scale, (dimensions, start, end) = _integer_geometry(dimensions, start, end)
     for order in range(1, max_order + 1):
         for sequence in itertools.product(_WALLS, repeat=order):
             # Keep the existing listener-to-source enumeration order.
             if from_source:
                 sequence = sequence[::-1]
             path = _path_for_sequence(dimensions, start, end, sequence, sound_speed,
-                                      from_source=from_source)
+                                      scale=scale, from_source=from_source)
             if path is not None:
                 paths.append(path)
     return paths
