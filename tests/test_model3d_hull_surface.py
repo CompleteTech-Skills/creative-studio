@@ -132,6 +132,32 @@ class HullSurfaceTests(unittest.TestCase):
                                  bounds=[[low, 0, 0], [high, 1, 1]])
                 self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
 
+    def test_distinct_metric_planes_must_preserve_each_occupied_width(self):
+        # Rounding the midpoint gives widths 4 and 2 instead of 3, even
+        # though the two cells together still span the intended extent.
+        for cells in ([0], [1], [0, 1]):
+            with self.subTest(cells=cells):
+                with self.assertRaises(RigError) as error:
+                    self.surface((2, 1, 1), [(x, 0, 0) for x in cells],
+                                 bounds=[[1e16, 0, 0], [1e16 + 6, 1, 1]])
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
+        # The first width is exact. Only the next cell crosses 2**53.
+        with self.assertRaises(RigError):
+            self.surface((1, 3, 1), [(0, 0, 0), (0, 1, 0)],
+                         bounds=[[0, 2**53 - 5, 0], [1, 2**53 + 4, 1]])
+
+        # Even a tiny absolute error can distort a small cell by a third.
+        with self.assertRaises(RigError):
+            self.surface((1, 1, 2), [(0, 0, 1)],
+                         bounds=[[0, 0, 1], [1, 1, 1 + 3 * sys.float_info.epsilon]])
+
+    def test_sparse_fractional_grid_allows_roundoff_and_unoccupied_gaps(self):
+        mesh = self.surface((1, 1_000_000, 1), [(0, 0, 0), (0, 999_999, 0)],
+                            bounds=[[0, 0, 0], [1, 1, 1]])
+        np.testing.assert_allclose(mesh['dimensions'], [1, 1, 1])
+        self.assertAlmostEqual(mesh['volume'], 2e-6)
+
     def test_analytic_volume_must_be_positive_and_finite(self):
         for side in (1e-120, 1e120):
             with self.subTest(side=side):

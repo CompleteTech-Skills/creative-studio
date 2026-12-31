@@ -70,6 +70,11 @@ def _metric_dimensions(origin, spacing, occupied):
                 coordinate = origin[axis] + plane * spacing[axis]
                 require(math.isfinite(coordinate) and coordinate > previous,
                         'MODEL3D_HULL_SURFACE', 'Metric grid planes must be finite and strictly increasing.')
+                if plane == index + 1:
+                    # Compare the emitted cell width to the step used for volume.
+                    # At a large origin, even distinct planes can be far off.
+                    require(math.isclose(coordinate - previous, spacing[axis], rel_tol=1e-9),
+                            'MODEL3D_HULL_SURFACE', 'Metric grid planes must preserve cell spacing.')
                 previous_index, previous = plane, coordinate
         dimensions.append(previous - first)
     require(all(math.isfinite(d) and d > 0 for d in dimensions),
