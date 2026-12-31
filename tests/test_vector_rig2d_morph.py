@@ -104,12 +104,21 @@ class ShapeKeyInterpolationTests(unittest.TestCase):
             with self.subTest(weight=weight), self.assertRaisesRegex(RigError, 'finite'):
                 interpolate_shape_key(rig, 'smile', weight)
 
-    def test_unsupported_topology_is_refused_without_subdivision(self):
+    def test_unequal_vertex_counts_are_resampled_before_interpolation(self):
         rig, _ = rig_with_key()
         target = rig['shape_keys'][0]['targets'][0]['outline']
         target[0]['vertices'].pop(1)
         validate_contract(rig)  # Unequal vertex counts are structurally valid for the contracts.
-        with self.assertRaisesRegex(RigError, 'topology|vertex'):
+        result = interpolate_shape_key(rig, 'smile', .5)
+        self.assertEqual(len(result['paths'][0]['outline'][0]['vertices']),
+                         len(rig['paths'][0]['outline'][0]['vertices']))
+        self.assertEqual(len(result['paths'][0]['outline'][0]['vertices']),
+                         len(target[0]['vertices']) + 1)
+
+    def test_incompatible_subpath_count_is_refused(self):
+        rig, _ = rig_with_key()
+        rig['shape_keys'][0]['targets'][0]['outline'].append(deepcopy(rig['paths'][0]['outline'][0]))
+        with self.assertRaisesRegex(RigError, 'subpaths|subpath'):
             interpolate_shape_key(rig, 'smile', .5)
 
     def test_closed_flag_mismatch_is_refused_with_diagnostic(self):
