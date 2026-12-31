@@ -172,6 +172,12 @@ class ContractTests(ContractCase):
 
 
 class RigTests(ContractCase):
+    def test_capabilities_document_does_not_call_working_nine_slice_packing_contract_only(self):
+        rows = (ROOT / 'docs' / 'capabilities.md').read_text(encoding='utf-8').splitlines()
+        vector_row = next(row for row in rows if 'shape keys across unequal segment counts' in row)
+        self.assertIn('Lottie profiles remain contract-only.', vector_row)
+        self.assertNotIn('nine-slice packs remain contract-only', vector_row)
+
     def test_capabilities_report_shape_key_interpolation_as_implemented(self):
         report = vector_rig2d.capabilities()
         self.assertIn('shape-key-interpolation', report['implemented'])
