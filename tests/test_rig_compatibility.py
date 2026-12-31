@@ -183,6 +183,20 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_schema_math_discovers_masked_grade_and_volumetrics_once(self):
+        from unittest.mock import patch
+
+        gate = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))
+        with patch.object(sys, 'path', list(sys.path)), \
+             patch.object(sys, 'argv', ['test_rig_gate.py', 'schema-math']), \
+             patch.object(unittest.defaultTestLoader, 'discover', return_value=unittest.TestSuite()) as discover, \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            self.assertEqual(gate['main'](), 0)
+        patterns = [call.kwargs['pattern'] for call in discover.call_args_list]
+        for filename in ('test_rig_cinematics3d_masked_grade_composite.py',
+                         'test_rig_vfx_volumetrics_acceptance.py'):
+            self.assertEqual(patterns.count(filename), 1, filename)
+
     def test_schema_math_preserves_vrm_and_volume_coverage(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py'):
@@ -222,6 +236,19 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             self.assertIn('ValidationTests', checks)
             self.assertNotIn('DensityTests', checks)
             self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
+
+    def test_volumetrics_acceptance_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        filename = 'test_rig_vfx_volumetrics_acceptance.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / filename).is_file())
+            self.assertNotIn(filename, regression_modules('2d'))
+            self.assertEqual(GROUPS['schema-math'].count(filename), 1)
+            self.assertIn(filename, regression_modules('all'))
 
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
