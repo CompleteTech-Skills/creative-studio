@@ -40,7 +40,7 @@ _CHAR.update(dict.fromkeys('nl', 'nn'))
 _CHAR.update(dict.fromkeys('kcgq', 'kk'))
 _CHAR.update(dict.fromkeys('szx', 'SS'))
 _CHAR.update({'j': 'CH', 'h': 'aa', 'r': 'RR', 'w': 'ou', 'y': 'ih'})
-_TOKEN = re.compile(r"\[[^\]]*\]|[^\W\d_]+(?:'[^\W\d_]+)?|[^\w\s]", re.UNICODE)
+_TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:'[^\W_]+)?|[^\w\s]", re.UNICODE)
 
 
 def _phones(token):
@@ -102,7 +102,7 @@ def align_transcript(transcript, duration, speech_windows):
     # Normalize decomposed accents so a letter and its combining mark remain
     # together in the token and can be reported as one unsupported word.
     for token in _TOKEN.findall(unicodedata.normalize('NFC', transcript)):
-        if not any(char.isalpha() for char in token):
+        if not any(char.isalnum() for char in token):
             continue
         phones = _phones(token)
         letters = token.lower().replace("'", '')

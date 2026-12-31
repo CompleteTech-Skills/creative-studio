@@ -111,6 +111,13 @@ class LipSyncAlignmentTests(unittest.TestCase):
         self.assertEqual(cues, [])
         self.assertEqual(len(warnings), 1)
 
+    def test_digit_tokens_are_reported_without_partial_cues(self):
+        cues, warnings = align_transcript('Room 2nd 66 B52', 1., [(.1, .9)])
+        self.assertEqual([cue['viseme'] for cue in cues], ['RR', 'ou', 'PP'])
+        self.assertEqual(len(warnings), 3)
+        for token in ('2nd', '66', 'B52'):
+            self.assertTrue(any(token in warning for warning in warnings), token)
+
     def test_timed_cues_convert_to_animation_clip(self):
         duration = self.wav(np.ones(8000, dtype='<i2') * 12000)
         cues = [{'start': .1, 'end': .35, 'viseme': 'PP'},
