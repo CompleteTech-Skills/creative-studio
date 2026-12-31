@@ -10,9 +10,11 @@ from vfx_godrays_blender import blocker_intersects_frustum
 
 
 class SchemaMathGateTests(unittest.TestCase):
-    def test_merge_keeps_gobo_and_robotics_in_schema_math_once(self):
+    def test_schema_math_registers_gobo_volumetrics_and_robotics_once(self):
         from test_rig_gate import GROUPS
-        for suite in ('test_rig_godray_placement.py', 'test_rig_robotics_mjcf_sdf.py'):
+        for suite in ('test_rig_godray_placement.py',
+                      'test_rig_vfx_volumetrics_acceptance.py',
+                      'test_rig_robotics_mjcf_sdf.py'):
             with self.subTest(suite=suite):
                 self.assertEqual(GROUPS['schema-math'].count(suite), 1)
                 self.assertEqual(sum(files.count(suite) for files in GROUPS.values()), 1)
