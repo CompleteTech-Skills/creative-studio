@@ -91,19 +91,20 @@ def _locate(curves, lengths, fraction, side='right'):
     if fraction >= 1:
         return len(curves) - 1, 1.0
     if total <= 1e-12:
-        scaled = fraction * len(curves)
-        if side == 'left' and abs(scaled - round(scaled)) <= 1e-12:
-            index = min(len(curves) - 1, max(0, int(round(scaled)) - 1))
-            return index, 1.0
-        index = min(len(curves) - 1, int(scaled))
-        return index, scaled - index
+        for index in range(len(curves)):
+            boundary = (index + 1) / len(curves)
+            if fraction < boundary or (fraction == boundary and side == 'left'):
+                return index, min(1.0, max(0.0, fraction * len(curves) - index))
     distance, target = 0.0, fraction * total
     for index, length in enumerate(lengths):
         boundary = distance + length
-        is_boundary = abs(target - boundary) <= max(1e-12, total * 1e-14)
-        if (target < boundary and not is_boundary) or (is_boundary and side == 'left') or index == len(lengths) - 1:
-            if length <= 1e-12:
+        boundary_fraction = boundary / total
+        is_boundary = fraction == boundary_fraction
+        if (fraction < boundary_fraction) or (is_boundary and side == 'left') or index == len(lengths) - 1:
+            if length == 0:
                 return index, 0.0
+            if is_boundary:
+                return index, 1.0
             wanted = min(length, max(0.0, target - distance))
             if wanted <= 0:
                 return index, 0.0
@@ -144,7 +145,7 @@ def _resample(subpath, breaks):
         if i0 == i1 and t1 >= t0:
             pieces.append(_subcurve(curves[i0], t0, t1))
         else:
-            pieces.append(_subcurve(curves[i0], t0, 1.0))
+            _fail('Resampling interval crosses an original curve boundary.')
     vertices = []
     for index, piece in enumerate(pieces):
         if index == 0:
@@ -156,7 +157,7 @@ def _resample(subpath, breaks):
                          'handle_out': list(piece[3])})
     for index, fraction in enumerate(breaks):
         boundary = next((i for i, value in enumerate(original_breaks)
-                         if abs(value - fraction) <= 1e-12), None)
+                         if value == fraction), None)
         if boundary is not None:
             vertex_index = (boundary % len(subpath['vertices']) if subpath['closed']
                             else min(boundary, len(subpath['vertices']) - 1))
@@ -165,6 +166,9 @@ def _resample(subpath, breaks):
     if subpath['closed']:
         vertices[0]['handle_in'] = list(pieces[-1][2])
         vertices.pop()
+    for vertex in vertices:
+        if vertex['handle_in'] == vertex['point'] or vertex['handle_out'] == vertex['point']:
+            vertex['mode'] = 'corner'
     return {'closed': subpath['closed'], 'vertices': vertices}
 
 
@@ -175,11 +179,7 @@ def _align_subpaths(source, target):
     ordered = sorted(source_breaks + target_breaks)
     breaks = []
     for value in ordered:
-        if breaks and value - breaks[-1] <= 1e-12:
-            # Merge numerically equivalent arc positions without creating sliver segments.
-            if breaks[-1] not in (0.0, 1.0) and value not in (0.0, 1.0):
-                breaks[-1] = (breaks[-1] + value) * .5
-        else:
+        if not breaks or value != breaks[-1]:
             breaks.append(value)
     breaks[0], breaks[-1] = 0.0, 1.0
     if len(breaks) - 1 > LIMITS['vertices']:

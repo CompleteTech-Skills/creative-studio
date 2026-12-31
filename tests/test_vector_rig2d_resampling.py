@@ -8,7 +8,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from vector_rig2d_bind import bind_svg
-from vector_rig2d_morph import interpolate_shape_key
+from rig_errors import RigError
+from vector_rig2d_morph import _resample, interpolate_shape_key
 
 
 def vertex(point, incoming=None, outgoing=None, mode='corner'):
@@ -146,9 +147,23 @@ class UnequalSegmentResamplingTests(unittest.TestCase):
         source = dict(closed=True, vertices=[vertex((2, 2)) for _ in range(4)])
         target = dict(closed=True, vertices=[vertex((2, 2)) for _ in range(6)])
         rig = rig_for(source, target)
-        first = interpolate_shape_key(rig, 'shape-change', .5)
-        second = interpolate_shape_key(rig, 'shape-change', .5)
-        self.assertEqual(first, second)
+        for weight in (0, .5, 1):
+            first = interpolate_shape_key(rig, 'shape-change', weight)
+            second = interpolate_shape_key(rig, 'shape-change', weight)
+            self.assertEqual(first, second)
+
+    def test_nearby_boundaries_preserve_both_curves(self):
+        source = dict(closed=True, vertices=[vertex((0, 0)), vertex((50, 0))])
+        target = dict(closed=True, vertices=[vertex((0, 0)), vertex((50 - 8e-11, 0)),
+                                             vertex((50, 0)), vertex((25, 0))])
+        rig = rig_for(source, target)
+        for weight in (0, 1):
+            outline = interpolate_shape_key(rig, 'shape-change', weight)['paths'][0]['outline'][0]
+            points = [v['point'] for v in outline['vertices']]
+            self.assertTrue(any(abs(p[0] - 25) < 1e-5 for p in points))
+            self.assertTrue(any(p[0] == 50 for p in points))
+        with self.assertRaises(RigError):
+            _resample(source, [0.0, 1.0])
 
 
 if __name__ == '__main__':
