@@ -243,7 +243,7 @@ class PosixWorkerTests(WorkerGuardCase):
 
     def workspaces(self):
         return [path.name for path in self.temp.iterdir()
-                if not path.name.startswith(('hatch-physics-workers-', '.hatch-physics-workspace-recovery.lock-'))]
+                if not path.name.startswith('hatch-physics-workers-')]
 
     def test_termination_signals_clean_up_and_stay_visible_in_the_exit_code(self):
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

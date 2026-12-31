@@ -3,7 +3,6 @@ from __future__ import annotations
 import json, os, secrets, stat, tempfile
 from pathlib import Path
 
-_COLLECTOR = '.hatch-physics-workspace-recovery.lock'
 _SUFFIX = '.hatch-lock'
 
 def _same(a, b): return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
@@ -120,11 +119,9 @@ class PreparedWorkspace:
     def __exit__(self, *_): self.close()
 
 def _collector(pfd):
-    name = _COLLECTOR + '-' + str(os.getuid())
-    try: return _marker(pfd, name)
-    except FileNotFoundError:
-        try: return _marker(pfd, name, True)
-        except FileExistsError: return _marker(pfd, name)
+    # Open the directory again so closing the collector releases its flock
+    # independently of the descriptor retained by the workspace lease.
+    return os.open('.', os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0), dir_fd=pfd)
 
 def reserve(parent=None, prefix='hatch-physics-prepared-'):
     """Recover eligible abandoned workspaces, then reserve a locked directory."""
