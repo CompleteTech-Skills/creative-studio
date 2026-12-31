@@ -23,6 +23,8 @@ LAST_VALID_FRAME = None
 # Energy a gravity-only world may gain, as a share of the energy it released.
 ENERGY_GAIN_LIMIT = .03
 INITIAL_SEPARATION_SPEED = .05  # m/s per pair, weighted by participating mass
+# Reported settled runs rose 0.02 m; the smallest failed rise was 0.09 m.
+INELASTIC_REBOUND_TOLERANCE = .04
 BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
                 (0., 1., 0., 0.), (0., 0., 0., 1.)))
 
@@ -550,6 +552,114 @@ def energy_gain(world, tracks, dt, periods, overlapping):
     return found
 
 
+def zero_restitution_rebound(world, tracks, bodies):
+    """Find a heavy dynamic body separating upward from a lighter support.
+
+    Relative height removes common support motion. Driven worlds are excluded:
+    without solver contact forces their motion cannot be attributed to this
+    impact from finished transforms alone.
+    """
+    if world.get('forces') or world.get('joints') or not world.get('materials'):
+        return None
+    gravity = world['gravity']
+    magnitude = math.sqrt(sum(value*value for value in gravity))
+    if magnitude <= 1e-9:
+        return None
+    up = tuple(-value/magnitude for value in gravity)
+    reference = (1., 0., 0.) if abs(up[0]) < .8 else (0., 0., 1.)
+    tangent_a = (up[1]*reference[2]-up[2]*reference[1],
+                 up[2]*reference[0]-up[0]*reference[2],
+                 up[0]*reference[1]-up[1]*reference[0])
+    length = math.sqrt(sum(value*value for value in tangent_a))
+    tangent_a = tuple(value/length for value in tangent_a)
+    tangent_b = (up[1]*tangent_a[2]-up[2]*tangent_a[1],
+                 up[2]*tangent_a[0]-up[0]*tangent_a[2],
+                 up[0]*tangent_a[1]-up[1]*tangent_a[0])
+    materials = {item['id']: item for item in world['materials']}
+
+    def dot(a, b):
+        return sum(x*y for x, y in zip(a, b))
+
+    def support_extent(body, axis):
+        shape = body['colliders'][0]['shape']
+        if shape['type'] == 'sphere':
+            return shape['radius']
+        half = [value/2 for value in shape['size']]
+        x, y, z, w = body['transform']['rotation']
+        f = 2/(x*x+y*y+z*z+w*w)
+        axes = ((1-f*(y*y+z*z), f*(x*y+z*w), f*(x*z-y*w)),
+                (f*(x*y-z*w), 1-f*(x*x+z*z), f*(y*z+x*w)),
+                (f*(x*z+y*w), f*(y*z-x*w), 1-f*(x*x+y*y)))
+        return sum(half[i]*abs(dot(axes[i], axis)) for i in range(3))
+
+    def footprint_overlaps(upper, lower, frame):
+        a, b = tracks[upper['id']][frame], tracks[lower['id']][frame]
+        for axis in (tangent_a, tangent_b):
+            center_gap = abs(dot(tuple(x-y for x, y in zip(a, b)), axis))
+            if center_gap > support_extent(upper, axis)+support_extent(lower, axis)+.01:
+                return False
+        return True
+
+    def has_competing_contact(upper, lower, frame):
+        for other in bodies:
+            if other['id'] in (upper['id'], lower['id']):
+                continue
+            other_extent = support_extent(other, up)
+            for sample in (frame, frame+1):
+                delta = tuple(a-b for a, b in zip(tracks[upper['id']][sample], tracks[other['id']][sample]))
+                if (abs(dot(delta, up)) <= support_extent(upper, up)+other_extent+.03 and
+                        footprint_overlaps(upper, other, sample)):
+                    return True
+        return False
+
+    found = None
+    dynamics = [body for body in bodies if body['mode'] == 'dynamic']
+    # A third moving body could supply the impulse. Static ground is allowed.
+    if len(dynamics) != 2 or any(body['mode'] == 'kinematic' for body in bodies):
+        return None
+    for first_index, first in enumerate(dynamics):
+        for second in dynamics[first_index+1:]:
+            heavy, light = sorted((first, second), key=lambda body: body['mass']['kilograms'], reverse=True)
+            if heavy['mass']['kilograms'] <= light['mass']['kilograms']:
+                continue
+            if (materials[heavy['colliders'][0]['material']]['restitution'] != 0 or
+                    materials[light['colliders'][0]['material']]['restitution'] != 0):
+                continue
+            relative = [dot(tuple(a-b for a, b in zip(heavy_pose, light_pose)), up)
+                        for heavy_pose, light_pose in zip(tracks[heavy['id']], tracks[light['id']])]
+            contact_distance = support_extent(heavy, up)+support_extent(light, up)
+            for frame in range(len(relative)-1):
+                # Crossing the support plane between samples allows contact
+                # whose exact instant was not one of the stored frames.
+                if relative[frame] < contact_distance-.03 or relative[frame+1] > contact_distance+.03:
+                    continue
+                if relative[frame+1] >= relative[frame] or not (footprint_overlaps(heavy, light, frame) or
+                                                                 footprint_overlaps(heavy, light, frame+1)):
+                    continue
+                if has_competing_contact(heavy, light, frame):
+                    continue
+                end = min(len(relative), frame+4)
+                lowest = min(relative[frame+1:end])
+                peak = max(relative[frame+1:])
+                relative_rise = peak-lowest
+                heavy_heights = [dot(pose, up) for pose in tracks[heavy['id']]]
+                heavy_lowest = min(heavy_heights[frame+1:end])
+                heavy_peak = max(heavy_heights[frame+1:])
+                rise = min(relative_rise, heavy_peak-heavy_lowest)
+                if rise <= INELASTIC_REBOUND_TOLERANCE:
+                    continue
+                peak_frame = relative.index(peak, frame+1)
+                if peak_frame <= frame+1 or not footprint_overlaps(heavy, light, frame+1):
+                    continue
+                result = (frame, 'Dynamic body '+heavy['id']+' rebounded from lighter dynamic support '+light['id']+
+                          ' by '+format(rise, '.3g')+' m with zero restitution',
+                          'review solver stability or collision geometry', [heavy['id'], light['id']])
+                if found is None or frame < found[0]:
+                    found = result
+                break
+    return found
+
+
 def check_trajectories(world, states, native):
     """Refuse a completed bake whose samples cannot be a rigid-body motion."""
     global LAST_VALID_FRAME
@@ -561,7 +671,8 @@ def check_trajectories(world, states, native):
     overlapping = initial_overlaps(native)
     dt, travel, periods = trajectory_motion(world, tracks, half_extents, overlapping)
     faults = [fault for fault in (static_box_crossing(native, half_extents, tracks, travel),
-                                  energy_gain(world, tracks, dt, periods, overlapping)) if fault is not None]
+                                  energy_gain(world, tracks, dt, periods, overlapping),
+                                  zero_restitution_rebound(world, tracks, native)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame
