@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 import camera3d_staging_qa as staging
+import camera3d_math
 
 
 def evaluated(frame, camera):
@@ -109,6 +110,84 @@ class Camera3DStagingQATests(unittest.TestCase):
             staging.check_staging([], sight_radius_m=-0.01)
         with self.assertRaises(ValueError):
             self.shot({'frame': 1, 'subframe_ticks': 0}, [0, 0, 0], obstacles={'': box([0, 0, 0], [1, 1, 1])})
+
+    def test_subject_radius_fan_finds_torso_edge_occlusion_with_clear_center(self):
+        # The center ray at x=0 misses this narrow obstruction; a torso edge
+        # ray for a 0.66 m wide subject passes through it.
+        frames = [self.shot({'frame': 30, 'subframe_ticks': 0}, [0, 0, 0],
+                            subject=[0, 0, -5], obstacles={
+                                'edge-post': box([0.12, -0.04, -2.6], [0.16, 0.04, -2.4])})]
+        self.assertFalse(staging.check_staging(frames, subject_radius_m=0.0))
+        findings = staging.check_staging(frames, subject_radius_m=0.33)
+        occluded, = [item for item in findings if item['code'] == 'CAM_OCCLUDED']
+        self.assertEqual(occluded['objects'], ['edge-post'])
+
+    def test_unsuccessful_post_nudge_reports_residual_grazing(self):
+        # A broad slab catches every bounded candidate sightline, so no
+        # suggested offset can be represented as clear.
+        frames = [self.shot({'frame': 31, 'subframe_ticks': 0}, [0, 0, 0],
+                            subject=[0, 0, -5], obstacles={
+                                'curtain': box([-20, -20, -3], [20, 20, -2])})]
+        findings = staging.check_staging(frames, subject_radius_m=0.33,
+                                         sight_radius_m=0.01, nudge_m=0.01)
+        occluded, = [item for item in findings if item['code'] == 'CAM_OCCLUDED']
+        self.assertNotIn('nudge_m', occluded)
+        self.assertTrue(occluded.get('residual_grazing'))
+
+    def test_small_nudge_is_rechecked_against_full_subject_fan(self):
+        frames = [self.shot({'frame': 34, 'subframe_ticks': 0}, [0, 0, 0],
+                            subject=[0, 0, -5], obstacles={
+                                'edge-post': box([0.12, -0.04, -2.6], [0.16, 0.04, -2.4])})]
+        findings = staging.check_staging(frames, subject_radius_m=0.33, nudge_m=0.1)
+        occluded, = [item for item in findings if item['code'] == 'CAM_OCCLUDED']
+        self.assertIn('nudge_m', occluded)
+        self.assertLessEqual(sum(value * value for value in occluded['nudge_m']) ** 0.5, 0.1)
+        self.assertFalse(occluded.get('residual_grazing', False))
+
+    def test_translated_camera_uses_projection_and_warns_when_subject_exits_frustum(self):
+        # At 5.5 m, a 2.3 m lateral translation is about 22.7 degrees,
+        # outside a 50 mm lens on a 36 mm sensor (about 19.8 degree half-FOV).
+        evaluated_camera = evaluated({'frame': 32, 'subframe_ticks': 0}, [0, 0, 0])
+        optics = {'schema_version': 1, 'kind': 'camera3d-optics', 'id': 'test-optics',
+                  'version': '1.0.0', 'projection': {
+                      'type': 'perspective', 'focal_length_mm': 50,
+                      'sensor_width_mm': 36, 'sensor_height_mm': 24,
+                      'sensor_fit': 'horizontal', 'shift_x': 0, 'shift_y': 0,
+                      'near_clip_m': 0.1, 'far_clip_m': 100},
+                  'depth_of_field': {'enabled': False, 'focus_distance_m': 5,
+                      'f_stop': 2.8, 'aperture_blades': 7,
+                      'aperture_rotation_rad': 0, 'anamorphic_ratio': 1}}
+        render = {'schema_version': 1, 'kind': 'camera3d-render', 'id': 'test-render',
+                  'version': '1.0.0', 'width': 360, 'height': 240,
+                  'pixel_aspect': {'numerator': 1, 'denominator': 1},
+                  'overscan': 1, 'gate_fit': 'crop', 'output': 'png',
+                  'color_space': 'srgb', 'transparent': False, 'max_pixels': 86400}
+        projection = camera3d_math.projection_matrix(optics, render).tolist()
+        shot = staging.scene_shot(
+            evaluated_camera, subject_id='lead', subject_world=[0, 0, -5.5],
+            obstacles={'wall': box([-1, -1, -3], [2.2, 1, -2])},
+            camera_projection={'projection_matrix': projection})
+        findings = staging.check_staging([shot], nudge_m=2.3)
+        offscreen, = [item for item in findings if item['code'] == 'CAM_SUBJECT_OFFSCREEN']
+        self.assertEqual(offscreen['frame'], shot['time'])
+        occluded, = [item for item in findings if item['code'] == 'CAM_OCCLUDED']
+        self.assertGreater(sum(value * value for value in occluded['nudge_m']) ** 0.5, 0)
+        translated = deepcopy(shot['camera_world_matrix'])
+        translated[0][3] += 2.3
+        self.assertFalse(camera3d_math.frustum_contains(
+            shot['subjects']['lead'], translated, projection))
+        self.assertEqual(len(occluded['suggested_rotation']), 4)
+
+    def test_subject_radius_must_be_finite_and_nonnegative(self):
+        for radius in (-0.01, float('inf'), float('nan'), True, '0.3'):
+            with self.subTest(radius=radius), self.assertRaises(ValueError):
+                staging.check_staging([], subject_radius_m=radius)
+
+    def test_legacy_scene_shot_and_checker_calls_keep_center_sightline_contract(self):
+        shot = self.shot({'frame': 33, 'subframe_ticks': 0}, [0, 0, 0], subject=[0, 0, -5],
+                         obstacles={'edge-post': box([0.25, -0.04, -2.6], [0.29, 0.04, -2.4])})
+        self.assertNotIn('subject_radius_m', shot)
+        self.assertEqual(staging.check_staging([shot]), [])
 
 
 if __name__ == '__main__':
