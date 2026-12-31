@@ -13,6 +13,7 @@ export function createPlaybackController({states, onFrame = () => {}, onState = 
       if (remaining < current.durations_ms[index]) { frameIndex = index; break; }
       remaining -= current.durations_ms[index];
     }
+    if (current.mode === 'hold' && !playing && position >= length) frameIndex = current.hold_frame;
     return {state: current.state, positionMs, playing, viewer, frameIndex,
       clipTimeSeconds: current.clip_duration_ms ? (positionMs / length) * current.clip_duration_ms / 1000 : (positionMs / 1000),
       totalMs: length, clip: current.clip, cell: current.cells[frameIndex]};
@@ -51,6 +52,19 @@ export function createPlaybackController({states, onFrame = () => {}, onState = 
   return {selectState, play, pause, seek, tick, setViewer, viewerReady, snapshot: sample};
 }
 
+export function applySpriteFrame(image, frame, scale = 8) {
+  if (!image || !frame) return false;
+  const container = image.parentElement;
+  if (container) {
+    container.style.width = `${frame.width * scale}px`;
+    container.style.height = `${frame.height * scale}px`;
+  }
+  image.style.width = `${image.naturalWidth * scale}px`;
+  image.style.height = `${image.naturalHeight * scale}px`;
+  image.style.transform = `translate(-${frame.x * scale}px, -${frame.y * scale}px)`;
+  return true;
+}
+
 async function start() {
   const response = await fetch('review.json');
   if (!response.ok) throw new Error('review.json could not be loaded.');
@@ -62,7 +76,6 @@ async function start() {
   const image = document.querySelector('#sprite'), stateSelect = document.querySelector('#state');
   const seek = document.querySelector('#seek'), status = document.querySelector('#playback-state');
   const missing = document.querySelector('#missing-clip'), iframe = document.querySelector('#rig-frame');
-  const frame = document.querySelector('#sprite-frame');
   image.src = metadata.assets.atlas;
   await image.decode();
   const spriteScale = 8;
@@ -83,6 +96,7 @@ async function start() {
     const label = document.querySelector('#frame-label');
     if (label) label.textContent = state.state ? `${state.state} · cell ${state.frameIndex + 1}` : 'No state selected';
   }, onFrame(state, row) {
+    applySpriteFrame(image, state.cell, spriteScale);
     if (!row || !state.cell || !row.clip_duration_ms) { missing.hidden = false; missing.textContent = `Missing rig clip or sprite cell for ${row?.state || 'this state'}.`; return; }
     const child = iframe.contentWindow;
     if (!child || !child.hatchReady || !child.hatchReview) { missing.hidden = false; missing.textContent = `Waiting for rig clip: ${row.clip}`; return; }
@@ -94,10 +108,6 @@ async function start() {
       missing.hidden = true;
       missing.textContent = '';
     } catch (error) { missing.hidden = false; missing.textContent = `Clip unavailable: ${row.clip}`; }
-    frame.style.width = `${state.cell.width * spriteScale}px`; frame.style.height = `${state.cell.height * spriteScale}px`;
-    image.style.width = `${image.naturalWidth * spriteScale}px`;
-    image.style.height = `${image.naturalHeight * spriteScale}px`;
-    image.style.transform = `translate(-${state.cell.x * spriteScale}px, -${state.cell.y * spriteScale}px)`;
   }});
   let generation = controller.setViewer(iframe.contentWindow);
   iframe.addEventListener('load', () => {

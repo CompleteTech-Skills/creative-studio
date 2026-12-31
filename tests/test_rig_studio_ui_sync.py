@@ -36,8 +36,10 @@ class UnifiedStudioSyncBundleTests(unittest.TestCase):
             'id': 'sync-contract',
             'layout': {'columns': 3, 'cell_width': 4, 'cell_height': 3},
             'states': [
-                {'id': 'idle', 'frames': 3, 'durations': [80, 230, 410], 'purpose': 'idle timing'},
-                {'id': 'turn', 'frames': 1, 'durations': [125], 'purpose': 'turn timing'},
+                {'id': 'idle', 'frames': 3, 'durations': [80, 230, 410], 'purpose': 'idle timing',
+                 'playback': {'mode': 'once'}},
+                {'id': 'turn', 'frames': 1, 'durations': [125], 'purpose': 'turn timing',
+                 'playback': {'mode': 'hold', 'hold_frame': 0}},
             ],
         }), encoding='utf-8')
         self.atlas = self.root / 'atlas.png'
@@ -67,7 +69,10 @@ class UnifiedStudioSyncBundleTests(unittest.TestCase):
         self.assertEqual(states['idle']['durations_ms'], [80, 230, 410])
         self.assertEqual(states['turn']['durations_ms'], [125])
         self.assertEqual(states['idle']['clip'], 'bend')
-        self.assertEqual(states['idle']['loop'], self.rig.clips['bend'].get('loop', True))
+        self.assertEqual(states['idle']['mode'], 'once')
+        self.assertFalse(states['idle']['loop'])
+        self.assertEqual(states['turn']['mode'], 'hold')
+        self.assertEqual(states['turn']['hold_frame'], 0)
         self.assertEqual(states['turn']['clip'], 'neutral')
         self.assertEqual(manifest['state_status'], {'idle': 'pending', 'turn': 'pending'})
 

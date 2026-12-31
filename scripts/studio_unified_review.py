@@ -76,8 +76,11 @@ def create_unified_review(profile_path, atlas_path, rig_root, state_to_clip, des
             require(x >= 0 and y >= 0 and x + w <= width and y + h <= height,
                     'UNIFIED_REVIEW_CROP', 'Profile cell crop extends beyond the atlas.')
             rects.append(dict(x=x, y=y, width=w, height=h))
+        playback = state.get('playback', {})
+        mode = playback.get('mode', 'loop')
         cells.append(dict(state=state['id'], clip=state_to_clip[state['id']], cells=rects,
-                          durations_ms=list(state['durations']), loop=state.get('loop', rig.clips[state_to_clip[state['id']]].get('loop', True)),
+                          durations_ms=list(state['durations']), mode=mode,
+                          loop=(mode == 'loop'), hold_frame=playback.get('hold_frame', 0),
                           status='pending'))
 
     require(not destination.exists(), 'UNIFIED_REVIEW_EXISTS', 'Use a new review destination.')

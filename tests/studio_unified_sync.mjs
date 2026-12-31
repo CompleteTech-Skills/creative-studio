@@ -1,10 +1,10 @@
 /* Run with: node --experimental-default-type=module tests/studio_unified_sync.mjs */
 import assert from 'node:assert/strict';
-import {createPlaybackController} from '../assets/studio-unified-review/sync.js';
+import {applySpriteFrame, createPlaybackController} from '../assets/studio-unified-review/sync.js';
 
 const states = [
   {state: 'idle', clip: 'rest', clip_duration_ms: 2000, cells: [{x: 0}, {x: 1}, {x: 2}], durations_ms: [80, 230, 410], loop: true},
-  {state: 'turn', clip: 'turn_clip', clip_duration_ms: 800, cells: [{x: 3}, {x: 4}], durations_ms: [100, 300], loop: false},
+  {state: 'turn', clip: 'turn_clip', clip_duration_ms: 800, cells: [{x: 3}, {x: 4}], durations_ms: [100, 300], mode: 'hold', hold_frame: 1, loop: false},
 ];
 const frames = [];
 const controller = createPlaybackController({states, onFrame: frame => frames.push(frame)});
@@ -32,6 +32,20 @@ controller.selectState('turn');
 controller.seek(400, 1000);
 assert.equal(controller.snapshot().frameIndex, 1);
 assert.equal(controller.snapshot().positionMs, 400);
+
+// Hold mode selects the declared hold cell when playback reaches its end.
+controller.selectState('turn');
+controller.play(1500);
+controller.tick(1900);
+assert.equal(controller.snapshot().playing, false);
+assert.equal(controller.snapshot().frameIndex, 1);
+
+// Sprite crop updates remain available when the rig clip cannot be evaluated.
+const spriteParent = {style: {}};
+const sprite = {naturalWidth: 12, naturalHeight: 6, parentElement: spriteParent, style: {}};
+assert.equal(applySpriteFrame(sprite, {x: 4, y: 2, width: 4, height: 3}), true);
+assert.equal(spriteParent.style.width, '32px');
+assert.equal(sprite.style.transform, 'translate(-32px, -16px)');
 controller.play(1000);
 controller.tick(1401);
 assert.equal(controller.snapshot().playing, false);
