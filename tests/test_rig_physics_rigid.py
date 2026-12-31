@@ -44,6 +44,18 @@ def kinematic_floor(world,payloads):
 
 
 class RigidContractTests(unittest.TestCase):
+    def test_trajectory_reference_describes_inelastic_rebound(self):
+        guide = (Path(__file__).resolve().parents[1] / 'references/physics-backends.md').read_text(encoding='utf-8')
+        section = guide.split('## Trajectory check on a finished Blender bake', 1)[1].split('\n## ', 1)[0]
+        text = ' '.join(section.split())
+        for phrase in ('in these three cases', '**Zero-restitution rebound:**',
+                       'exactly two dynamic bodies', 'no forces, joints or kinematic bodies',
+                       'nonzero gravity', 'zero restitution', 'more than 0.04 m',
+                       'relative to the lighter body', 'height along the gravity-opposing direction',
+                       'next three samples', 'later sample'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
     def test_density_assignment_is_explicit_and_immutable(self):
         world,_=build_inputs();body=world['bodies'][0];before=deepcopy(body)
         derived=density_mass(body,1000)
