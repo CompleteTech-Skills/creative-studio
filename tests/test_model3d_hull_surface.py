@@ -89,6 +89,9 @@ class HullSurfaceTests(unittest.TestCase):
             self.surface((1, 1, 1), [])
         with self.assertRaisesRegex(RigError, 'edge|corner|manifold|contact'):
             self.surface((2, 2, 1), [(0, 0, 0), (1, 1, 0)])
+        with self.assertRaisesRegex(RigError, 'edge|corner|manifold|contact'):
+            self.surface((2, 2, 2), [(0, 0, 0), (1, 1, 0), (0, 0, 1),
+                                     (1, 0, 1), (1, 1, 1)])
         with self.assertRaises(RigError):
             self.surface((1, 1, 1), [(0, 0, 0)], max_faces=11)
         with self.assertRaises(RigError):

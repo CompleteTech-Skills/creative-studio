@@ -54,9 +54,8 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
         require(index not in occupied, 'MODEL3D_HULL_SURFACE', 'Retained cell indices must be unique.')
         occupied.add(index)
 
-    # Diagonal contacts between separate face-connected solids create a
-    # non-manifold join. Diagonal neighbors already joined through occupied
-    # face paths are part of the same voxel solid and are valid.
+    # Edge-diagonal contacts with both shared face neighbors empty create a
+    # non-manifold edge, even when another path joins the cells into one solid.
     component = {}
     component_id = 0
     for seed in sorted(occupied):
@@ -83,7 +82,19 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
                     if dx == dy == dz == 0 or abs(dx) + abs(dy) + abs(dz) == 1:
                         continue
                     other = (x + dx, y + dy, z + dz)
-                    if other in occupied and cell < other and component[cell] != component[other]:
+                    if other not in occupied or cell >= other:
+                        continue
+                    if abs(dx) + abs(dy) + abs(dz) == 2:
+                        shared = []
+                        for axis, delta in enumerate((dx, dy, dz)):
+                            if delta:
+                                neighbor = list(cell)
+                                neighbor[axis] += delta
+                                shared.append(tuple(neighbor))
+                        if not any(neighbor in occupied for neighbor in shared):
+                            require(False, 'MODEL3D_HULL_CONTACT',
+                                    'Edge or corner contact between occupied cells prevents a manifold solid.')
+                    elif component[cell] != component[other]:
                         require(False, 'MODEL3D_HULL_CONTACT',
                                 'Edge or corner contact between occupied cells prevents a manifold solid.')
 
