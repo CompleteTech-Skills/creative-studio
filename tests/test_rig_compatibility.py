@@ -36,17 +36,8 @@ class RigCompatibilityTests(unittest.TestCase):
             self.assertNotIn(old_name, regression_modules('2d'))
             self.assertIn(name, regression_modules('all'))
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
-        self.assertEqual(groups['schema-math'].count(name), 1)
-
-        patterns = []
-        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
-             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
-             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
-            with self.assertRaises(SystemExit) as result:
-                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
-        self.assertEqual(result.exception.code, 0)
-        self.assertNotIn(name, patterns)
-        self.assertNotIn(old_name, patterns)
+        matches = [gate for gate, files in groups.items() for file in files if file == name]
+        self.assertEqual(matches, ['schema-math'], name)
 
         patterns = []
         with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
@@ -214,6 +205,11 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             self.assertIn('ValidationTests', checks)
             self.assertNotIn('DensityTests', checks)
             self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
+
+    def test_volumetrics_acceptance_runs_only_in_schema_math(self):
+        self.assert_rig_test_only_in_schema_math(
+            'test_rig_vfx_volumetrics_acceptance.py',
+            'test_vfx_volumetrics_acceptance.py')
 
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']

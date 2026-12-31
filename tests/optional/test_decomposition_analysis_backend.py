@@ -19,6 +19,44 @@ ROOT=Path(__file__).resolve().parents[2]
 @unittest.skipUnless(os.environ.get('HATCH_ANALYSIS_BACKEND_TEST') == '1',
                      'optional OpenCV backend; enable HATCH_ANALYSIS_BACKEND_TEST=1')
 class RealAnalysisBackendTests(unittest.TestCase):
+    def test_opt_in_smile_detector_retains_evidence_and_blank_stays_unsupported(self):
+        from PIL import Image
+        source=ROOT/'examples/decomposition/analysis/astronaut.png'
+        with tempfile.TemporaryDirectory() as temp:
+            home=Path(temp);root=home/'astronaut-run'
+            create_decomposition(source,root,background='keep',origin='NASA source; optional smile cascade execution')
+            job=analysis.prepare(root,'opencv-haar',enabled=True,
+                                 taxonomy=['face/region','face/eye-region','face/mouth-region'])
+            result=analysis.run(root,job['job'])
+            self.assertEqual(result['status'],'proposed')
+            folder=root/'analysis-jobs'/job['job']
+            response=json.loads((folder/'response.json').read_text())
+            smiles=[part for part in response['annotation']['components']
+                    if part['category']=='face/mouth-region']
+            self.assertTrue(smiles)
+            self.assertLessEqual(len(smiles),1)
+            self.assertEqual(response['model'],job['request']['model'])
+            self.assertIn('haarcascade_smile.xml',
+                          [item['name'] for item in response['model']['files']])
+            self.assertEqual(response['evidence']['execution'],'local')
+            self.assertTrue(response['evidence']['note'])
+            self.assertTrue(smiles[0]['notes'])
+            analysis.apply(root,job['job'])
+            self.assertEqual(load_decomposition(root)['review']['status'],'pending')
+
+            blank=home/'blank.png';Image.new('RGB',(64,64),'white').save(blank)
+            blank_root=home/'blank-run'
+            create_decomposition(blank,blank_root,background='keep',origin='Synthetic blank negative',fixture=True)
+            blank_job=analysis.prepare(blank_root,'opencv-haar',enabled=True,
+                                       taxonomy=['face/region','face/mouth-region'])
+            blank_result=analysis.run(blank_root,blank_job['job'])
+            self.assertEqual(blank_result['status'],'unsupported')
+            blank_response=json.loads((blank_root/'analysis-jobs'/blank_job['job']/'response.json').read_text())
+            self.assertEqual(blank_response['model'],blank_job['request']['model'])
+            self.assertEqual(blank_response['annotation']['components'],[])
+            self.assertEqual(blank_response['evidence']['execution'],'local')
+            with self.assertRaises(ValueError):analysis.apply(blank_root,blank_job['job'])
+
     def test_new_import_detects_face_and_eyes_without_masks_and_resumes(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)/'run'

@@ -35,7 +35,27 @@ export function solveViewerIK(model,objects,rig,chain,target){
   if(chain.solver==='two-bone'){
     const l1=lengths[0],l2=lengths[1],direction=goal.clone().sub(root);if(direction.length()<1e-9)direction.set(0,1,0);direction.normalize();
     const d=THREE.MathUtils.clamp(distance,Math.abs(l1-l2)+1e-8,l1+l2-1e-8),a=(l1*l1-l2*l2+d*d)/(2*d),h=Math.sqrt(Math.max(0,l1*l1-a*a));
-    let pole=new THREE.Vector3().fromArray(chain.pole).sub(root);pole.addScaledVector(direction,-pole.dot(direction));
+    // Stored poles are in the rig's rest model frame. Carry them by the
+    // skeleton root delta after converting them to viewer world space once.
+    const rootDefinition=rig.skeleton.bones.find(b=>b.id===rig.skeleton.root);
+    const rootRest=rootDefinition.rest;
+    const restLocal=new THREE.Matrix4().compose(
+      new THREE.Vector3().fromArray(rootRest.translation),
+      new THREE.Quaternion().fromArray(rootRest.rotation),
+      new THREE.Vector3().fromArray(rootRest.scale));
+    const restWorld=model.matrixWorld.clone().multiply(restLocal);
+    const currentWorld=objects.get(rig.skeleton.root).matrixWorld;
+    const poleWorld=new THREE.Vector3().fromArray(chain.pole).applyMatrix4(model.matrixWorld);
+    if(chain.bones[0]===rig.skeleton.root){
+      // A root-starting chain uses the root as a solver joint, so its pole
+      // follows root translation only and does not inherit root rotation.
+      poleWorld.add(new THREE.Vector3().setFromMatrixPosition(currentWorld)
+        .sub(new THREE.Vector3().setFromMatrixPosition(restWorld)));
+    }else{
+      const delta=currentWorld.clone().multiply(restWorld.invert());
+      poleWorld.applyMatrix4(delta);
+    }
+    let pole=poleWorld.sub(root);pole.addScaledVector(direction,-pole.dot(direction));
     if(pole.length()<1e-8){pole=new THREE.Vector3(0,0,1);pole.addScaledVector(direction,-pole.dot(direction));}
     if(pole.length()<1e-8)pole.set(1,0,0);pole.normalize();points[1].copy(root).addScaledVector(direction,a).addScaledVector(pole,h);points[2].copy(root).addScaledVector(direction,d);
   }else{

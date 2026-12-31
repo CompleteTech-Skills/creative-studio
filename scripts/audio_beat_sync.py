@@ -6,6 +6,9 @@ Inputs are uncompressed 8/16/24/32-bit mono or stereo PCM, up to 60 seconds
 and 192 kHz. Tempo search is limited to 60–200 BPM.
 """
 
+from bisect import bisect_left
+from fractions import Fraction
+import math
 import wave
 
 import numpy as np
@@ -137,3 +140,127 @@ def estimate_beats(path):
     good = best
     period = min(60 / 60, max(60 / 200, float(np.median(good))))
     return {'status': 'ok', 'bpm': 60.0 / period, 'beat_times_s': times}
+
+
+def _as_fraction(value, name):
+    """Convert a time or rate to a finite exact rational value."""
+    if isinstance(value, bool):
+        raise ValueError(f'{name} must be a finite number')
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError
+            return Fraction(str(value))
+        if isinstance(value, (tuple, list)):
+            if len(value) != 2:
+                raise ValueError
+            return Fraction(value[0], value[1])
+        return Fraction(value)
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+        raise ValueError(f'{name} must be a finite number') from None
+
+
+def snap_timeline_to_beats(cut_times_s, beat_times_s, fps, event_ids=None):
+    """Propose frame-aligned positions for cuts near an existing beat grid.
+
+    ``cut_times_s`` and ``beat_times_s`` are sequences of nonnegative seconds.
+    ``fps`` is a positive frame rate and may be an integer, ``Fraction``,
+    rational string, or ``(numerator, denominator)`` pair. Each cut is matched
+    to its nearest beat (an exact tie selects the earlier beat), then rounded
+    to the nearest frame (a half-frame tie selects the earlier frame). The
+    input cuts are never changed. Results retain one entry per input position,
+    including repeated events, identified by their ``index`` and optional
+    ``event_id``.
+
+    The result includes original and proposed positions in seconds and frames,
+    the signed seconds offset from original to proposed, and adjacent snapped
+    intervals that collapse or reverse input order. Beat lookup uses binary
+    search, so work is O(cuts * log beats) for a sorted grid.
+
+    The result status is ``ok`` when a grid is available and ``no_beats`` for
+    an empty grid; in the latter case each proposed time is its unchanged
+    original time.
+    """
+    rate = _as_fraction(fps, 'fps')
+    if rate <= 0:
+        raise ValueError('fps must be positive')
+    try:
+        raw_cuts = list(cut_times_s)
+        raw_beats = list(beat_times_s)
+    except TypeError:
+        raise ValueError('cuts and beats must be iterable') from None
+    cuts = [_as_fraction(value, f'cut_times_s[{i}]') for i, value in enumerate(raw_cuts)]
+    beats = [_as_fraction(value, f'beat_times_s[{i}]') for i, value in enumerate(raw_beats)]
+    if any(value < 0 for value in cuts + beats):
+        raise ValueError('times must be nonnegative')
+    if any(a >= b for a, b in zip(beats, beats[1:])):
+        raise ValueError('beat_times_s must be strictly increasing')
+    if event_ids is not None:
+        try:
+            event_ids = list(event_ids)
+        except TypeError:
+            raise ValueError('event_ids must be iterable') from None
+        if len(event_ids) != len(cuts):
+            raise ValueError('event_ids must have one value per cut')
+
+    def nearest_frame(time_s):
+        frame = time_s * rate
+        lower = frame.numerator // frame.denominator
+        # Half-frame ties go to the lower frame deterministically.
+        return lower + (1 if frame - lower > Fraction(1, 2) else 0)
+
+    entries = []
+    if not beats:
+        for index, original in enumerate(cuts):
+            entry = {
+                'index': index,
+                'original_time_s': float(original),
+                'proposed_time_s': float(original),
+                'offset_s': 0.0,
+                'original_frame': float(original * rate),
+                'proposed_frame': None,
+            }
+            if event_ids is not None:
+                entry['event_id'] = event_ids[index]
+            entries.append(entry)
+        return {'status': 'no_beats', 'fps': str(rate), 'events': entries,
+                'interval_issues': []}
+
+    for index, original in enumerate(cuts):
+        at = bisect_left(beats, original)
+        if at == 0:
+            beat = beats[0]
+        elif at == len(beats):
+            beat = beats[-1]
+        elif original - beats[at - 1] <= beats[at] - original:
+            beat = beats[at - 1]
+        else:
+            beat = beats[at]
+        frame = nearest_frame(beat)
+        proposed = Fraction(frame, 1) / rate
+        entry = {
+            'index': index,
+            'original_time_s': float(original),
+            'proposed_time_s': float(proposed),
+            'offset_s': float(proposed - original),
+            'original_frame': float(original * rate),
+            'proposed_frame': frame,
+        }
+        if event_ids is not None:
+            entry['event_id'] = event_ids[index]
+        entries.append(entry)
+
+    intervals = []
+    for index in range(1, len(entries)):
+        previous, current = entries[index - 1], entries[index]
+        if current['proposed_frame'] == previous['proposed_frame']:
+            kind = 'collapsed'
+        elif current['proposed_frame'] < previous['proposed_frame']:
+            kind = 'reordered'
+        else:
+            continue
+        intervals.append({'kind': kind, 'from_index': index - 1, 'to_index': index,
+                          'from_frame': previous['proposed_frame'],
+                          'to_frame': current['proposed_frame']})
+    return {'status': 'ok', 'fps': str(rate), 'events': entries,
+            'interval_issues': intervals}

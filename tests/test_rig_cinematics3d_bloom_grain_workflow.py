@@ -52,7 +52,7 @@ class BloomGrainWorkflowTests(unittest.TestCase):
         original_display = display_conversion(straight)
         self.assertGreater(display[4][8][0], original_display[4][8][0])
         # Independent expected red at (4,8): the 9x9 separable 9-wide box
-        # contains one source excess (4 - 1*0.5) over 81 taps, added to .2.
+        # contains one covered excess (4 - 1) * 0.5 over 81 taps, added to .2.
         self.assertAlmostEqual(linear_straight[4, 8, 0], 0.2 + 1.5 / 81, places=14)
 
         disabled = deepcopy(bloom)

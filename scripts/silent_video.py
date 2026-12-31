@@ -241,6 +241,21 @@ def _colors_match(colors, transform):
             return all(high <= 2 for _, high in difference.getextrema())
 
 
+def _check_png_pixels(image, transforms, index):
+    """Check ICC transforms against every RGB pixel, including transparent ones."""
+    if not transforms:
+        return
+    for top in range(0, image.height, 64):
+        with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+            if rows.mode == 'RGBA':
+                with rows.convert('RGB') as colors:
+                    matches = all(_colors_match(colors, transform) for transform in transforms)
+            else:
+                matches = all(_colors_match(rows, transform) for transform in transforms)
+            if not matches:
+                raise _color_error(index, b'iCCP')
+
+
 def _icc_chunk_transforms(compressed):
     inflate = zlib.decompressobj()
     try:
@@ -316,15 +331,11 @@ def _source_image(data, index, expected=None):
     # naming the chunk. A profile can still change colors between grid probes.
     transforms = _check_png_color(data, index)
     image = _image(data, expected)
-    if transforms:
-        try:
-            for top in range(0, image.height, 64):
-                with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
-                    if not all(_colors_match(rows, transform) for transform in transforms):
-                        raise _color_error(index, b'iCCP')
-        except ValueError:
-            image.close()
-            raise
+    try:
+        _check_png_pixels(image, transforms, index)
+    except ValueError:
+        image.close()
+        raise
     return image
 
 
