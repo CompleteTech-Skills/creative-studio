@@ -1,4 +1,5 @@
 """Metric indexed surfaces generated from calibrated visual hull occupancy."""
+from itertools import product
 from pathlib import Path
 import sys
 import unittest
@@ -83,6 +84,60 @@ class HullSurfaceTests(unittest.TestCase):
             py = (1 - ndc[:, 1]) * 2
             expected = [0, 0, 4, 4] if view['id'] == 'front' else [0, 0, 2, 4]
             np.testing.assert_allclose([px.min(), py.min(), px.max(), py.max()], expected)
+
+    def test_opposite_empty_octants_cannot_share_a_surface_vertex(self):
+        block = list(product(range(2), repeat=3))
+        for corner in block[:4]:
+            opposite = tuple(1 - i for i in corner)
+            ring = [cell for cell in block if cell not in (corner, opposite)]
+            with self.subTest(corner=corner):
+                with self.assertRaises(RigError) as error:
+                    self.surface((2, 2, 2), ring)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_CONTACT')
+                # Filling one hole leaves a single valid concave fan.
+                mesh = self.surface((2, 2, 2), ring + [corner])
+                self.assertEqual(mesh['volume'], 7.0)
+
+    def test_cell_memory_limit_precedes_occupancy_construction(self):
+        class UnreadCells(list):
+            def __iter__(self):
+                raise AssertionError('over-budget cells must not be read')
+
+        with self.assertRaises(RigError) as error:
+            self.surface((1, 1, 1), UnreadCells([(0, 0, 0)]), max_memory_bytes=64)
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
+
+    def test_dense_block_charges_cells_and_surface_together(self):
+        cells = list(product(range(8), repeat=3))
+        # The 384 exposed quads fit in 400 KiB on their own.
+        with self.assertRaisesRegex(RigError, 'memory'):
+            self.surface((8, 8, 8), cells, max_memory_bytes=400 * 1024)
+        mesh = self.surface((8, 8, 8), cells, max_memory_bytes=1024 * 1024)
+        self.assertEqual(mesh['retained_cells'], [list(cell) for cell in cells])
+
+    def test_view_records_count_toward_the_memory_limit(self):
+        views = (str(i) for i in range(128))
+        with self.assertRaisesRegex(RigError, 'memory'):
+            self.surface((1, 1, 1), [(0, 0, 0)], views=views, max_memory_bytes=16384)
+
+    def test_used_metric_planes_must_remain_distinct_and_finite(self):
+        for width, cells, low, high in (
+            (2, [0], 1e16, 1e16 + 2),
+            (6, [2, 5], 1e16, 1e16 + 6),  # The gap between cells collapses.
+            (3, [2], 0, sys.float_info.max),  # Last plane overflows.
+        ):
+            with self.subTest(width=width):
+                with self.assertRaises(RigError) as error:
+                    self.surface((width, 1, 1), [(x, 0, 0) for x in cells],
+                                 bounds=[[low, 0, 0], [high, 1, 1]])
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
+    def test_analytic_volume_must_be_positive_and_finite(self):
+        for side in (1e-120, 1e120):
+            with self.subTest(side=side):
+                with self.assertRaises(RigError) as error:
+                    self.surface((1, 1, 1), [(0, 0, 0)], bounds=[[0, 0, 0], [side] * 3])
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
 
     def test_empty_contact_and_budget_cases_are_refused(self):
         with self.assertRaisesRegex(RigError, 'empty|occupancy|retained'):
