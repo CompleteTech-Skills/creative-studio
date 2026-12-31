@@ -23,6 +23,11 @@ def _canonical(value, tolerance):
     return tuple(int(round(float(x) / tolerance)) for x in value)
 
 
+def _oriented_face(corners):
+    """Canonicalize the starting corner without changing triangle winding."""
+    return min(corners[i:] + corners[:i] for i in range(3))
+
+
 def _material_key(geometry, mesh):
     if not geometry.materials or mesh.material >= len(geometry.materials):
         return None
@@ -47,7 +52,7 @@ def _inspect(geometry, tolerance):
                                 None if uv is None else _canonical(uv[int(i)], tolerance)))
             # Keep geometry coverage independent of attribute values so UV loss
             # is reported as an attribute mismatch rather than a vanished face.
-            face = tuple(sorted(corner[0] for corner in corners))
+            face = _oriented_face(tuple(corner[0] for corner in corners))
             uv_signature = tuple(sorted(corners))
             key = (name, face)
             previous = faces.get(key)
@@ -86,6 +91,15 @@ def compare_exports(source, exported, *, scale=1.0, tolerances=None):
                             for item in b.source_records]
     missing = sum(max(0, face['count']-right['faces'].get(key, {}).get('count', 0)) for key, face in left['faces'].items())
     extra = sum(max(0, face['count']-left['faces'].get(key, {}).get('count', 0)) for key, face in right['faces'].items())
+    winding_mismatches = 0
+    for (name, face), record in left['faces'].items():
+        reverse = (name, _oriented_face(face[::-1]))
+        if reverse == (name, face):
+            continue  # Degenerate triangles have no distinguishable winding.
+        source_surplus = max(0, record['count'] - right['faces'].get((name, face), {}).get('count', 0))
+        export_surplus = max(0, right['faces'].get(reverse, {}).get('count', 0)
+                             - left['faces'].get(reverse, {}).get('count', 0))
+        winding_mismatches += min(source_surplus, export_surplus)
     bounds_delta = np.abs(left['bounds'][0]-right['bounds'][0]).tolist() + np.abs(left['bounds'][1]-right['bounds'][1]).tolist()
     source_names, export_names = set(left['meshes']), set(right['meshes'])
     common_faces = set(left['faces']) & set(right['faces'])
@@ -111,6 +125,7 @@ def compare_exports(source, exported, *, scale=1.0, tolerances=None):
             'tolerances': {'position_m': position_tolerance},
             'triangle_coverage': coverage,
             'missing_triangles': missing,
+            'winding_mismatches': winding_mismatches,
             'material_mismatches': material_mismatches,
             'uv_mismatches': uv_mismatches,
             'mesh_identity': {'matched': matched_names, 'missing': sorted(source_names-export_names),
@@ -126,7 +141,7 @@ def compare_exports(source, exported, *, scale=1.0, tolerances=None):
                              'uv0': ('verified' if left['uv0'] and right['uv0'] and not uv_mismatches
                                      else 'mismatch' if left['uv0'] != right['uv0'] or uv_mismatches else 'unverified'),
                              'material_bindings': 'verified' if material_ok else 'mismatch'},
-            'status': 'match' if missing == 0 and extra == 0 and source_names == export_names and material_ok
+            'status': 'match' if missing == 0 and extra == 0 and winding_mismatches == 0 and source_names == export_names and material_ok
                       and left['uv0'] == right['uv0'] and not uv_mismatches else 'mismatch'}
 
 

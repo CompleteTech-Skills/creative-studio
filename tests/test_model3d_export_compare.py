@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from model3d_export_compare import compare_exports
+from model3d_export_compare import compare_exports, main
 from model3d_interchange import export_mesh
 from rig_errors import RigError
 from rig_models import Geometry, Mesh
@@ -89,6 +89,46 @@ class Model3DExportCompareTests(unittest.TestCase):
         self.assertEqual(report['status'], 'mismatch')
         self.assertEqual(report['triangle_coverage'], 0.5)
         self.assertTrue(report['missing_triangles'])
+
+    def test_reversed_winding_is_reported_and_cli_fails(self):
+        geometry = asymmetric_geometry()
+        reversed_geometry = copy.deepcopy(geometry)
+        for mesh in reversed_geometry.meshes:
+            mesh.triangles = mesh.triangles[:, ::-1]
+        reference_dir, export_dir = self.root / 'reference', self.root / 'reversed'
+        export_mesh(geometry, reference_dir, format='glb')
+        export_mesh(reversed_geometry, export_dir, format='glb')
+        reference, exported = reference_dir / 'model.glb', export_dir / 'model.glb'
+        report = compare_exports(reference, exported)
+        self.assertEqual(report['status'], 'mismatch')
+        self.assertEqual(report['winding_mismatches'], 2)
+        self.assertEqual(report['triangle_coverage'], 0.0)
+        self.assertEqual(main([str(reference), str(exported)]), 1)
+
+    def test_cyclic_corner_rotation_preserves_winding(self):
+        geometry = asymmetric_geometry()
+        rotated = copy.deepcopy(geometry)
+        for mesh in rotated.meshes:
+            mesh.triangles = mesh.triangles[:, [1, 2, 0]]
+        reference_dir, export_dir = self.root / 'reference', self.root / 'rotated'
+        export_mesh(geometry, reference_dir, format='glb')
+        export_mesh(rotated, export_dir, format='glb')
+        report = compare_exports(reference_dir / 'model.glb', export_dir / 'model.glb')
+        self.assertEqual(report['status'], 'match')
+        self.assertEqual(report['winding_mismatches'], 0)
+
+    def test_winding_counts_only_unmatched_duplicate_faces(self):
+        geometry = asymmetric_geometry()
+        geometry.meshes[0].triangles = np.array([[0, 1, 2], [0, 1, 2], [0, 2, 1]])
+        changed = copy.deepcopy(geometry)
+        changed.meshes[0].triangles = np.array([[0, 1, 2], [0, 2, 1], [0, 2, 1]])
+        reference_dir, export_dir = self.root / 'reference', self.root / 'partial-reversal'
+        export_mesh(geometry, reference_dir, format='glb')
+        export_mesh(changed, export_dir, format='glb')
+        report = compare_exports(reference_dir / 'model.glb', export_dir / 'model.glb')
+        self.assertEqual(report['status'], 'mismatch')
+        self.assertEqual(report['winding_mismatches'], 1)
+        self.assertEqual(report['triangle_coverage'], .75)
 
     def test_swapped_material_binding_is_detected(self):
         geometry = asymmetric_geometry()
