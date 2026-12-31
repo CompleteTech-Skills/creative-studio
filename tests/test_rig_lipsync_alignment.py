@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_animation import evaluate_animation, validate_animation
 from rig_errors import RigError
 from rig_facial import VISEMES, create_morph_target
+from rig_gltf import export_gltf, read_gltf
 from rig_lipsync import generate_lipsync, timed_cues_to_clip
 from rig_lipsync_alignment import align_transcript
 from rig_test_helpers import fixture
@@ -74,7 +75,8 @@ class LipSyncAlignmentTests(unittest.TestCase):
                 with patch('rig_lipsync_alignment.align_transcript', wraps=align_transcript) as align:
                     clip = generate_lipsync(self.rig, self.audio, transcript='M AA P')
                 windows = align.call_args.args[2]
-                self.assertEqual(bool(windows), earlier_speech)
+                self.assertEqual(len(windows), 2 if earlier_speech else 1)
+                self.assertEqual(windows[-1][1], duration)
                 self.assertTrue(all(start < end <= duration for start, end in windows))
                 validate_animation(self.rig, clip)
                 self.assertEqual(clip['duration'], duration)
@@ -90,6 +92,79 @@ class LipSyncAlignmentTests(unittest.TestCase):
                     self.assertGreater(row['viseme_aa'], 0.)
                     self.assertEqual(row['jawOpen'], row['viseme_aa'])
                     self.assertLess(row['viseme_sil'], 1.)
+
+    def test_separated_bursts_at_one_fps(self):
+        pcm = np.zeros(8000, dtype='<i2')
+        pcm[:120] = pcm[-120:] = 24000
+        self.wav(pcm)
+        for transcript in ('AA', 'AA AA'):
+            with self.subTest(transcript=transcript):
+                clip = generate_lipsync(self.rig, self.audio, transcript=transcript, fps=1)
+                validate_animation(self.rig, clip)
+                for time in (.1, .5, .9):
+                    row = self.weights(clip, time)
+                    self.assertEqual(row['viseme_sil'], 1.)
+                    self.assertEqual(row['viseme_aa'], 0.)
+                    self.assertEqual(row['jawOpen'], 0.)
+                peaks = [self.weights(clip, time)['viseme_aa'] for time in (.0075, .9925)]
+                self.assertEqual(sum(value > 0 for value in peaks), len(transcript.split()))
+
+    def test_speech_between_playback_frames(self):
+        pcm = np.zeros(8000, dtype='<i2')
+        pcm[3600:4400] = 24000
+        self.wav(pcm)
+        for fps in (1, 24, 60):
+            with self.subTest(fps=fps):
+                clip = generate_lipsync(self.rig, self.audio, transcript='AA', fps=fps)
+                self.assertGreater(self.weights(clip, .5)['jawOpen'], 0.)
+                for time in (.4, .6):
+                    self.assertEqual(self.weights(clip, time)['viseme_sil'], 1.)
+
+    def test_glb_sampler_times_at_rounded_cue_boundaries(self):
+        cues = [{'start': .1 + .2, 'end': .8, 'viseme': 'aa'}]
+        clip = timed_cues_to_clip(self.rig, cues, 1., fps=10)
+        self.rig.clips[clip['id']] = clip
+        path = Path(self.temp.name) / 'timed.glb'
+        export_gltf(self.rig, path)
+        doc = read_gltf(path)
+        animation = next(a for a in doc.json['animations'] if a['name'] == clip['id'])
+        channel = next(c for c in animation['channels'] if c['target']['path'] == 'weights')
+        sampler = animation['samplers'][channel['sampler']]
+        times = doc.accessor(sampler['input']).ravel()
+        self.assertTrue(np.all(np.diff(times) > 0), times)
+        self.assertEqual(len(times), 11)
+        self.assertEqual(times[-1], 1.)
+
+    def test_float32_frame_collisions_keep_cue_and_exact_duration(self):
+        start, end, duration = .3 - 1e-9, .4 + 1e-9, .5 + 1e-9
+        cues = [{'start': start, 'end': end, 'viseme': 'aa'}]
+        clip = timed_cues_to_clip(self.rig, cues, duration, fps=10)
+        times = clip['tracks'][0]['times']
+        self.assertEqual(clip['duration'], duration)
+        self.assertEqual(times[-1], duration)
+        self.assertTrue(np.all(np.diff(np.float32(times)) > 0), times)
+        self.assertAlmostEqual(self.weights(clip, .35)['jawOpen'], 1.)
+        for time in (start, end):
+            self.assertEqual(self.weights(clip, time)['viseme_sil'], 1.)
+
+    def test_float32_gap_stays_silent_through_exact_endpoint(self):
+        duration = .8 + 1e-9
+        cues = [{'start': .1, 'end': .3, 'viseme': 'aa'},
+                {'start': .3 + 1e-9, 'end': .8, 'viseme': 'aa'}]
+        clip = timed_cues_to_clip(self.rig, cues, duration, fps=10)
+        times = clip['tracks'][0]['times']
+        self.assertEqual(times[-1], duration)
+        self.assertTrue(np.all(np.diff(np.float32(times)) > 0), times)
+        for time in (.3, .3 + 1e-9, .8, duration):
+            self.assertEqual(self.weights(clip, time)['jawOpen'], 0.)
+
+    def test_float32_boundary_at_zero_preserves_clip_start(self):
+        cues = [{'start': 0., 'end': 1e-50, 'viseme': 'aa'}]
+        clip = timed_cues_to_clip(self.rig, cues, 1., fps=1)
+        self.assertEqual(clip['tracks'][0]['times'], [0., 1.])
+        with self.assertRaises(RigError) as error:
+            timed_cues_to_clip(self.rig, [], 1e-50)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_DURATION')
 
     def test_subframe_cue_has_an_interior_key_within_budget(self):
         cues = [{'start': .01, 'end': .03, 'viseme': 'aa'}]

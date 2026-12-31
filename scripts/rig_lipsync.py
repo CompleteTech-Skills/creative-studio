@@ -103,9 +103,31 @@ def _bindings(rig, speech_visemes):
     return result, {name: authored.get(name, catalog.get(name))['incompatible'] for name in result}
 
 
-def _features(window, rate):
+def _energy(window):
     rms = float(np.sqrt(np.mean(window * window)))
-    activity = min(1., max(0., (rms - .008) / .16))
+    return rms, min(1., max(0., (rms - .008) / .16))
+
+
+def _speech_windows(samples, rate):
+    """Join consecutive active PCM blocks, including a partial final block."""
+    block = max(1, round(rate * .005))
+    windows = []
+    start = None
+    for offset in range(0, len(samples), block):
+        _, activity = _energy(samples[offset:offset + block])
+        if activity > .04:
+            if start is None:
+                start = offset
+        elif start is not None:
+            windows.append((start / rate, offset / rate))
+            start = None
+    if start is not None:
+        windows.append((start / rate, len(samples) / rate))
+    return windows
+
+
+def _features(window, rate):
+    rms, activity = _energy(window)
     if not activity:
         return activity, np.zeros(4)
     spectrum = np.abs(np.fft.rfft(window * np.hanning(len(window))[:, None], axis=0)) ** 2
@@ -142,12 +164,22 @@ def _key_count(meshes, bindings, frames):
     return keys or 2  # Neutral rotation when all morph tracks are omitted.
 
 
+def _frame_times(duration, fps):
+    times = [i / fps for i in range(math.ceil(duration * fps))]
+    # glTF stores sampler inputs as float32. Prefer the exact PCM endpoint
+    # when the last regular frame would export at the same time.
+    if len(times) > 1 and np.float32(times[-1]) == np.float32(duration):
+        times.pop()
+    return times + [duration]
+
+
 def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcript=None):
     """Build a validated clip with exact sample-count duration at integer FPS.
 
-    Analysis uses 30 ms windows centered on frame times, with per-channel power
-    (so opposite-polarity stereo does not cancel). A causal 60 ms envelope
-    smooths categories and decays through silence. Partial bindings are allowed;
+    Transcript alignment measures activity in 5 ms blocks independent of FPS.
+    Audio-only analysis uses 30 ms windows centered on frame times and a causal
+    60 ms envelope that decays through silence. Both use per-channel power so
+    opposite-polarity stereo does not cancel. Partial bindings are allowed;
     missing categories are omitted, never synthesized. Input is limited to 64
     MiB, two channels, 192 kHz and the rig's animation duration/key budgets.
     """
@@ -159,8 +191,16 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
         bindings, incompatible = _bindings(rig, _SCORED_VISEMES)
     samples, rate = _read_pcm(audio, min(120, limits['duration']))
     duration = len(samples) / rate
-    count = math.ceil(duration * fps)
-    times = [i / fps for i in range(count) if i / fps < duration] + [duration]
+    if transcript is not None:
+        from rig_lipsync_alignment import align_transcript
+        windows = _speech_windows(samples, rate)
+        try:
+            cues, _warnings = align_transcript(transcript, duration, windows)
+        except (TypeError, ValueError):
+            raise RigError('RIG_LIPSYNC_TRANSCRIPT', 'Transcript is malformed or unsupported.') from None
+        return timed_cues_to_clip(rig, cues, duration, fps=fps, identifier=identifier)
+
+    times = _frame_times(duration, fps)
     state = np.zeros(4)
     frames = []
     previous = 0.
@@ -182,29 +222,6 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
         frames.append(amounts)
         previous = time
 
-    if transcript is not None:
-        from rig_lipsync_alignment import align_transcript
-        # Boundaries come from the same measured activity used by the audio-only
-        # path. A transcript cannot create motion where the WAV is silent.
-        active = [i for i, amounts in enumerate(frames) if 1. - amounts['viseme-sil'] > .04]
-        windows = []
-        if active:
-            begin = prior = active[0]
-            for index in active[1:]:
-                # Consecutive frames can be more than 90 ms apart at low fps.
-                if index > prior + 1 and times[index] - times[prior] > .09:
-                    windows.append((times[begin], min(duration, times[prior] + .03)))
-                    begin = index
-                prior = index
-            # The endpoint can be active without covering any time after it.
-            if times[begin] < duration:
-                windows.append((times[begin], min(duration, times[prior] + .03)))
-        try:
-            cues, _warnings = align_transcript(transcript, duration, windows)
-        except (TypeError, ValueError) as exc:
-            raise RigError('RIG_LIPSYNC_TRANSCRIPT', 'Transcript is malformed or unsupported.') from None
-        return timed_cues_to_clip(rig, cues, duration, fps=fps, identifier=identifier)
-
     return _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits)
 
 
@@ -213,15 +230,16 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
 
     Speech cues ramp at their edges within the windows supplied by the caller.
     Explicit silence and gaps hold full silence, including between frames.
-    Speech cues without an interior frame receive a key at their midpoint.
-    The final key is exactly duration.
+    Speech cues without an interior frame receive a midpoint key when it
+    can be distinguished from both cue boundaries at glTF precision.
+    The final key is exactly duration, which must remain positive in float32.
     """
     from rig_contracts import DEFAULT_LIMITS
     limits = rig.manifest.get('limits') or DEFAULT_LIMITS
     require(type(fps) is int and 1 <= fps <= min(60, limits['fps']),
             'RIG_LIPSYNC_FPS', 'FPS must be a supported positive integer.')
-    require(type(duration) in (int, float) and math.isfinite(duration) and duration > 0
-            and duration <= min(120, limits['duration']), 'RIG_LIPSYNC_DURATION',
+    require(type(duration) in (int, float) and 0 < duration <= min(120, limits['duration'])
+            and np.float32(duration) > 0, 'RIG_LIPSYNC_DURATION',
             'Cue duration is invalid or exceeds the animation limit.')
     bindings, incompatible = _bindings(rig, _SPEECH_VISEMES)
     allowed = set(VISEMES)
@@ -236,10 +254,12 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
         require(not validated or cue['start'] >= validated[-1]['end'], 'RIG_LIPSYNC_TRANSCRIPT',
                 'Timed cues must be ordered and non-overlapping.')
         validated.append(cue)
-    count = math.ceil(duration * fps)
-    times = [i / fps for i in range(count) if i / fps < duration] + [duration]
-    speech = {}
-    silence_edges = set()
+    times = _frame_times(duration, fps)
+    # Index by exported time, but keep native times for playback and duration.
+    exported = np.asarray(times, dtype=np.float32)
+    silence = {'viseme-sil': 1.}
+    keys = {key: (time, silence) for key, time in zip(exported, times)}
+    gaps = []
     previous_end = 0.
     for cue in validated:
         start, end, viseme = cue['start'], cue['end'], cue['viseme']
@@ -247,27 +267,39 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
             continue
         # Stop LINEAR interpolation at gaps, but let adjacent phones blend.
         if start > previous_end:
-            silence_edges.update((previous_end, start))
+            gaps.append((previous_end, start))
         previous_end = end
-        # A computed cue boundary can differ from a frame time by one float.
-        # Such a sample has effectively zero weight and cannot carry the cue.
-        first = bisect_right(times, math.nextafter(start, end))
-        last = bisect_left(times, math.nextafter(end, start))
+        # An interior sample must survive rounding separately from both edges.
+        left, right = np.float32(start), np.float32(end)
+        first = bisect_right(exported, left)
+        last = bisect_left(exported, right)
         interior = times[first:last]
         if not interior:
             midpoint = (start + end) / 2
-            if start < midpoint < end:
+            if left < np.float32(midpoint) < right:
                 interior.append(midpoint)
         for time in interior:
             value = min(1., (time - start) / .04, (end - time) / .04)
             amounts = {'viseme-' + viseme: value, 'viseme-sil': 1. - value}
             if viseme in ('aa', 'E', 'ih', 'oh', 'ou'):
                 amounts['jaw-open'] = value
-            speech[time] = amounts
+            keys[np.float32(time)] = (time, amounts)
 
-    silence_edges.add(previous_end)
-    times = sorted(set(times).union(silence_edges, speech))
-    frames = [speech.get(time, {'viseme-sil': 1.}) for time in times]
+    gaps.append((previous_end, duration))
+    for start, end in gaps:
+        left, right = np.float32(start), np.float32(end)
+        # Keep both sides of a very short gap silent even if they round
+        # together. Widen the hold by one float32 step toward speech.
+        if start < end and left == right:
+            if left > 0:
+                left = np.nextafter(left, np.float32(0))
+                start = float(left)
+            else:
+                right = np.nextafter(right, np.float32(duration))
+                end = float(right)
+        keys[left] = (0. if left == 0 else start, silence)
+        keys[right] = (end, silence)
+    times, frames = zip(*sorted(keys.values()))
     return _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits)
 
 

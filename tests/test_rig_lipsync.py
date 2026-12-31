@@ -96,6 +96,16 @@ class LipSyncTests(unittest.TestCase):
             self.assertEqual(row[names['jawOpen']], 0.)
             self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
 
+    def test_pcm_endpoint_rounds_to_last_frame_in_float32(self):
+        rate = 191941
+        duration = self.wav(np.zeros(math.ceil(179 * rate / 60)), rate=rate)
+        self.assertGreater(duration, 179 / 60)
+        self.assertEqual(np.float32(duration), np.float32(179 / 60))
+        clip = generate_lipsync(self.rig, self.path, fps=60)
+        track, _ = self.tracks(clip)
+        self.assertEqual(track['times'][-1], duration)
+        self.assertTrue(np.all(np.diff(np.float32(track['times'])) > 0))
+
     def assert_silence_at(self, track, names, times):
         for time in times:
             with self.subTest(time=time):
