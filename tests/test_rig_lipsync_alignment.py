@@ -79,6 +79,71 @@ class LipSyncAlignmentTests(unittest.TestCase):
                 validate_animation(self.rig, clip)
                 self.assertEqual(clip['duration'], duration)
 
+    def test_continuous_speech_at_low_frame_rates(self):
+        self.wav(np.full(8000, 24000))
+        for fps in (10, 3, 1):
+            with self.subTest(fps=fps):
+                clip = generate_lipsync(self.rig, self.audio, transcript='AA', fps=fps)
+                validate_animation(self.rig, clip)
+                for time in (.2, .5, .8):
+                    row = self.weights(clip, time)
+                    self.assertGreater(row['viseme_aa'], 0.)
+                    self.assertEqual(row['jawOpen'], row['viseme_aa'])
+                    self.assertLess(row['viseme_sil'], 1.)
+
+    def test_subframe_cue_has_an_interior_key_within_budget(self):
+        cues = [{'start': .01, 'end': .03, 'viseme': 'aa'}]
+        clip = timed_cues_to_clip(self.rig, cues, 1., fps=24)
+        validate_animation(self.rig, clip)
+        row = self.weights(clip, .02)
+        self.assertAlmostEqual(row['viseme_aa'], .25)
+        self.assertEqual(row['jawOpen'], row['viseme_aa'])
+        for time in (.005, .01, .03, .035):
+            self.assertEqual(self.weights(clip, time)['viseme_sil'], 1.)
+        self.rig.manifest['limits']['keyframes'] = 25
+        with self.assertRaises(RigError) as error:
+            timed_cues_to_clip(self.rig, cues, 1., fps=24)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+
+    def test_frame_wide_cue_survives_rounding_at_its_start(self):
+        # The last cue starts at 5 * (1 / 24), one float below frame 5 / 24.
+        cues, _ = align_transcript('M M M M M AA', .25, [(0., .25)])
+        clip = timed_cues_to_clip(self.rig, cues, .25, fps=24)
+        self.assertGreater(self.weights(clip, 5.5 / 24)['viseme_aa'], .5)
+
+    def test_silence_outside_disjoint_speech_windows(self):
+        cues, warnings = align_transcript('AA AA', 1., [(.1, .28), (.31, .49)])
+        self.assertEqual(warnings, [])
+        clip = timed_cues_to_clip(self.rig, cues, 1., fps=24)
+        for time in (.2, .4):
+            self.assertGreater(self.weights(clip, time)['viseme_aa'], 0.)
+        for time in (.095, .1, .28, .285, .3, .31, .49, .495):
+            with self.subTest(time=time):
+                row = self.weights(clip, time)
+                self.assertEqual(row['viseme_sil'], 1.)
+                self.assertEqual(row['viseme_aa'], 0.)
+                self.assertEqual(row['jawOpen'], 0.)
+
+    def test_ff_only_speech_binding_drives_transcript_and_timed_cue(self):
+        mesh = self.rig.geometry.meshes[0]
+        mesh.morphs = {name: mesh.morphs[name] for name in ('viseme_sil', 'viseme_FF')}
+        duration = self.wav(np.full(8000, 24000))
+        cues = [{'start': 0., 'end': duration, 'viseme': 'FF'}]
+        for source, generate in (
+                ('transcript', lambda: generate_lipsync(self.rig, self.audio, transcript='F')),
+                ('timed', lambda: timed_cues_to_clip(self.rig, cues, duration))):
+            with self.subTest(source=source):
+                clip = generate()
+                row = self.weights(clip, .5)
+                self.assertEqual(row['viseme_FF'], 1.)
+                self.assertEqual(row['viseme_sil'], 0.)
+                expressions = self.rig.manifest['facial']['expressions']
+                with patch.dict(expressions, {'viseme-FF': dict(
+                        schema_version=1, morphs={'viseme_FF': 0.}, bones={}, incompatible=[])}):
+                    with self.assertRaises(RigError) as error:
+                        generate()
+                    self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_BINDING')
+
     def test_helper_explains_unsupported_and_silent_transcripts(self):
         windows = [(.1, .3), (.3, .6), (.6, .9)]
         cues, warnings = align_transcript('M AA P', 1., windows)
@@ -117,6 +182,20 @@ class LipSyncAlignmentTests(unittest.TestCase):
         self.assertEqual(len(warnings), 3)
         for token in ('2nd', '66', 'B52'):
             self.assertTrue(any(token in warning for warning in warnings), token)
+
+    def test_stressed_arpabet_with_and_without_brackets(self):
+        for spelling, expected in (('B AE1 T', ['PP', 'aa', 'DD']),
+                                   ('IH0 ER1 UW2', ['ih', 'RR', 'ou'])):
+            for text in (spelling, f'[{spelling}]'):
+                with self.subTest(text=text):
+                    cues, warnings = align_transcript(text, 1., [(.1, .9)])
+                    self.assertEqual(warnings, [])
+                    self.assertEqual([cue['viseme'] for cue in cues], expected)
+        for token in ('AA3', 'AE12', 'T1', '[T1]', 'room2'):
+            with self.subTest(token=token):
+                cues, warnings = align_transcript(token, 1., [(.1, .9)])
+                self.assertEqual(cues, [])
+                self.assertEqual(len(warnings), 1)
 
     def test_timed_cues_convert_to_animation_clip(self):
         duration = self.wav(np.ones(8000, dtype='<i2') * 12000)

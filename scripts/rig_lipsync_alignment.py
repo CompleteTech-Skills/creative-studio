@@ -21,6 +21,8 @@ _ARPA = {
     'EH': 'E', 'EY': 'E', 'IH': 'ih', 'IY': 'ih', 'OW': 'oh', 'OY': 'oh',
     'UH': 'ou', 'UW': 'ou', 'W': 'ou', 'Y': 'ih', 'HH': 'aa',
 }
+_ARPA_VOWELS = ('AA', 'AE', 'AH', 'AO', 'AW', 'AY', 'EH', 'ER', 'EY', 'IH', 'IY', 'OW', 'OY', 'UH', 'UW')
+_ARPA.update({phone + stress: _ARPA[phone] for phone in _ARPA_VOWELS for stress in '012'})
 assert set(_ARPA.values()) <= set(VISEMES)
 
 # Longest spelling rules, followed by single-letter fallback. These are broad,
@@ -46,18 +48,17 @@ _TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:'[^\W_]+)?|[^\w\s]", re.UNICODE)
 def _phones(token):
     bracketed = token.startswith('[') and token.endswith(']')
     body = token[1:-1] if bracketed else token
-    symbols = body.upper().split()
-    if bracketed or (len(symbols) == 1 and re.fullmatch(r'[A-Z]+[012]?', symbols[0])):
-        if symbols and all(re.fullmatch(r'[A-Z]+[012]?', s) and s.rstrip('012') in _ARPA for s in symbols):
-            return [_ARPA[s.rstrip('012')] for s in symbols]
-        if bracketed:
-            return []
+    words = body.split()
+    if any(not word.isascii() for word in words):
+        return []
+    symbols = [word.upper() for word in words]
+    if symbols and all(symbol in _ARPA for symbol in symbols):
+        return [_ARPA[symbol] for symbol in symbols]
     text = body.lower().replace("'", '')
+    if bracketed or not text.isalpha():
+        return []
     result, index = [], 0
     while index < len(text):
-        if not text[index].isalpha():
-            index += 1
-            continue
         for spelling, mapped in _MULTI:
             if text.startswith(spelling, index):
                 result.extend(mapped)
@@ -76,7 +77,8 @@ def align_transcript(transcript, duration, speech_windows):
     ``speech_windows`` is a sequence of measured, nonoverlapping ``(start,end)``
     second pairs. Supported text tokens are distributed in order across those
     windows in proportion to their duration. Explicit ARPAbet can be written
-    bracketed (``[B AE1 T]``) or as space-separated phone symbols (``M AA P``).
+    bracketed (``[B AE1 T]``) or as space-separated phone symbols (``B AE1 T``).
+    Vowels accept one optional stress digit (0, 1 or 2).
     The returned cue dictionaries contain ``start``, ``end`` and ``viseme``.
     Malformed arguments raise ``ValueError``; unsupported tokens are omitted and
     explained in the second returned list. Empty windows never produce cues.
@@ -105,8 +107,7 @@ def align_transcript(transcript, duration, speech_windows):
         if not any(char.isalnum() for char in token):
             continue
         phones = _phones(token)
-        letters = token.lower().replace("'", '')
-        if phones and (token.startswith('[') or all(char.isascii() and char.isalpha() for char in letters)):
+        if phones:
             slots.extend(phones)
         else:
             diagnostics.append(f'Unsupported token {token!r}; no viseme cue was created.')

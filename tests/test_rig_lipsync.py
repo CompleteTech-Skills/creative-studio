@@ -248,6 +248,13 @@ class LipSyncTests(unittest.TestCase):
         with self.assertRaises(RigError) as error:
             generate_lipsync(self.rig, self.path)
         self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
+        track, names = self.tracks(generate_lipsync(self.rig, self.path, transcript='M'))
+        self.assertGreater(evaluate_track(track, .25)[names['viseme_PP']], 0.)
+        self.assertTrue(all(row[names['jawOpen']] == 0. for row in track['values']))
+        # At 25 fps the transition at .25 lies between keys and blends PP with jaw-open.
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path, transcript='M AA', fps=25)
+        self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
         self.wav(np.zeros(1000))
         generate_lipsync(self.rig, self.path)
 

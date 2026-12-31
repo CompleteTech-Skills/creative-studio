@@ -1,4 +1,4 @@
-"""Offline audio-only mouth motion from bounded PCM WAV files.
+"""Offline mouth motion from bounded PCM WAV files with optional transcripts.
 
 This is an energy, spectral-band and zero-crossing heuristic, not phoneme
 recognition: tones, music, noise, accents and recording levels can be
@@ -25,6 +25,7 @@ from rig_skeleton import neutral_pose
 
 _MAX_BYTES = 64 * 1024 * 1024
 _SCORED_VISEMES = ('viseme-oh', 'viseme-aa', 'viseme-SS', 'viseme-PP')
+_SPEECH_VISEMES = tuple('viseme-' + v for v in VISEMES if v != 'sil')
 
 
 def _read_pcm(path, duration_limit):
@@ -75,12 +76,12 @@ def _decode_pcm(source, duration_limit):
     return samples.reshape(-1, channels), rate
 
 
-def _bindings(rig):
+def _bindings(rig, speech_visemes):
     catalog = expression_catalog(rig)['controls']
     authored = rig.manifest['facial']['expressions']
     meshes = rig.geometry.meshes
     result = {}
-    for semantic in ['viseme-' + v for v in VISEMES] + ['jaw-open']:
+    for semantic in ('viseme-sil', *_SPEECH_VISEMES, 'jaw-open'):
         control = authored.get(semantic, catalog.get(semantic))
         if not control:
             continue
@@ -95,7 +96,7 @@ def _bindings(rig):
         if targets:
             result[semantic] = targets
     require('viseme-sil' in result and any(any(weight > 0 for _, _, weight in result.get(name, ()))
-                                           for name in _SCORED_VISEMES),
+                                           for name in speech_visemes),
             'RIG_LIPSYNC_BINDING', 'Lip sync needs authored silence and at least one speech viseme morph.')
     owners = [pair[:2] for targets in result.values() for pair in targets]
     require(len(owners) == len(set(owners)), 'RIG_LIPSYNC_BINDING', 'Lip sync controls cannot share a morph target.')
@@ -154,14 +155,14 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
     from rig_contracts import DEFAULT_LIMITS
     limits = limits or DEFAULT_LIMITS
     require(type(fps) is int and 1 <= fps <= min(60, limits['fps']), 'RIG_LIPSYNC_FPS', 'FPS must be a supported positive integer.')
-    bindings, incompatible = _bindings(rig)
+    if transcript is None:
+        bindings, incompatible = _bindings(rig, _SCORED_VISEMES)
     samples, rate = _read_pcm(audio, min(120, limits['duration']))
     duration = len(samples) / rate
     count = math.ceil(duration * fps)
     times = [i / fps for i in range(count) if i / fps < duration] + [duration]
     state = np.zeros(4)
     frames = []
-    previous_active = set()
     previous = 0.
     half = max(1, round(rate * .015))
     for time in times:
@@ -178,60 +179,41 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
             silence = 0.
         amounts = {'viseme-sil': silence, **dict(zip(_SCORED_VISEMES, map(float, state))),
                    'jaw-open': min(1., float(state[0] + state[1]))}
-        active = {name for name, targets in bindings.items()
-                  if amounts.get(name, 0.) > 0 and any(weight > 0 for _, _, weight in targets)}
-        # LINEAR interpolation makes every control active at either endpoint
-        # positive inside the segment, even if it is zero at the other end.
-        segment_active = previous_active | active
-        for name in segment_active:
-            require(not set(incompatible[name]) & segment_active, 'RIG_EXPRESSION_CONFLICT',
-                    'Incompatible facial expressions were combined.', asset=name)
         frames.append(amounts)
-        previous_active = active
         previous = time
 
     if transcript is not None:
         from rig_lipsync_alignment import align_transcript
         # Boundaries come from the same measured activity used by the audio-only
         # path. A transcript cannot create motion where the WAV is silent.
-        active_times = []
-        for time, amounts in zip(times, frames):
-            if 1. - amounts['viseme-sil'] > .04:
-                active_times.append(time)
+        active = [i for i, amounts in enumerate(frames) if 1. - amounts['viseme-sil'] > .04]
         windows = []
-        if active_times:
-            begin = prior = active_times[0]
-            for point in active_times[1:]:
-                if point - prior > .09:
-                    windows.append((begin, min(duration, prior + .03)))
-                    begin = point
-                prior = point
+        if active:
+            begin = prior = active[0]
+            for index in active[1:]:
+                # Consecutive frames can be more than 90 ms apart at low fps.
+                if index > prior + 1 and times[index] - times[prior] > .09:
+                    windows.append((times[begin], min(duration, times[prior] + .03)))
+                    begin = index
+                prior = index
             # The endpoint can be active without covering any time after it.
-            if begin < duration:
-                windows.append((begin, min(duration, prior + .03)))
+            if times[begin] < duration:
+                windows.append((times[begin], min(duration, times[prior] + .03)))
         try:
             cues, _warnings = align_transcript(transcript, duration, windows)
         except (TypeError, ValueError) as exc:
             raise RigError('RIG_LIPSYNC_TRANSCRIPT', 'Transcript is malformed or unsupported.') from None
         return timed_cues_to_clip(rig, cues, duration, fps=fps, identifier=identifier)
 
-    require(_key_count(rig.geometry.meshes, bindings, frames) <= limits['keyframes'],
-            'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
-    poses = []
-    for amounts in frames:
-        pose = neutral_pose(rig.skeleton)
-        for semantic, targets in bindings.items():
-            for mesh, name, weight in targets:
-                pose['morphs'].setdefault(mesh, {})[name] = amounts.get(semantic, 0.) * weight
-        poses.append(pose)
-    return clip_from_poses(rig, identifier, times, poses, fps=fps)
+    return _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits)
 
 
 def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-lipsync'):
     """Convert timed ``{start, end, viseme}`` cues into a validated rig clip.
 
     Speech cues ramp at their edges within the windows supplied by the caller.
-    Explicit silence holds across the entire cue, including between frames.
+    Explicit silence and gaps hold full silence, including between frames.
+    Speech cues without an interior frame receive a key at their midpoint.
     The final key is exactly duration.
     """
     from rig_contracts import DEFAULT_LIMITS
@@ -241,7 +223,7 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
     require(type(duration) in (int, float) and math.isfinite(duration) and duration > 0
             and duration <= min(120, limits['duration']), 'RIG_LIPSYNC_DURATION',
             'Cue duration is invalid or exceeds the animation limit.')
-    bindings, incompatible = _bindings(rig)
+    bindings, incompatible = _bindings(rig, _SPEECH_VISEMES)
     allowed = set(VISEMES)
     validated = []
     require(isinstance(cues, (list, tuple)), 'RIG_LIPSYNC_TRANSCRIPT', 'Cues must be an ordered list.')
@@ -257,34 +239,40 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
     count = math.ceil(duration * fps)
     times = [i / fps for i in range(count) if i / fps < duration] + [duration]
     speech = {}
-    silence_edges = []
+    silence_edges = set()
+    previous_end = 0.
     for cue in validated:
         start, end, viseme = cue['start'], cue['end'], cue['viseme']
         if viseme == 'sil':
-            silence_edges.extend((start, end))
             continue
-        # Speech ramps to zero at both endpoints, leaving the default silence.
-        for time in times[bisect_right(times, start):bisect_left(times, end)]:
+        # Stop LINEAR interpolation at gaps, but let adjacent phones blend.
+        if start > previous_end:
+            silence_edges.update((previous_end, start))
+        previous_end = end
+        # A computed cue boundary can differ from a frame time by one float.
+        # Such a sample has effectively zero weight and cannot carry the cue.
+        first = bisect_right(times, math.nextafter(start, end))
+        last = bisect_left(times, math.nextafter(end, start))
+        interior = times[first:last]
+        if not interior:
+            midpoint = (start + end) / 2
+            if start < midpoint < end:
+                interior.append(midpoint)
+        for time in interior:
             value = min(1., (time - start) / .04, (end - time) / .04)
             amounts = {'viseme-' + viseme: value, 'viseme-sil': 1. - value}
             if viseme in ('aa', 'E', 'ih', 'oh', 'ou'):
                 amounts['jaw-open'] = value
             speech[time] = amounts
 
-    # LINEAR interpolation can carry speech into a silence between frames.
-    # Only the nearest silence boundary on each speech side needs an extra key.
-    if silence_edges:
-        extra_times = set()
-        for left, right in zip(times, times[1:]):
-            first = bisect_right(silence_edges, left)
-            last = bisect_left(silence_edges, right) - 1
-            if first <= last:
-                if left in speech:
-                    extra_times.add(silence_edges[first])
-                if right in speech:
-                    extra_times.add(silence_edges[last])
-        times = sorted([*times, *extra_times])
+    silence_edges.add(previous_end)
+    times = sorted(set(times).union(silence_edges, speech))
     frames = [speech.get(time, {'viseme-sil': 1.}) for time in times]
+    return _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits)
+
+
+def _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits):
+    """Check conflicts and key budget only on the frames selected for playback."""
     previous = set()
     for amounts in frames:
         active = {name for name in bindings if amounts.get(name, 0.) > 0
