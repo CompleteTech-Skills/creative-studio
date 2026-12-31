@@ -1,0 +1,98 @@
+"""Metric indexed surfaces generated from calibrated visual hull occupancy."""
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from model3d_hull_surface import build_hull_surface
+from model3d_visual_hull import carve_visual_hull
+from rig_errors import RigError
+
+
+class HullSurfaceTests(unittest.TestCase):
+    def surface(self, shape, cells, bounds=None, **kwargs):
+        if bounds is None:
+            bounds = [[0, 0, 0], list(shape)]
+        return build_hull_surface(bounds, shape, cells, **kwargs)
+
+    def test_single_cell_has_closed_outward_indexed_surface_and_metric_measures(self):
+        mesh = self.surface((1, 1, 1), [(0, 0, 0)])
+        vertices = np.asarray(mesh['vertices'], dtype=float)
+        faces = np.asarray(mesh['faces'], dtype=int)
+        self.assertEqual(vertices.shape, (8, 3))
+        self.assertEqual(faces.shape, (12, 3))
+        self.assertEqual(len(np.unique(faces)), 8)
+        self.assertAlmostEqual(mesh['volume'], 1.0)
+        np.testing.assert_allclose(mesh['dimensions'], [1, 1, 1])
+        # Positive signed volume verifies consistent outward winding.
+        triangles = vertices[faces]
+        signed_volume = np.einsum('ij,ij->i', triangles[:, 0],
+                                  np.cross(triangles[:, 1], triangles[:, 2])).sum() / 6
+        self.assertGreater(signed_volume, 0)
+        self.assertEqual(mesh['occupancy_label'], 'inferred')
+
+    def test_adjacent_cells_have_no_internal_faces_and_share_corner_indices(self):
+        mesh = self.surface((2, 1, 1), [(0, 0, 0), (1, 0, 0)])
+        vertices = np.asarray(mesh['vertices'])
+        faces = np.asarray(mesh['faces'], dtype=int)
+        self.assertEqual(vertices.shape, (12, 3))
+        self.assertEqual(faces.shape, (20, 3))  # 10 exposed quads
+        self.assertAlmostEqual(mesh['volume'], 2.0)
+        np.testing.assert_allclose(mesh['dimensions'], [2, 1, 1])
+        # No triangle may lie wholly on the shared x=1 cell plane.
+        self.assertFalse(np.any(np.all(np.isclose(vertices[faces, 0], 1.0), axis=1)))
+
+    def test_anisotropic_spacing_is_preserved_in_dimensions_and_volume(self):
+        mesh = self.surface((2, 1, 1), [(0, 0, 0), (1, 0, 0)],
+                            bounds=[[2, -3, 4], [6, 0, 9]])
+        np.testing.assert_allclose(mesh['dimensions'], [4, 3, 5])
+        self.assertAlmostEqual(mesh['volume'], 60.0)
+        np.testing.assert_allclose(np.min(mesh['vertices'], axis=0), [2, -3, 4])
+        np.testing.assert_allclose(np.max(mesh['vertices'], axis=0), [6, 0, 9])
+
+    def test_two_view_carved_box_keeps_evidence_and_matches_projected_masks(self):
+        projection = np.array([[1., 0, 0, 0], [0, 1., 0, 0],
+                               [0, 0, -0.05, 0], [0, 0, 0, 1.]])
+        from_x = np.array([[0., 0, -1., 0], [0, 1., 0, 0],
+                           [1., 0, 0, 0], [0, 0, 0, 1.]])
+        front = np.eye(4)
+        front[2, 3] = 10
+        from_x[0, 3] = 10
+        views = [dict(id='front', mask=np.ones((4, 4), dtype=bool),
+                      world_matrix=front, projection_matrix=projection),
+                 dict(id='side', mask=np.ones((4, 4), dtype=bool),
+                      world_matrix=from_x, projection_matrix=projection)]
+        bounds = [[-1, -1, -1], [1, 1, 1]]
+        carved = carve_visual_hull(bounds, [2, 2, 2], views)
+        mesh = build_hull_surface(bounds, [2, 2, 2], carved['retained_cells'], views=views)
+        self.assertEqual(carved['retained_count'], 8)
+        self.assertAlmostEqual(mesh['volume'], 8.0)
+        np.testing.assert_allclose(mesh['dimensions'], [2, 2, 2])
+        self.assertEqual(mesh['occupancy_label'], 'inferred')
+        self.assertEqual([v['view_id'] for v in mesh['view_evidence']], ['front', 'side'])
+        # Project the eight extreme mesh corners into each calibrated raster.
+        # Their extent must agree with the all-foreground mask's pixel-edge box.
+        verts = np.asarray(mesh['vertices'])
+        for view in views:
+            camera = np.linalg.inv(view['world_matrix']) @ np.c_[verts, np.ones(len(verts))].T
+            clip = view['projection_matrix'] @ camera
+            ndc = (clip[:3] / clip[3]).T
+            px = (ndc[:, 0] + 1) * 2
+            py = (1 - ndc[:, 1]) * 2
+            np.testing.assert_allclose([px.min(), py.min(), px.max(), py.max()], [0, 0, 4, 4])
+
+    def test_empty_contact_and_budget_cases_are_refused(self):
+        with self.assertRaisesRegex(RigError, 'empty|occupancy|retained'):
+            self.surface((1, 1, 1), [])
+        with self.assertRaisesRegex(RigError, 'edge|corner|manifold|contact'):
+            self.surface((2, 2, 1), [(0, 0, 0), (1, 1, 0)])
+        with self.assertRaises(RigError):
+            self.surface((1, 1, 1), [(0, 0, 0)], max_faces=11)
+        with self.assertRaises(RigError):
+            self.surface((1, 1, 1), [(0, 0, 0)], max_memory_bytes=1)
+
+
+if __name__ == '__main__':
+    unittest.main()
