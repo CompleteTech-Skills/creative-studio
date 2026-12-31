@@ -57,10 +57,9 @@ class StudioBundleTests(unittest.TestCase):
                              receipts=self.receipts, include=include)
 
     def reject(self, reason, include=None):
-        with patch.object(reproducible_archive, 'pack') as pack:
+        with patch.object(reproducible_archive, 'pack', side_effect=AssertionError('unexpected packing')):
             with self.assertRaisesRegex(ValueError, reason):
                 self.export(include)
-            pack.assert_not_called()
         self.assertFalse(self.destination.exists())
 
     def test_reproducible_mixed_formats_and_exact_inventory(self):
@@ -177,12 +176,34 @@ class StudioBundleTests(unittest.TestCase):
 
     def test_colliding_paths_and_reserved_manifest(self):
         for name in ('art/ATLAS.png', 'Art/receipt.jsonl', 'BUNDLE-MANIFEST.JSON',
-                     '../outside.jsonl', self.receipts['mesh']):
+                     'bundle-\u200cmanifest.json', '../outside.jsonl', self.receipts['mesh']):
             with self.subTest(name=name):
                 self.receipts['atlas'] = name
                 self.reject('collid|reserved|portable|path|duplicate')
         self.mesh['outputs'] = ['ART/atlas.png']
         self.reject('ownership')
+
+    def test_reserved_manifest_references(self):
+        for name in ('bundle-manifest.json', 'BUNDLE-MANIFEST.JSON',
+                     'bundle-\u200cmanifest.json', 'bundle-manifest.json/source.txt'):
+            with self.subTest(name=name):
+                source = self.root / name
+                source.parent.mkdir(exist_ok=True)
+                source.write_bytes(b'old manifest')
+                (self.root / self.receipts['atlas']).unlink()
+                self.record(self.atlas, references=[dict(path=name, origin='generated')])
+                try:
+                    self.reject('reserved')
+                finally:
+                    source.unlink()
+
+    def test_matching_member_references_and_nested_manifest_are_allowed(self):
+        nested = 'art/bundle-manifest.json'
+        (self.root / nested).write_bytes(b'local source')
+        (self.root / self.receipts['atlas']).unlink()
+        self.record(self.atlas, references=[dict(path=name, origin='generated')
+                                            for name in ('art/model.glb', self.receipts['mesh'], nested)])
+        self.assertEqual(self.export()['targets'], ['mesh', 'atlas'])
 
     def test_rejects_linked_receipts_and_outputs(self):
         for name in ('records/atlas.jsonl', 'art/model.glb'):
@@ -209,6 +230,31 @@ class StudioBundleTests(unittest.TestCase):
 
         with patch.object(ledger, 'verify', side_effect=change_after_verification):
             self.reject('changed|STALE_ARTIFACT', ['mesh'])
+
+    def test_reference_changes_between_target_verifications(self):
+        verify = ledger.verify
+        for name in ('art/model.glb', self.receipts['mesh'], 'source.txt'):
+            with self.subTest(name=name):
+                source = self.root / name
+                original = source.read_bytes()
+                replacement = b'x' * len(original)
+                source.write_bytes(replacement)
+                (self.root / self.receipts['atlas']).unlink()
+                self.record(self.atlas, references=[dict(path=name, origin='fixture')])
+                source.write_bytes(original)
+
+                def replace_before_atlas(receipt, root):
+                    if receipt.name == 'atlas.jsonl':
+                        source.write_bytes(replacement)
+                    result = verify(receipt, root)
+                    self.assertEqual(result['status'], 'VALID')
+                    return result
+
+                try:
+                    with patch.object(ledger, 'verify', side_effect=replace_before_atlas):
+                        self.reject('conflicting.*' + name)
+                finally:
+                    source.write_bytes(original)
 
     def test_racing_publisher_keeps_destination_and_cleans_stage(self):
         pack = reproducible_archive.pack

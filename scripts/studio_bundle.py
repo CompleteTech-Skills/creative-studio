@@ -12,6 +12,13 @@ from studio_project_contracts import validate_project
 import studio_provenance_ledger as ledger
 
 _MANIFEST = 'bundle-manifest.json'
+_MANIFEST_KEYS = frozenset(reproducible_archive._name_keys(_MANIFEST))
+
+
+def _check_reserved(name):
+    first = name.split('/', 1)[0]
+    if not _MANIFEST_KEYS.isdisjoint(reproducible_archive._name_keys(first)):
+        raise ValueError(f'reserved bundle path: {name}')
 
 
 def _select(project, include, receipts):
@@ -37,8 +44,7 @@ def _inventory(root, targets, receipts):
     names = [name for target in targets for name in target['outputs']]
     names.extend(receipts[target['id']] for target in targets)
     for name in names:
-        if name.split('/', 1)[0].casefold() == _MANIFEST:
-            raise ValueError(f'reserved bundle path: {name}')
+        _check_reserved(name)
     # Apply the packer's alias, link and size rules to the originals, before
     # copying could conceal links or merge names on a case-insensitive volume.
     try:
@@ -84,7 +90,7 @@ def _check_metadata(value):
             _check_metadata(child)
 
 
-def _evidence(root, receipt, target, origins):
+def _evidence(root, receipt, target, references):
     result = ledger.verify(receipt, root)
     identifier = target['id']
     if result['status'] != 'VALID':
@@ -99,8 +105,12 @@ def _evidence(root, receipt, target, origins):
         for ref in entry['references']:
             name, origin = ref['path'], ref['origin']
             portable_name(name, profile='scene3d')
-            if origins.setdefault(name, origin) != origin:
+            _check_reserved(name)
+            previous = references.setdefault(name, ref)
+            if previous['origin'] != origin:
                 raise ValueError(f'conflicting fixture or origin labels for {name}')
+            if previous['sha256'] != ref['sha256']:
+                raise ValueError(f'conflicting reference hashes for {name}')
             fixture |= origin == 'fixture'
         for output in entry['outputs']:
             name = output['path']
@@ -131,7 +141,7 @@ def export_bundle(project, project_root, destination, *, receipts, include=None)
     with tempfile.TemporaryDirectory(prefix='.studio-bundle-', dir=destination.parent) as tmp:
         stage = Path(tmp) / 'payload'
         members = []
-        origins = {}
+        references = {}
         for target in targets:
             key = target['id']
             receipt = receipts[key]
@@ -139,7 +149,7 @@ def export_bundle(project, project_root, destination, *, receipts, include=None)
                 raise ValueError(f'target {key}: oversized ledger')
             # Verify and interpret the same private copy that will be shipped.
             record = _snapshot(root, stage, receipt, sizes[receipt])
-            evidence = _evidence(root, stage / receipt, target, origins)
+            evidence = _evidence(root, stage / receipt, target, references)
             members.append(dict(record, kind='receipt', target=key,
                                 fixture=any(fixture for _, fixture in evidence.values())))
             for name in sorted(evidence):
@@ -150,9 +160,15 @@ def export_bundle(project, project_root, destination, *, receipts, include=None)
                 members.append(dict(artifact, kind='artifact', target=key,
                                     receipt=receipt, fixture=fixture))
 
-        # References stay outside the ZIP, but must share a single portable
-        # namespace with the members. A reference may itself be a built output.
-        files = sizes.keys() | origins.keys()
+        # A reference can name an output or receipt staged before or after
+        # its ledger was verified against the live project.
+        for member in members:
+            name = member['path']
+            if name in references and references[name]['sha256'] != member['sha256']:
+                raise ValueError(f'conflicting reference and member hashes for {name}')
+
+        # Local-only references also share the members' portable namespace.
+        files = sizes.keys() | references.keys()
         reproducible_archive._inventory(root, sorted(files), len(files), sys.maxsize)
         members.sort(key=lambda member: member['path'])
         manifest = dict(schema_version=1, project_id=project['project_id'],

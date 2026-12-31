@@ -36,14 +36,19 @@ match that target's declarations exactly, each once. Keep all recorded
 references and outputs available under `project_root` during export.
 The exporter verifies the ledger chain and rehashes its files with
 `studio_provenance_ledger.verify`. It checks the copied output bytes against
-the ledger again and packages the exact ledger it verified. The ledger
-is local and unsigned. Its hashes detect changes without authenticating
-the author, build request or origin declarations.
+the ledger again and packages the exact ledger it verified. All selected
+entries must agree on the origin and SHA-256 of each reference path. If a
+reference names a bundled output or receipt, its hash must also match the
+bytes copied into the bundle.
+
+The ledger is local and unsigned. Its hashes detect changes without
+authenticating the author, build request or origin declarations.
 
 The exporter raises `ValueError` for invalid selections, missing evidence,
 stale files, conflicting labels or ambiguous paths. Use portable NFC paths
 with consistent spelling, regular files without links and a separate path
-for each receipt. Reserve the top-level name `bundle-manifest.json`.
+for each receipt. The top-level name `bundle-manifest.json` and its portable
+aliases are reserved, even as directories or for local references.
 Choose a new destination in an existing directory. Publication uses an
 exclusive rename. Existing destinations raise `FileExistsError` and other
 filesystem errors can raise `OSError`.
@@ -51,8 +56,8 @@ filesystem errors can raise `OSError`.
 ## Reading the ZIP
 
 Outputs and receipts keep their project-relative names. References are
-checked locally and only shipped if selected as outputs. The manifest has
-`schema_version` 1, `project_id`, ordered `targets` and a path-sorted
+checked locally and only shipped if selected as outputs or receipts.
+The manifest has `schema_version` 1, `project_id`, ordered `targets` and a path-sorted
 `members` list. Each member records `path`, `kind` (`artifact` or `receipt`),
 `target`, `size` in bytes, lowercase hex `sha256`, `fixture` and
 `review_status`. Artifacts also name their `receipt`. The manifest excludes
