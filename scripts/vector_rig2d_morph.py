@@ -87,8 +87,12 @@ def _lengths_and_breaks(curves):
 def _locate(curves, lengths, fraction, side='right'):
     total = sum(lengths)
     if fraction <= 0:
+        if total > 1e-12 and side == 'right':
+            return next(i for i, length in enumerate(lengths) if length > 0), 0.0
         return 0, 0.0
     if fraction >= 1:
+        if total > 1e-12 and side == 'left':
+            return next(i for i in range(len(lengths) - 1, -1, -1) if lengths[i] > 0), 1.0
         return len(curves) - 1, 1.0
     if total <= 1e-12:
         for index in range(len(curves)):

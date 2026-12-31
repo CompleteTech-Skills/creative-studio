@@ -152,6 +152,24 @@ class UnequalSegmentResamplingTests(unittest.TestCase):
             second = interpolate_shape_key(rig, 'shape-change', weight)
             self.assertEqual(first, second)
 
+    def test_zero_length_end_segments_on_non_degenerate_paths(self):
+        for closed in (False, True):
+            for points in ([(0, 0), (0, 0), (0, 0), (10, 0)],
+                           [(0, 0), (10, 0), (10, 0), (10, 0)]):
+                source = dict(closed=closed, vertices=[vertex(p) for p in points])
+                target_points = [(0, 0), (3, 0), (6, 0), (8, 0), (10, 0)]
+                target = dict(closed=closed, vertices=[vertex(p) for p in target_points])
+                for a, b in ((source, target), (target, source)):
+                    with self.subTest(closed=closed, points=points, swapped=a is target):
+                        rig = rig_for(a, b)
+                        for weight, original in ((0, a), (1, b)):
+                            outline = interpolate_shape_key(rig, 'shape-change', weight)['paths'][0]['outline'][0]
+                            self.assertEqual(outline['vertices'][0]['point'], list(original['vertices'][0]['point']))
+                            if not closed:
+                                self.assertEqual(outline['vertices'][-1]['point'], list(original['vertices'][-1]['point']))
+                            self.assertLess(max(nearest_curve_distance(p, original) for p in sampled(outline, 4)), 1e-4)
+                        interpolate_shape_key(rig, 'shape-change', .5)
+
     def test_nearby_boundaries_preserve_both_curves(self):
         source = dict(closed=True, vertices=[vertex((0, 0)), vertex((50, 0))])
         target = dict(closed=True, vertices=[vertex((0, 0)), vertex((50 - 8e-11, 0)),
