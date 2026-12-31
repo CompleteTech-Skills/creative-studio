@@ -1,0 +1,27 @@
+{
+  "kind": "opencad-prop-preset",
+  "schema_version": 1,
+  "id": "articulated-wheel-hub",
+  "generator": "articulated_wheel_hub",
+  "units": "meter",
+  "coordinate_system": {
+    "handedness": "right",
+    "up": "+Y",
+    "axle_axis": "+Y",
+    "axle_origin": [0.0, 0.0, 0.0],
+    "attachment_transform": "identity 4x4 column-vector matrix"
+  },
+  "parameters": {
+    "radius_m": 0.045,
+    "width_m": 0.028,
+    "bore_diameter_m": 0.012,
+    "rim_height_m": 0.004,
+    "tread_depth_m": 0.002,
+    "tread_count": 24,
+    "segments": 96
+  },
+  "output": {
+    "mesh": "indexed-triangles",
+    "attachment_transform": "local axle frame"
+  }
+}

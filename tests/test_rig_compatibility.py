@@ -29,15 +29,20 @@ class RigCompatibilityTests(unittest.TestCase):
         matches = [gate for gate, files in groups.items() for file in files if file == name]
         self.assertEqual(matches, ['schema-math'])
 
-        patterns = []
-        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
-             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
-             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
-            with self.assertRaises(SystemExit) as result:
-                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
-        self.assertEqual(result.exception.code, 0)
-        self.assertNotIn(name, patterns)
-        self.assertNotIn(old_name, patterns)
+        for gate, expected_count in (('schema-math', 1), ('compatibility', 0)):
+            with (
+                self.subTest(gate=gate),
+                patch.object(sys, 'path', sys.path.copy()),
+                patch.object(sys, 'argv', ['test_rig_gate.py', gate]),
+                patch.object(unittest.defaultTestLoader, 'discover', return_value=unittest.TestSuite()) as discover,
+                patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()),
+            ):
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+                self.assertEqual(result.exception.code, 0)
+                patterns = [call.kwargs['pattern'] for call in discover.call_args_list]
+                self.assertEqual(patterns.count(name), expected_count)
+                self.assertNotIn(old_name, patterns)
 
     def test_shifted_orthographic_rays_runs_only_in_schema_math(self):
         self._assert_3d_regression_runs_only_in_schema_math(
@@ -207,6 +212,12 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             self.assertIn('ValidationTests', checks)
             self.assertNotIn('DensityTests', checks)
             self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
+
+    def test_volumetrics_acceptance_runs_only_in_schema_math(self):
+        self._assert_3d_regression_runs_only_in_schema_math(
+            'test_rig_vfx_volumetrics_acceptance.py',
+            'test_vfx_volumetrics_acceptance.py',
+        )
 
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
