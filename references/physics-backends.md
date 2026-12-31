@@ -371,9 +371,12 @@ error of the positions and half extents as contact.
   Groups merge from the first interval when contact is possible, using only
   motion observed through that interval. The travel bound grows with elapsed
   time, so long runs can eventually group distant bodies even at rest.
-  If a member starts with its native collider overlapping another collider,
-  the group is exempt because the solver can add energy when it pushes the
-  bodies apart.
+  Admitted native starting penetrations remain in the check with a bounded,
+  mass-weighted allowance for separation work and speed. Separation work uses
+  the larger dynamic mass in each pair (or the dynamic mass against a static
+  body), since a support can hold the other body while it rises. Pair depths contribute
+  once as contact groups merge; their pushes can accumulate up a stack, so the
+  allowance includes each distinct pair without granting unrelated bodies energy.
 
 For a crossing, use a smaller solver step by raising `substeps`, or make the
 slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies

@@ -241,7 +241,19 @@ can be refused. This cap budget is independent of the larger contract limit
 for points per glyph; callers must handle the smaller limit. The helper does
 not decode fonts, shape text or build meshes. In `capabilities`, `cap_points`
 reports the total limit for one triangulation call, while `points_per_glyph`
-reports the preset's separate per-glyph limit. The separate built-in layout helper integrates these caps.
+reports the preset's separate per-glyph limit. The built-in layout helper
+integrates these caps, and straight extrusion uses the same oriented boundaries.
+
+## Straight extrusion
+
+`scripts/typography_3d.py` exposes `extrude_rings(rings, depth_m)` for unclosed planar outline
+rings. It returns a dictionary containing shared-topology `positions` in meters and triangle
+`faces`, per-face outward `normals`, and normalized per-corner `uvs`. The back is at z=0 and the
+front at z=`depth_m`. Outer boundaries and counters share the triangulator's even-odd winding,
+so the side walls preserve holes through the solid. One call is limited to the cap helper's 256
+total points; invalid, touching, crossing, collinear or collapsed outlines and depth outside
+(0, 10] meters are refused. This path is straight extrusion only; bevels, curved deformation
+and CAD export remain separate work.
 
 ## Built-in planar layout
 

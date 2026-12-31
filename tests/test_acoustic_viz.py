@@ -1,14 +1,85 @@
 import math
+import random
 from pathlib import Path
 from statistics import linear_regression
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from acoustic_viz import analyze_impulse_response
+from acoustic_viz import analyze_impulse_response, analyze_octave_bands
 
 
 class AcousticAnalysisTests(unittest.TestCase):
+    def test_seeded_noise_octave_decay_matches_analytic_rt60(self):
+        rate = 8000
+        rt60 = 0.5
+        rng = random.Random(2187)
+        # Three seconds gives each octave ample decay beyond its T30 window.
+        samples = [rng.uniform(-1.0, 1.0) * 10 ** (-3 * i / rate / rt60)
+                   for i in range(3 * rate)]
+        bands = analyze_octave_bands(samples, rate)['bands']
+        for center in (250, 500, 1000, 2000):
+            with self.subTest(center=center):
+                self.assertAlmostEqual(bands[center]['t30'], rt60, delta=rt60 * 0.03)
+
+    def test_octave_bands_separate_different_frequency_tails(self):
+        rate = 8000
+        duration = 3
+        samples = []
+        # Distinct octave-centered components have intentionally different
+        # decay slopes. A broadband-only analysis cannot report both tails.
+        for i in range(rate * duration):
+            t = i / rate
+            low = 10 ** (-3 * t / 0.35) * math.sin(2 * math.pi * 250 * t)
+            high = 10 ** (-3 * t / 1.0) * math.sin(2 * math.pi * 2000 * t)
+            samples.append(low + high)
+        bands = analyze_octave_bands(samples, rate)['bands']
+        self.assertAlmostEqual(bands[250]['t30'], 0.35, delta=0.35 * 0.12)
+        self.assertAlmostEqual(bands[2000]['t30'], 1.0, delta=0.12)
+        self.assertGreater(bands[2000]['t30'], bands[250]['t30'] * 2)
+
+    def test_octave_silence_truncation_and_nyquist_reasons(self):
+        silent = analyze_octave_bands([0.0] * 24000, 8000)['bands']
+        for center in (125, 250, 500, 1000, 2000):
+            with self.subTest(center=center):
+                self.assertIsNone(silent[center]['t30'])
+                self.assertTrue(silent[center]['reason'])
+                self.assertFalse(silent[center]['available'])
+
+        truncated = analyze_octave_bands([1.0] + [0.0] * 100, 8000)['bands']
+        self.assertIsNone(truncated[125]['t30'])
+        self.assertTrue(truncated[125]['reason'])
+        self.assertFalse(truncated[125]['available'])
+
+        low_rate = analyze_octave_bands([1.0] + [0.0] * 4000, 1000)['bands']
+        self.assertIsNone(low_rate[500]['t30'])
+        self.assertTrue(low_rate[500]['reason'])
+        self.assertFalse(low_rate[500]['available'])
+        self.assertIsNone(low_rate[1000]['t30'])
+
+    def test_octave_tail_check_uses_real_filtered_recording_end(self):
+        rate = 8000
+        rng = random.Random(407)
+        duration = 2 * rate
+        samples = [1.0] + [rng.uniform(-1.0, 1.0) * 10 ** (-3 * i / rate / 0.5)
+                           for i in range(1, duration)]
+        # A short late burst keeps the recorded end loud while leaving the
+        # earlier decay measurable. Filter alignment must not pad it away.
+        samples[-80:] = [0.5 * rng.uniform(-1.0, 1.0) for _ in range(80)]
+        band = analyze_octave_bands(samples, rate)['bands'][31.5]
+        self.assertIsNone(band['t30'])
+        self.assertFalse(band['available'])
+        self.assertEqual(band['reason'], 'insufficient measurable decay')
+
+    def test_octave_analysis_is_deterministic(self):
+        rate = 4000
+        rng = random.Random(881)
+        samples = [rng.uniform(-1, 1) * 10 ** (-3 * i / rate / 0.4)
+                   for i in range(2 * rate)]
+        first = analyze_octave_bands(samples, rate)
+        second = analyze_octave_bands(samples, rate)
+        self.assertEqual(first, second)
+
     def test_exponential_and_delayed_arrival(self):
         rate = 8000
         rt60 = 1.0
