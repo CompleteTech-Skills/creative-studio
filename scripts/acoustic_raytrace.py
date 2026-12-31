@@ -83,7 +83,7 @@ def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, from_so
         if abs(denominator) <= np.finfo(np.float64).tiny:
             return None
         t = float((plane - start[axis]) / denominator)
-        if not (previous_t + _GEOMETRY_TOLERANCE < t < 1.0 - _GEOMETRY_TOLERANCE):
+        if not (previous_t < t < 1.0):
             return None
         point = start + t * delta
         # A simultaneous crossing of another room plane is an ambiguous corner
