@@ -73,6 +73,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Render rigs, export animated GLB and reopen Blender files. [Evidence](../examples/rig-3d/acceptance.json) covers three procedural characters with six motions each, a mechanical fixture and two retargets. Art approval is pending. | Works | `rig.py render`, `export`, `demo` | [Acceptance](../references/3d-rigging-acceptance.md) |
 | Render transparent 3D frames into a 2D run for normal extraction and review. | Works | `rig_2d_bridge.py` | [Import](../references/rig-2d-bridge.md) |
 | Validate versioned Animation3D documents and sample bone and morph channels at exact rational times. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
+| Validate NLA timeline and F-curve documents, including ordered keys and strip overlap rules. | Contract only | `nla_animation.py capabilities`, `validate --file FILE`, `nla_contracts.schemas()` | [NLA contracts](../references/3d-animation-contracts.md#nla-timeline-and-curves) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
 
 ## 3D models, scenes, materials, cameras
@@ -86,6 +87,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Build editable meshes and terrain from seeded recipes, including fantasy and science-fiction environments. | Works | `scene3d_environment.create_environment` | [Geometry](../references/scene3d-environment.md), [catalog](../references/scene3d-catalog.md) |
 | Evaluate shot frames with node tracks, native clips and per-instance material choices. | Works | `scene3d_evaluate.evaluate_scene`, `scene3d_materials` | [Playback](../references/3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot), [materials](../references/scene3d-material-projection.md) |
 | Validate records for branching trees, leaves, climbing vines and looping wind. No plants are generated. | Contract only | `botany.py validate --file FILE` | [Plant contracts](../references/botany-contracts.md) |
+| Validate feature control frames and directional tolerance stack-up records offline, including ordered datum references, limits and bounded sampling settings. No geometric evaluation or stack solving is performed. | Contract only | `cad_tolerance.py capabilities`, `cad_tolerance.py validate --file FILE` | No guide yet |
 | Check physical material values, estimates and sources without a preset library or rendering. | Contract only | `pbr_library_contracts.py validate --file PRESET` | [PBR presets](../references/pbr-material-presets.md) |
 | Build Blender shaders and evaluate animated material and light parameters. | Works | `lookdev_blender`, `lookdev_tracks` | [Shaders](../references/lookdev-blender.md), [parameters](../references/lookdev-contracts.md) |
 | Process textures and UVs and generate seeded hair-card maps. | Works | `lookdev_textures`, `groom_textures.py` | [Texture operations](../references/lookdev-textures.md) |
@@ -144,6 +146,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | --- | --- | --- | --- |
 | Check flat pattern panels, seams, tacks and cloth materials; mesh bounded simple panels through a Python API. Internal cutouts, darts and tacks are not meshed; no sewing or draping. | Works | `cloth_pattern.py validate --file FILE`, `cloth_pattern_mesh.mesh_pattern` (Python API) | [Patterns](../references/cloth-pattern-contracts.md) |
 | Check lettering on lines or curves, beveled letters and engraved, raised or cut-out signs. No glyphs, meshes or plates produced. | Contract only | `typography.py validate --file FILE` | [Typography](../references/typography-contracts.md) |
+| Validate surface materials, a box-shaped room and its impulse response. Predict decay time. No reverb is generated and silent video stays silent. | Contract only | `acoustic.py validate --file FILE` | [Room acoustics](../references/acoustic-contracts.md) |
 | Import type 0 and type 1 Standard MIDI files as sequence records with conversion notices. | Works | `midi_smf.read_smf(path)` | [MIDI import](../references/midi-contracts.md#from-and-to-a-midi-file) |
 | Check linked sequences, synth patches and score arrangements. No audio synthesis. | Contract only | `midi_seq.py validate --file FILE` | [Music](../references/midi-contracts.md) |
 | Validate 3D editor projects, sessions and runtime state. | Contract only | `editor3d_contracts.py`, `editor3d_adapters.py` | [3D conventions](../references/3d-foundations.md), [editor design](scene-editor/architecture.md) |

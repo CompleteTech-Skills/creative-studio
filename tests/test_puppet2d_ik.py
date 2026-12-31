@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from puppet2d_ik import solve_two_link, solve_fabrik
+from puppet2d_ik import solve_two_link, solve_fabrik, solve_sequence
 
 
 class PlanarIKTests(unittest.TestCase):
@@ -580,6 +580,91 @@ class PlanarIKTests(unittest.TestCase):
             solve_two_link([(0, 0), (1, 0), (2, 0)], (1, 1), bend_sign=0)
         with self.assertRaises(ValueError):
             solve_fabrik([(0, 0), (1, 0), (2, 0)], (1, 1), limits=[(1, -1)])
+
+    def test_sequence_pins_foot_while_root_moves_without_length_drift(self):
+        pin = (2.0, 1.0)
+        roots = [(0.0, 0.0), (0.1, 0.0), (0.2, 0.0), (0.3, 0.0)]
+        seed = [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]
+        original_seed = [point[:] for point in seed]
+        original_roots = [point[:] for point in roots]
+        lengths = [math.dist(a, b) for a, b in zip(seed, seed[1:])]
+
+        results = solve_sequence(seed, roots, pin)
+
+        self.assertEqual(len(results), len(roots))
+        for root, result in zip(roots, results):
+            self.assertEqual(result.joints[0], tuple(root))
+            self.assertEqual(result.joints[-1], pin)
+            self.assertLessEqual(result.residual, 1e-4)
+            self.assertTrue(result.reachable)
+            for a, b, length in zip(result.joints, result.joints[1:], lengths):
+                self.assertTrue(math.isclose(math.dist(a, b), length, rel_tol=1e-8))
+        self.assertEqual(seed, original_seed)
+        self.assertEqual(roots, original_roots)
+
+    def test_sequence_keeps_four_link_joint_limits(self):
+        seed = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
+        roots = [(0, 0), (0.1, 0.05), (0.2, 0.1)]
+        pin = (2.2, 2.0)
+        limits = [(0.0, math.pi / 2)] * 3
+        results = solve_sequence(seed, roots, pin, limits=limits, tolerance=1e-4)
+
+        for result in results:
+            self.assertEqual(len(result.joints), 5)
+            for a, b, length in zip(result.joints, result.joints[1:], [1.0] * 4):
+                self.assertTrue(math.isclose(math.dist(a, b), length, rel_tol=1e-8))
+            headings = [math.atan2(b[1]-a[1], b[0]-a[0])
+                        for a, b in zip(result.joints, result.joints[1:])]
+            for before, after, (lo, hi) in zip(headings, headings[1:], limits):
+                turn = math.remainder(after-before, math.tau)
+                self.assertGreaterEqual(turn, lo-1e-12)
+                self.assertLessEqual(turn, hi+1e-12)
+
+    def test_sequence_reports_unreachable_then_recovers(self):
+        seed = [(0, 0), (2, 0), (4, 0)]
+        roots = [(0, 0), (6, 0), (7, 0)]
+        pin = (10, 0)
+        results = solve_sequence(seed, roots, pin)
+
+        self.assertFalse(results[0].reachable)
+        self.assertAlmostEqual(results[0].residual, 6)
+        self.assertTrue(results[1].reachable)
+        self.assertLessEqual(results[1].residual, 1e-4)
+        self.assertTrue(results[2].reachable)
+        self.assertLessEqual(results[2].residual, 1e-4)
+        for result in results:
+            for a, b, length in zip(result.joints, result.joints[1:], [2, 2]):
+                self.assertTrue(math.isclose(math.dist(a, b), length, rel_tol=1e-8))
+            self.assertEqual(result.residual, math.dist(result.joints[-1], pin))
+
+    def test_sequence_repeated_roots_and_single_pose(self):
+        seed = [(0, 0), (2, 0), (4, 0)]
+        roots = [(0, 0), (0, 0), (0, 0)]
+        results = solve_sequence(seed, roots, (2, 1), bend_sign=-1)
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0].joints, results[1].joints)
+        self.assertEqual(results[1].joints, results[2].joints)
+        for result in results:
+            self.assertLessEqual(result.residual, 1e-4)
+            self.assertGreater(-result.joints[1][1], 0)
+
+    def test_sequence_rejects_invalid_inputs_and_work_budgets(self):
+        seed = [(0, 0), (1, 0), (2, 0)]
+        roots = [(0, 0), (0.1, 0)]
+        for bad_roots in ([], [(0, 0), (float('nan'), 0)], [(0, 0), (1,)]):
+            with self.subTest(roots=bad_roots), self.assertRaises(ValueError):
+                solve_sequence(seed, bad_roots, (1, 1))
+        for bad_pin in ((float('inf'), 0), (0,), 'pin'):
+            with self.subTest(pin=bad_pin), self.assertRaises(ValueError):
+                solve_sequence(seed, roots, bad_pin)
+        for options in ({'bend_sign': 0}, {'max_iterations': 0},
+                        {'max_frames': 1},
+                        {'max_iterations': 2, 'max_total_iterations': 1}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                solve_sequence(seed, roots, (1, 1), **options)
+        with self.assertRaises(ValueError):
+            solve_sequence(seed, roots, (1, 1), limits=[(0, 1), (0, 1)])
 
 
 if __name__ == '__main__':
