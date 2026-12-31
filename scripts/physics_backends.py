@@ -41,6 +41,7 @@ from physics_backend_evidence import (EvidenceError, records as evidence_records
     module_identity as evidence_module_identity,blend_container)
 from physics_worker_guard import (command_lock, defer_termination, drop_worker_lock, end_on_signals,
                                   guarded_worker, hold_worker_lock)
+from physics_workspace_recovery import reserve
 
 
 ADAPTER_VERSION = '1.0.0'
@@ -1406,7 +1407,10 @@ class BlenderBackend:
         self.estimate_resources(world, source_bytes=source_bytes)
         identity = self._discover()
         with ExitStack() as unprepared:
-            root = _workspace_in(unprepared, prefix='hatch-physics-prepared-').resolve()
+            with defer_termination():
+                workspace = reserve(prefix='hatch-physics-prepared-')
+                unprepared.callback(workspace.close)
+            root = workspace.path
             inputs = root / 'inputs'
             inputs.mkdir(mode=0o700)
             for path, payload in source_payloads.items():
@@ -1428,7 +1432,7 @@ class BlenderBackend:
             info = root.stat()
             prepared = PreparedSimulation(token, root, digest(world_bytes), self.backend_id,
                                           estimate, deepcopy(bundle['inventory']), fixture)
-            owner = dict(root=root, inode=(info.st_dev, info.st_ino),
+            owner = dict(root=root, workspace=workspace, inode=(info.st_dev, info.st_ino),
                          world=world, worker_hash=worker_hash, identity=deepcopy(identity), prepared=prepared,
                          inventory=deepcopy(bundle['inventory']), prepared_snapshot=deepcopy(prepared),
                          worker_job_sha256=digest(canonical(job)), project_manifest=project_manifest)
@@ -1637,7 +1641,7 @@ class BlenderBackend:
     def cleanup(self, value):
         with defer_termination():
             owner = self._owner(value)
-            shutil.rmtree(owner['root'])
+            owner['workspace'].close()
             self._owned.pop(value.token)
             self._results.pop(value.token, None)
             self._attempted.discard(value.token)
