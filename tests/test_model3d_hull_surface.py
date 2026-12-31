@@ -59,16 +59,16 @@ class HullSurfaceTests(unittest.TestCase):
                            [1., 0, 0, 0], [0, 0, 0, 1.]])
         front = np.eye(4)
         front[2, 3] = 10
-        from_x[0, 3] = 10
+        from_x[0, 3] = -10
         views = [dict(id='front', mask=np.ones((4, 4), dtype=bool),
                       world_matrix=front, projection_matrix=projection),
-                 dict(id='side', mask=np.ones((4, 4), dtype=bool),
+                 dict(id='side', mask=np.array([[1, 1, 1, 0]] * 4, dtype=bool),
                       world_matrix=from_x, projection_matrix=projection)]
         bounds = [[-1, -1, -1], [1, 1, 1]]
         carved = carve_visual_hull(bounds, [2, 2, 2], views)
         mesh = build_hull_surface(bounds, [2, 2, 2], carved['retained_cells'], views=views)
-        self.assertEqual(carved['retained_count'], 8)
-        self.assertAlmostEqual(mesh['volume'], 8.0)
+        self.assertEqual(carved['retained_count'], 4)
+        self.assertAlmostEqual(mesh['volume'], 4.0)
         np.testing.assert_allclose(mesh['dimensions'], [2, 2, 2])
         self.assertEqual(mesh['occupancy_label'], 'inferred')
         self.assertEqual([v['view_id'] for v in mesh['view_evidence']], ['front', 'side'])
@@ -81,7 +81,8 @@ class HullSurfaceTests(unittest.TestCase):
             ndc = (clip[:3] / clip[3]).T
             px = (ndc[:, 0] + 1) * 2
             py = (1 - ndc[:, 1]) * 2
-            np.testing.assert_allclose([px.min(), py.min(), px.max(), py.max()], [0, 0, 4, 4])
+            expected = [0, 0, 4, 4] if view['id'] == 'front' else [0, 0, 2, 4]
+            np.testing.assert_allclose([px.min(), py.min(), px.max(), py.max()], expected)
 
     def test_empty_contact_and_budget_cases_are_refused(self):
         with self.assertRaisesRegex(RigError, 'empty|occupancy|retained'):
