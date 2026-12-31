@@ -1,5 +1,6 @@
 """Metric indexed surfaces generated from calibrated visual hull occupancy."""
-from itertools import product
+from itertools import permutations, product
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -120,6 +121,49 @@ class HullSurfaceTests(unittest.TestCase):
         with self.assertRaisesRegex(RigError, 'memory'):
             self.surface((1, 1, 1), [(0, 0, 0)], views=views, max_memory_bytes=16384)
 
+    def test_streamed_unicode_ids_are_charged_as_they_arrive(self):
+        def views(key):
+            for i in range(4096):
+                identifier = '🌐' * 120 + f'{i:08d}'
+                yield {key: identifier} if key else identifier
+
+        # This covers the mesh and 4096 records, but not even the character
+        # storage of the IDs alone. Stop before exhausting the generator.
+        budget = 384 + 6 * 1024 + 4096 * 256
+        for key in (None, 'id', 'view_id'):
+            with self.subTest(key=key):
+                stream = views(key)
+                with self.assertRaises(RigError) as error:
+                    self.surface((1, 1, 1), [(0, 0, 0)], views=stream, max_memory_bytes=budget)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_LIMIT')
+                self.assertIsNotNone(next(stream, None))
+
+    def test_view_evidence_drops_unbudgeted_string_attributes(self):
+        class ViewID(str):
+            pass
+
+        identifier = ViewID('front')
+        identifier.data = bytearray(16384)
+        mesh = self.surface((1, 1, 1), [(0, 0, 0)], views=[identifier], max_memory_bytes=8192)
+        self.assertEqual(mesh['view_evidence'], [{'view_id': 'front'}])
+        self.assertIs(type(mesh['view_evidence'][0]['view_id']), str)
+
+    def test_contradiction_counts_are_bounded_integers(self):
+        for field in ('count', 'contradictions'):
+            for bad in (-1, 1.5, True, np.bool_(True), np.timedelta64(2, 'D'), '2', [], 2**53, 2**4096):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(RigError) as error:
+                        self.surface((1, 1, 1), [(0, 0, 0)], views=[{'view_id': 'a', field: bad}])
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+        with self.assertRaises(RigError):
+            self.surface((1, 1, 1), [(0, 0, 0)], views=[{'count': 0, 'contradictions': {}}])
+
+        views = [{'view_id': 'a', 'count': 0}, {'id': 'b', 'contradictions': np.int64(2**53 - 1)}]
+        evidence = self.surface((1, 1, 1), [(0, 0, 0)], views=views)['view_evidence']
+        self.assertEqual(evidence, [{'view_id': 'a', 'contradictions': 0},
+                                    {'view_id': 'b', 'contradictions': 2**53 - 1}])
+        self.assertIs(type(evidence[1]['contradictions']), int)
+
     def test_used_metric_planes_must_remain_distinct_and_finite(self):
         for width, cells, low, high in (
             (2, [0], 1e16, 1e16 + 2),
@@ -152,11 +196,36 @@ class HullSurfaceTests(unittest.TestCase):
             self.surface((1, 1, 2), [(0, 0, 1)],
                          bounds=[[0, 0, 1], [1, 1, 1 + 3 * sys.float_info.epsilon]])
 
+    def test_rounded_spacing_must_reproduce_the_grid_extent(self):
+        unit = math.ulp(0.0)
+        # Both rounded steps are 2 units, so checking each width alone
+        # misses both expansion and contraction of the original grid.
+        for width in (3 * unit, 5 * unit):
+            with self.subTest(width=width):
+                with self.assertRaises(RigError) as error:
+                    self.surface((2, 1, 1), [(0, 0, 0), (1, 0, 0)],
+                                 bounds=[[0, 0, 0], [width, 1, 1]])
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_HULL_SURFACE')
+
     def test_sparse_fractional_grid_allows_roundoff_and_unoccupied_gaps(self):
         mesh = self.surface((1, 1_000_000, 1), [(0, 0, 0), (0, 999_999, 0)],
                             bounds=[[0, 0, 0], [1, 1, 1]])
         np.testing.assert_allclose(mesh['dimensions'], [1, 1, 1])
         self.assertAlmostEqual(mesh['volume'], 2e-6)
+
+    def test_volume_is_independent_of_axis_order(self):
+        for sides, expected in (((1e-162, 3e-162, 1e300), 3e-24),
+                                ((1e200, 2e200, 1e-300), 2e100)):
+            for upper in permutations(sides):
+                with self.subTest(upper=upper):
+                    mesh = self.surface((1, 1, 1), [(0, 0, 0)], bounds=[[0, 0, 0], upper])
+                    self.assertTrue(math.isclose(mesh['volume'], expected, rel_tol=1e-15))
+
+    def test_volume_rounds_only_after_counting_occupied_cells(self):
+        unit = math.ulp(0.0)
+        mesh = self.surface((1, 1, 2), [(0, 0, 0), (0, 0, 1)],
+                            bounds=[[0, 0, 0], [unit, 0.5, 2]])
+        self.assertEqual(mesh['volume'], unit)
 
     def test_analytic_volume_must_be_positive_and_finite(self):
         for side in (1e-120, 1e120):

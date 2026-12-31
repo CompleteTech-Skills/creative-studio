@@ -5,9 +5,11 @@ grid. It does not smooth the boundary or add unobserved detail.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 from itertools import product
 import math
 import numbers
+import sys
 
 import numpy as np
 
@@ -20,10 +22,12 @@ DEFAULT_MAX_MEMORY_BYTES = 256 * 1024 * 1024
 # index tuple and integers, set capacity, sorting space and an output list.
 _BYTES_PER_CELL = 384
 _BYTES_PER_QUAD = 1024  # shared vertices, index map and two triangles
-_BYTES_PER_VIEW = 256  # evidence dictionary, count and list slot
+_BYTES_PER_VIEW = 256  # dictionary, count and list slot, excluding the ID
+_METRIC_REL_TOL = 1e-9
+_MAX_WHOLE = 2**53 - 1
 
 
-def _whole(value, name, minimum=1, maximum=2**53 - 1):
+def _whole(value, name, minimum=1, maximum=_MAX_WHOLE):
     require(isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
             and math.isfinite(float(value)) and int(value) == value
             and minimum <= value <= maximum,
@@ -73,7 +77,7 @@ def _metric_dimensions(origin, spacing, occupied):
                 if plane == index + 1:
                     # Compare the emitted cell width to the step used for volume.
                     # At a large origin, even distinct planes can be far off.
-                    require(math.isclose(coordinate - previous, spacing[axis], rel_tol=1e-9),
+                    require(math.isclose(coordinate - previous, spacing[axis], rel_tol=_METRIC_REL_TOL),
                             'MODEL3D_HULL_SURFACE', 'Metric grid planes must preserve cell spacing.')
                 previous_index, previous = plane, coordinate
         dimensions.append(previous - first)
@@ -82,14 +86,34 @@ def _metric_dimensions(origin, spacing, occupied):
     return dimensions
 
 
+def _view_record(view):
+    identifier = view.get('id', view.get('view_id')) if isinstance(view, dict) else view
+    record = {}
+    if isinstance(identifier, str):
+        # Retain only the string, even if its subclass carries other data.
+        record['view_id'] = str.__str__(identifier)
+    if isinstance(view, dict):
+        for field in ('count', 'contradictions'):
+            if field in view:
+                value = view[field]
+                # NumPy time intervals also register as integral numbers.
+                require(isinstance(value, numbers.Integral)
+                        and not isinstance(value, (bool, np.bool_, np.timedelta64))
+                        and 0 <= value <= _MAX_WHOLE, 'MODEL3D_HULL_SURFACE',
+                        f'{field} must be an integer in [0, {_MAX_WHOLE}].')
+                record.setdefault('contradictions', int(value))
+    return record
+
+
 def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
                        max_faces=DEFAULT_MAX_FACES,
                        max_memory_bytes=DEFAULT_MAX_MEMORY_BYTES):
     """Build an indexed triangular mesh from retained visual-hull cell indices.
 
     Coordinates retain the original metric grid. ``views`` accepts view IDs or
-    view/contradiction records; their IDs and supplied contradiction summaries
-    are carried alongside the editable mesh as evidence.
+    view/contradiction records. IDs and contradiction counts are retained as
+    evidence. Both ``count`` and ``contradictions`` must be nonnegative integers
+    up to 2**53 - 1 when supplied. ``count`` takes precedence if both are present.
     """
     try:
         box = np.asarray(bounds, dtype=np.float64)
@@ -135,9 +159,19 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
             'Mesh memory budget exceeded before mesh allocation.')
 
     origin, upper = box.tolist()
-    spacing = tuple((upper[i] - origin[i]) / shape[i] for i in range(3))
+    extents = tuple(upper[i] - origin[i] for i in range(3))
+    spacing = tuple(extents[i] / shape[i] for i in range(3))
+    # A subnormal step can distort the whole grid even if every cell matches it.
+    require(all(math.isfinite(extent)
+                and math.isclose(step * size, extent, rel_tol=_METRIC_REL_TOL, abs_tol=0.0)
+                for extent, step, size in zip(extents, spacing, shape)),
+            'MODEL3D_HULL_SURFACE', 'Metric spacing must preserve the grid extents.')
     dimensions = _metric_dimensions(origin, spacing, occupied)
-    volume = len(occupied) * math.prod(spacing)
+    # Round once, after all three axes and the occupied count have contributed.
+    try:
+        volume = float(math.prod(map(Fraction, spacing), start=len(occupied)))
+    except OverflowError:
+        volume = math.inf
     require(math.isfinite(volume) and volume > 0, 'MODEL3D_HULL_SURFACE',
             'Metric volume must be finite and positive.')
 
@@ -160,19 +194,11 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
 
     view_evidence = []
     for view in views:
-        if isinstance(view, dict):
-            identifier = view.get('id', view.get('view_id'))
-            record = {'view_id': identifier} if isinstance(identifier, str) else {}
-            if 'count' in view:
-                record['contradictions'] = int(view['count'])
-            elif 'contradictions' in view:
-                record['contradictions'] = view['contradictions']
-        elif isinstance(view, str):
-            record = {'view_id': view}
-        else:
-            continue
+        record = _view_record(view)
         if record:
             estimated_bytes += _BYTES_PER_VIEW
+            if 'view_id' in record:
+                estimated_bytes += sys.getsizeof(record['view_id'])
             require(estimated_bytes <= memory_limit, 'MODEL3D_HULL_LIMIT',
                     'View evidence exceeds the mesh memory budget.')
             view_evidence.append(record)
