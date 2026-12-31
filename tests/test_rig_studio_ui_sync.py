@@ -76,6 +76,56 @@ class UnifiedStudioSyncBundleTests(unittest.TestCase):
         self.assertEqual(states['turn']['clip'], 'neutral')
         self.assertEqual(manifest['state_status'], {'idle': 'pending', 'turn': 'pending'})
 
+    def test_viewer_loaded_before_atlas_is_evaluated_without_input(self):
+        if sync_playwright is None:
+            self.skipTest('Playwright is not installed')
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                self.skipTest('Chromium is not installed')
+            create_unified_review(self.profile, self.atlas, self.rig.root,
+                                  {'idle': 'bend', 'turn': 'neutral'}, self.bundle)
+            release_atlas = threading.Event()
+            self.addCleanup(release_atlas.set)
+            bundle = str(self.bundle)
+
+            class DelayedAtlasHandler(SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=bundle, **kwargs)
+
+                def do_GET(self):
+                    if self.path == '/atlas.png':
+                        release_atlas.wait(timeout=20)
+                    super().do_GET()
+
+            server = ThreadingHTTPServer(('127.0.0.1', 0), DelayedAtlasHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            try:
+                browser = playwright.chromium.launch(args=['--enable-webgl', '--use-gl=angle', '--use-angle=swiftshader'])
+            except PlaywrightError as error:
+                self.skipTest(f'Chromium runtime dependencies are unavailable: {error.message.splitlines()[0]}')
+            self.addCleanup(browser.close)
+            page = browser.new_page()
+            page.goto(f'http://127.0.0.1:{server.server_port}/index.html', wait_until='domcontentloaded')
+            page.wait_for_function("document.querySelector('#rig-frame').contentWindow.hatchReady === true")
+            page.evaluate("""() => {
+                const child = document.querySelector('#rig-frame').contentWindow;
+                window.rigCalls = [];
+                for (const method of ['selectClip', 'evaluate']) {
+                    const original = child.hatchReview[method];
+                    child.hatchReview[method] = (...args) => {
+                        window.rigCalls.push([method, ...args]);
+                        return original(...args);
+                    };
+                }
+            }""")
+            release_atlas.set()
+            page.wait_for_function("window.rigCalls.some(call => call[0] === 'evaluate' && call[1] === 0)")
+            self.assertIn(['selectClip', 'bend'], page.evaluate('window.rigCalls'))
+            self.assertFalse(page.locator('#missing-clip').is_visible())
+            self.assertEqual(page.locator('#position').inner_text(), '0 ms')
+
     def test_localhost_playback_renders_sprite_and_rig_when_chromium_is_available(self):
         if sync_playwright is None:
             self.skipTest('Playwright is not installed')

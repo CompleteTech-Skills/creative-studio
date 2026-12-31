@@ -2,7 +2,7 @@
 export function createPlaybackController({states, onFrame = () => {}, onState = () => {}}) {
   const byId = new Map(states.map(item => [item.state, item]));
   let current = states[0] || null, position = 0, playing = false, anchor = 0;
-  let generation = 0, viewer = null, activeClip = null;
+  let generation = 0, viewer = null;
   const total = (item = current) => item ? item.durations_ms.reduce((sum, duration) => sum + duration, 0) : 0;
   function sample() {
     if (!current) return {state: null, positionMs: 0, playing, frameIndex: 0, clipTimeSeconds: 0, totalMs: 0};
@@ -44,7 +44,7 @@ export function createPlaybackController({states, onFrame = () => {}, onState = 
     if (playing && current && current.loop === false && position >= total()) playing = false;
     return emit();
   }
-  function setViewer(nextViewer) { viewer = nextViewer; activeClip = null; generation += 1; return generation; }
+  function setViewer(nextViewer) { viewer = nextViewer; generation += 1; return generation; }
   function viewerReady(callbackGeneration, readyViewer) {
     if (callbackGeneration !== generation || readyViewer !== viewer) return false;
     emit(); return true;
@@ -109,8 +109,9 @@ async function start() {
       missing.textContent = '';
     } catch (error) { missing.hidden = false; missing.textContent = `Clip unavailable: ${row.clip}`; }
   }});
-  let generation = controller.setViewer(iframe.contentWindow);
-  iframe.addEventListener('load', () => {
+  let activeClip = null;
+  let generation;
+  const watchViewer = () => {
     activeClip = null;
     const child = iframe.contentWindow;
     generation = controller.setViewer(child);
@@ -121,7 +122,9 @@ async function start() {
       else requestAnimationFrame(waitForReady);
     };
     waitForReady();
-  });
+  };
+  iframe.addEventListener('load', watchViewer);
+  watchViewer();
   const choose = () => controller.selectState(stateSelect.value, performance.now());
   stateSelect.addEventListener('change', choose);
   document.querySelector('#play')?.addEventListener('click', () => controller.play(performance.now()));
