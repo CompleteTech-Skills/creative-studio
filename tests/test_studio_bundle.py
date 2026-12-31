@@ -148,15 +148,39 @@ class StudioBundleTests(unittest.TestCase):
                           ('records/atlas.jsonl', True)])
 
     def test_rejects_unverified_claims_even_in_valid_ledger(self):
-        path = self.root / self.receipts['atlas']
-        for metadata in (dict(review={'status': 'approved'}), dict(review={'fixture': False}),
-                         dict(transforms={'fixture': False}),
-                         dict(transforms={'nested': [{'review_status': 'approved'}]})):
+        path = self.root / self.receipts['mesh']
+        claims = [
+            dict(review={'status': 'approved'}), dict(review={'fixture': False}),
+            dict(transforms={'fixture': False}),
+            dict(transforms={'nested': [{'review_status': 'approved'}]}),
+            dict(transforms={'nested': [{'Review_State': 'APPROVED'}]}),
+            dict(transforms={'visual_review': {'accepted': True}}),
+            dict(transforms={'approval_status': 'reviewed'}),
+            dict(transforms={'production_approved': 'true'}),
+        ]
+        for flag in ('production_approved', 'visual_approved', 'production_artwork_approved',
+                     'approved_artwork', 'visual_approval', 'production_visual_approval',
+                     'artistic_approval', 'semantic_approval', 'review_approval',
+                     'grants_approval', 'new_approval_recorded', 'production_art_acceptance',
+                     'reviewed', 'base_reviewed', 'human_review', 'visual_review',
+                     'visually_reviewed', 'visual_review_performed'):
+            claims.append(dict(transforms={flag: True}))
+        for field in ('review_state', 'approval_status', 'approval', 'verdict', 'status'):
+            claims.append(dict(transforms={field: 'approved'}))
+        for metadata in claims:
             with self.subTest(metadata=metadata):
                 path.unlink()
-                self.record(self.atlas, **metadata)
+                self.record(self.mesh, **metadata)
                 self.assertEqual(ledger.verify(path, self.root)['status'], 'VALID')
                 self.reject('review|fixture')
+
+    def test_non_approvals_in_transforms_preserve_unreviewed_status(self):
+        (self.root / self.receipts['mesh']).unlink()
+        self.record(self.mesh, transforms={'production_approved': False, 'visual_approved': False,
+                                           'review_state': 'pending', 'status': 'complete',
+                                           'approved_props': ['hat']})
+        members = self.export(['mesh'])['members']
+        self.assertEqual([m['review_status'] for m in members], ['unreviewed', 'unreviewed'])
 
     def test_conflicting_or_aliased_reference_origins(self):
         path = self.root / self.receipts['atlas']

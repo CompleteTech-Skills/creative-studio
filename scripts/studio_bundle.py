@@ -14,6 +14,16 @@ import studio_provenance_ledger as ledger
 _MANIFEST = 'bundle-manifest.json'
 _MANIFEST_KEYS = frozenset(reproducible_archive._name_keys(_MANIFEST))
 
+# Producers use these fields for both approvals and disclaimers.
+_REVIEW_FIELDS = frozenset({
+    'production_approved', 'visual_approved', 'production_artwork_approved',
+    'approved_artwork', 'visual_approval', 'production_visual_approval',
+    'artistic_approval', 'semantic_approval', 'review_approval', 'grants_approval',
+    'new_approval_recorded', 'production_art_acceptance', 'reviewed', 'base_reviewed',
+    'human_review', 'visual_review', 'visually_reviewed', 'visual_review_performed',
+    'review_state', 'approval_status', 'approval',
+})
+
 
 def _check_reserved(name):
     first = name.split('/', 1)[0]
@@ -78,11 +88,22 @@ def _snapshot(root, stage, name, size):
     return dict(path=name, size=size, sha256=digest.hexdigest(), review_status='unreviewed')
 
 
+def _claims_review(key, value):
+    if key in ('status', 'verdict'):
+        return isinstance(value, str) and value.strip().casefold() in ('approved', 'reviewed')
+    if key not in _REVIEW_FIELDS:
+        return False
+    if isinstance(value, str):
+        return value.strip().casefold() in ('approved', 'reviewed', 'accepted', 'true', '1')
+    return bool(value)
+
+
 def _check_metadata(value):
     """Transform parameters have no authority to supply evidence labels."""
     if isinstance(value, dict):
         for key, child in value.items():
-            if key.casefold() in ('fixture', 'review', 'review_status', 'approved'):
+            key = key.casefold()
+            if key in ('fixture', 'review', 'review_status', 'approved') or _claims_review(key, child):
                 raise ValueError('unverified fixture or review claim in transforms')
             _check_metadata(child)
     elif isinstance(value, list):
