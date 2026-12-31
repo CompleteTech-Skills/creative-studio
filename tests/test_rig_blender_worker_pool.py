@@ -1,8 +1,12 @@
 """Offline host-side tests for the persistent Blender worker protocol."""
 from pathlib import Path
 import io
+import json
+import os
+import tempfile
 import threading
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -47,12 +51,142 @@ for raw in sys.stdin.buffer:
 '''
 
 
+_POOL_CHILD = r'''import json, os, sys, time
+mode, event_path = sys.argv[1:3]
+scene = None
+held = []
+def event(kind, value):
+    with open(event_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": kind, "value": value, "pid": os.getpid()}) + "\n")
+for raw in sys.stdin.buffer:
+    request = json.loads(raw)
+    command, payload = request["command"], request.get("payload", {})
+    if command == "shutdown":
+        reply = {"id": request["id"], "ok": True}
+        sys.stdout.write(json.dumps(reply) + "\n"); sys.stdout.flush(); break
+    if command == "load_scene":
+        scene = payload.get("scene")
+    if command == "render_frame":
+        if mode == "busy":
+            event("start", payload.get("tag")); time.sleep(payload.get("delay", .2)); event("end", payload.get("tag"))
+        if mode == "memory" and payload.get("grow"):
+            held.append(bytearray(payload["grow"]))
+            time.sleep(.08)
+        payload["loaded_scene"] = scene
+    reply = {"id": request["id"], "ok": True, "command": command,
+             "payload": payload, "pid": os.getpid()}
+    sys.stdout.write(json.dumps(reply) + "\n"); sys.stdout.flush()
+'''
+
+
 class BlenderWorkerPoolTests(unittest.TestCase):
     def pool(self, mode='normal', marker=None, **kwargs):
         argv = (sys.executable, '-u', '-c', _CHILD, mode) + ((str(marker),) if marker else ())
         launch = LaunchConfig(argv=argv)
         return WorkerPool(launch, request_timeout=kwargs.pop('request_timeout', 1),
                           max_line_bytes=kwargs.pop('max_line_bytes', 1024), **kwargs)
+
+    def pool_with_events(self, directory, mode='busy', **kwargs):
+        events = Path(directory) / 'events.jsonl'
+        argv = (sys.executable, '-u', '-c', _POOL_CHILD, mode, str(events))
+        return WorkerPool(LaunchConfig(argv=argv), request_timeout=1,
+                          max_line_bytes=1024, **kwargs), events
+
+    @staticmethod
+    def read_events(path):
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_worker_count_is_concurrency_ceiling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, events = self.pool_with_events(directory, worker_count=2, max_queue_size=4)
+            self.addCleanup(pool.close)
+            failures = []
+            def send(tag):
+                try:
+                    pool.request('render_frame', {'tag': tag, 'delay': .15}, timeout=2)
+                except BaseException as exc:
+                    failures.append(exc)
+            threads = [threading.Thread(target=send, args=(str(i),)) for i in range(5)]
+            for thread in threads: thread.start()
+            for thread in threads: thread.join(3)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(failures, [])
+            active = maximum = 0
+            for item in self.read_events(events):
+                active += 1 if item['kind'] == 'start' else -1
+                maximum = max(maximum, active)
+            self.assertEqual(maximum, 2)
+            self.assertEqual(active, 0)
+
+    def test_scene_keys_keep_loaded_scenes_on_their_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, _events = self.pool_with_events(directory, worker_count=2, max_queue_size=2)
+            self.addCleanup(pool.close)
+            first = pool.request('load_scene', {'scene': 'red'}, scene_key='red')
+            second = pool.request('load_scene', {'scene': 'blue'}, scene_key='blue')
+            red = pool.request('render_frame', {}, scene_key='red')
+            blue = pool.request('render_frame', {}, scene_key='blue')
+            self.assertEqual(red['payload']['loaded_scene'], 'red')
+            self.assertEqual(blue['payload']['loaded_scene'], 'blue')
+            self.assertNotEqual(first['pid'], second['pid'])
+
+    @unittest.skipUnless(os.path.isdir('/proc/self'), 'resident memory tracking requires Linux procfs')
+    def test_resident_growth_retires_worker_and_cancels_active_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, _events = self.pool_with_events(directory, mode='memory',
+                                                  max_resident_bytes=32 * 1024 * 1024)
+            self.addCleanup(pool.close)
+            pool.request('load_scene', {'scene': 'old'}, scene_key='scene')
+            with self.assertRaisesRegex(RuntimeError, 'memory|resident|retir'):
+                pool.request('render_frame', {'grow': 64 * 1024 * 1024}, scene_key='scene')
+            with self.assertRaisesRegex(RuntimeError, 'scene|load'):
+                pool.request('render_frame', {}, scene_key='scene')
+            pool.request('load_scene', {'scene': 'fresh'}, scene_key='scene')
+            replacement = pool.request('render_frame', {}, scene_key='scene')
+            self.assertEqual(replacement['payload']['loaded_scene'], 'fresh')
+
+    def test_queued_request_deadline_expires_without_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, events = self.pool_with_events(directory, worker_count=1, max_queue_size=2)
+            self.addCleanup(pool.close)
+            first_result = []
+            first = threading.Thread(target=lambda: first_result.append(
+                pool.request('render_frame', {'tag': 'long', 'delay': .3}, timeout=1)))
+            first.start()
+            deadline = time.monotonic() + 1
+            while not any(e['kind'] == 'start' for e in self.read_events(events)) and time.monotonic() < deadline:
+                time.sleep(.005)
+            with self.assertRaises(TimeoutError):
+                pool.request('render_frame', {'tag': 'expires'}, timeout=.05)
+            first.join(2)
+            self.assertEqual(len(first_result), 1)
+            self.assertNotIn('expires', [e['value'] for e in self.read_events(events)])
+
+    def test_shutdown_while_busy_cancels_active_request_and_reaps_workers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool, events = self.pool_with_events(directory, worker_count=1, max_queue_size=2)
+            outcome = []
+            thread = threading.Thread(target=lambda: self._capture_request(
+                outcome, pool, {'tag': 'busy', 'delay': 2}, 3))
+            thread.start()
+            deadline = time.monotonic() + 1
+            while not any(e['kind'] == 'start' for e in self.read_events(events)) and time.monotonic() < deadline:
+                time.sleep(.005)
+            pool.close()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(outcome), 1)
+            self.assertIsInstance(outcome[0], RuntimeError)
+            self.assertIsNone(pool._process)
+
+    @staticmethod
+    def _capture_request(outcome, pool, payload, timeout):
+        try:
+            outcome.append(pool.request('render_frame', payload, timeout=timeout))
+        except BaseException as exc:
+            outcome.append(exc)
 
     def test_reuses_child_and_reads_reply_split_across_chunks(self):
         with self.pool('split') as pool:
