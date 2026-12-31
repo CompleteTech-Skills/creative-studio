@@ -1,33 +1,36 @@
 """Read-only staging diagnostics for evaluated Camera3D and Scene3D samples.
 
-The caller resolves every position and obstacle bound in canonical world-space
+The caller resolves positions, obstacle bounds and optional mesh vertices in world
 meters. This module checks finite camera-to-subject sight segments and dialogue
 camera sides; it never loads or edits a scene.
 """
 from collections.abc import Mapping
 import math
 
+if __package__:
+    from . import camera3d_staging_mesh as staging_mesh
+else:
+    import camera3d_staging_mesh as staging_mesh
 
-def _vector(value, label):
-    if (not isinstance(value, (list, tuple)) or len(value) != 3
-            or any(isinstance(v, bool) or not isinstance(v, (int, float))
-                   or not math.isfinite(v) for v in value)):
-        raise ValueError(f'{label} must be three finite world coordinates')
-    return [float(v) for v in value]
+_NUDGE_STEPS = 100
+_FAN_POINTS = 8
 
 
 def _bounds(value, label):
-    if not isinstance(value, Mapping) or set(value) != {'minimum', 'maximum'}:
+    if not isinstance(value, Mapping) or set(value) not in (
+            {'minimum', 'maximum'}, {'minimum', 'maximum', 'mesh'}):
         raise ValueError(f'{label} must contain minimum and maximum world bounds')
-    low, high = _vector(value['minimum'], f'{label} minimum'), _vector(value['maximum'], f'{label} maximum')
+    low = staging_mesh.world_vector(value['minimum'], f'{label} minimum')
+    high = staging_mesh.world_vector(value['maximum'], f'{label} maximum')
     if any(a > b for a, b in zip(low, high)):
         raise ValueError(f'{label} bounds are inverted')
-    return {'minimum': low, 'maximum': high}
+    bounds = {'minimum': low, 'maximum': high}
+    if 'mesh' in value:
+        bounds['mesh'] = staging_mesh.validated_mesh(value['mesh'], bounds, label)
+    return bounds
 
 
 def _obstacles(value):
-    if not isinstance(value, Mapping):
-        raise ValueError('obstacles must map explicit IDs to world bounds')
     result = {}
     for identifier, bound in value.items():
         if not isinstance(identifier, str) or not identifier:
@@ -44,7 +47,8 @@ def scene_shot(evaluated, *, subject_id, obstacles, subject_world=None, actors=N
     ``world_matrix`` fields. When ``subject_world`` is omitted, the position is
     read from ``evaluated['nodes'][subject_id]['world_matrix']``. Frame identity
     is copied exactly, including ticks. ``actors`` and ``dialogue_pair`` are
-    optional dialogue-axis inputs.
+    optional dialogue-axis inputs. Each obstacle supplies minimum and maximum
+    bounds and may include a mesh of world vertices and triangle index triples.
     """
     if not isinstance(evaluated, Mapping):
         raise ValueError('evaluated sample must be a mapping')
@@ -55,7 +59,7 @@ def scene_shot(evaluated, *, subject_id, obstacles, subject_world=None, actors=N
     if (not isinstance(matrix, (list, tuple)) or len(matrix) != 4
             or any(not isinstance(row, (list, tuple)) or len(row) != 4 for row in matrix)):
         raise ValueError('evaluated world_matrix must be 4 by 4')
-    camera = _vector([matrix[i][3] for i in range(3)], 'camera world position')
+    camera = staging_mesh.world_vector([matrix[i][3] for i in range(3)], 'camera world position')
     if not isinstance(subject_id, str) or not subject_id:
         raise ValueError('subject ID must be a nonempty string')
     if subject_world is None:
@@ -72,7 +76,8 @@ def scene_shot(evaluated, *, subject_id, obstacles, subject_world=None, actors=N
             subject_world = [subject_matrix[i][3] for i in range(3)]
         else:
             raise ValueError('evaluated sample must provide the subject world position')
-    subjects = {subject_id: _vector(subject_world, 'subject world position')}
+    subjects = {subject_id: staging_mesh.world_vector(subject_world, 'subject world position')}
+    staging_mesh.MeshBudget().reserve(obstacles, 0)
     obstacle_map = _obstacles(obstacles)
 
     if actors is None:
@@ -83,7 +88,7 @@ def scene_shot(evaluated, *, subject_id, obstacles, subject_world=None, actors=N
     for identifier, position in actors.items():
         if not isinstance(identifier, str) or not identifier:
             raise ValueError('actor IDs must be nonempty strings')
-        actor_positions[identifier] = _vector(position, f'actor {identifier!r} world position')
+        actor_positions[identifier] = staging_mesh.world_vector(position, f'actor {identifier!r} world position')
     if dialogue_pair is not None:
         if (not isinstance(dialogue_pair, (list, tuple)) or len(dialogue_pair) != 2
                 or any(not isinstance(item, str) or not item for item in dialogue_pair)
@@ -158,6 +163,9 @@ def _segment_box_distance_sq(start, end, box):
 
 def _blocked(camera, subject, obstacles, radius):
     hits = []
+    limit_sq = radius * radius + 1e-24
+    # Include relative roundoff from the triangle projections at tangency.
+    mesh_limit_sq = limit_sq + 1e-14 * radius * radius
     for identifier, bounds in obstacles.items():
         distance_sq, t = _segment_box_distance_sq(camera, subject, bounds)
         # The subject itself is the terminal endpoint: boxes only touched at
@@ -165,7 +173,13 @@ def _blocked(camera, subject, obstacles, radius):
         # Roundoff can leave a mathematically zero gap around 1e-32 when a
         # translated ray is parallel to a box face. Preserve exact-contact
         # blocking at a sub-picometer squared tolerance.
-        if t < 1.0 and distance_sq <= radius * radius + 1e-24:
+        if 'mesh' in bounds:
+            # A loose box may be closest at the subject even when a triangle
+            # grazes the capsule earlier. Apply the endpoint rule to the mesh.
+            if (distance_sq <= mesh_limit_sq
+                    and staging_mesh.mesh_blocks(camera, subject, bounds['mesh'], mesh_limit_sq)):
+                hits.append(identifier)
+        elif t < 1.0 and distance_sq <= limit_sq:
             hits.append(identifier)
     return sorted(hits)
 
@@ -190,7 +204,7 @@ def _sight_samples(camera, subject, radius):
           right[0]*view[1]-right[1]*view[0]]
     return [list(subject)] + [[subject[i] + radius * (math.cos(angle)*right[i] +
             math.sin(angle)*up[i]) for i in range(3)] for angle in
-            (2*math.pi*n/8 for n in range(8))]
+            (2*math.pi*n/_FAN_POINTS for n in range(_FAN_POINTS))]
 
 
 def _blocked_samples(camera, subject, obstacles, radius, subject_radius):
@@ -226,16 +240,20 @@ def _inside_projection(shot, camera, subject):
     return None
 
 
-def _nudge(camera, subject, obstacles, radius, distance, directions, accept=None):
+def _nudge(shot, subject, radius, subject_radius, distance, directions, accept=None):
     if distance == 0:
         return None
-    for scale in range(1, 101):
+    camera = shot['camera_world']
+    for scale in range(1, _NUDGE_STEPS + 1):
         for dx, dy, dz in directions:
             offset = [distance * scale * dx, distance * scale * dy,
                       distance * scale * dz]
             candidate = [camera[i] + offset[i] for i in range(3)]
-            if (not _blocked(candidate, subject, obstacles, radius)
-                    and (accept is None or accept(candidate))):
+            if accept is not None and not accept(candidate):
+                continue
+            # The fan starts with the center. Stop at the first blocked sample.
+            if all(not _blocked(candidate, target, shot['obstacles'], radius)
+                   for target in _sight_samples(candidate, subject, subject_radius)):
                 return offset
     return None
 
@@ -255,6 +273,28 @@ def _axis_side(shot, pair):
     if abs(signed) <= 1e-12 * max(1.0, axis_len * offset_len):
         return None, 'on-axis'
     return (1 if signed > 0 else -1), None
+
+
+def _prepare_shots(shots, subject_radius_m, nudge_m, direction_count):
+    # Reserve every possible query across cuts before walking any geometry.
+    # Revalidate mesh records here as callers can edit a packaged scene_shot.
+    budget = staging_mesh.MeshBudget()
+    mesh_shots = []
+    for index, shot in enumerate(shots):
+        if not isinstance(shot, Mapping):
+            raise ValueError('each shot must be a scene_shot record')
+        radius = shot.get('subject_radius_m', subject_radius_m)
+        samples = 1 + _FAN_POINTS if radius is not None and _radius(radius) else 1
+        attempts = direction_count + (2 if shot.get('dialogue_pair') else 0)
+        sightlines = samples * (1 + (_NUDGE_STEPS * attempts if nudge_m else 0))
+        if budget.reserve(shot['obstacles'], sightlines):
+            mesh_shots.append(index)
+    if mesh_shots:
+        shots = list(shots)
+        for index in mesh_shots:
+            shot = shots[index]
+            shots[index] = dict(shot, obstacles=_obstacles(shot['obstacles']))
+    return shots
 
 
 def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1, subject_radius_m=None):
@@ -278,19 +318,16 @@ def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1, subject_radius_m=No
                     continue
                 length = math.sqrt(dx * dx + dy * dy + dz * dz)
                 directions.append((dx / length, dy / length, dz / length))
+    shots = _prepare_shots(shots, subject_radius_m, nudge_m, len(directions))
+
     for shot in shots:
-        if not isinstance(shot, Mapping):
-            raise ValueError('each shot must be a scene_shot record')
         subject = shot['subjects'][next(iter(shot['subjects']))]
-        subject_radius = shot.get('subject_radius_m', subject_radius_m)
-        subject_radius = 0.0 if subject_radius is None else _radius(subject_radius)
+        subject_radius = shot.get('subject_radius_m', subject_radius_m) or 0.0
         blocked = _blocked_samples(shot['camera_world'], subject, shot['obstacles'],
                                    float(sight_radius_m), subject_radius)
         if blocked:
-            clear = lambda candidate: not _blocked_samples(candidate, subject, shot['obstacles'],
-                                                           float(sight_radius_m), subject_radius)
-            offset = _nudge(shot['camera_world'], subject, shot['obstacles'], float(sight_radius_m),
-                            float(nudge_m), directions, accept=clear)
+            offset = _nudge(shot, subject, float(sight_radius_m), subject_radius,
+                            float(nudge_m), directions)
             finding = {'code': 'CAM_OCCLUDED', 'frame': dict(shot['time']), 'objects': blocked}
             if offset is not None:
                 finding['nudge_m'] = offset
@@ -333,15 +370,11 @@ def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1, subject_radius_m=No
             direction = (-(b[2] - a[2]) / axis_len * prior_side, 0.0,
                          (b[0] - a[0]) / axis_len * prior_side)
             subject = shot['subjects'][next(iter(shot['subjects']))]
-            subject_radius = shot.get('subject_radius_m', subject_radius_m)
-            subject_radius = 0.0 if subject_radius is None else _radius(subject_radius)
-            offset = _nudge(shot['camera_world'], subject, shot['obstacles'], float(sight_radius_m),
-                            float(nudge_m), (direction,
-                                             (-direction[0], 0.0, -direction[2])),
+            subject_radius = shot.get('subject_radius_m', subject_radius_m) or 0.0
+            offset = _nudge(shot, subject, float(sight_radius_m), subject_radius,
+                            float(nudge_m), (direction, (-direction[0], 0.0, -direction[2])),
                             accept=lambda candidate: _axis_side(
-                                {**shot, 'camera_world': candidate}, pair)[0] == prior_side and
-                                not _blocked_samples(candidate, subject, shot['obstacles'],
-                                                     float(sight_radius_m), subject_radius))
+                                {**shot, 'camera_world': candidate}, pair)[0] == prior_side)
             finding = {'code': 'CAM_AXIS_CROSS', 'frame': dict(shot['time']),
                        'objects': list(pair)}
             if offset is not None:
