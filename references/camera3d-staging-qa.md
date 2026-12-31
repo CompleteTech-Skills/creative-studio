@@ -27,6 +27,15 @@ must be ordered and finite. Meshes are not inspected. The visibility test checks
 the finite segment from camera to subject, with a configurable nonnegative
 `sight_radius_m`; an obstacle beyond the subject does not block that sightline.
 
+An optional nonnegative `subject_radius_m` on `check_staging` checks a bounded
+fan of sightlines across the apparent subject in addition to the center ray.
+The fan is deterministic, includes the center, and samples offsets across the
+subject's apparent extent. It is a compact sampling approximation, not a mesh
+or bounding-box intersection test. Omit the radius to retain the legacy
+center-only check. Choose a radius that represents the subject's half-width
+(for example, at least `0.30` m for a `0.66` m-wide torso). Every fan sample is
+checked against every supplied obstacle.
+
 For dialogue continuity, provide the same ordered pair of actor IDs and their
 world positions for each compared cut. The order defines the signed axis, so do
 not swap the pair between samples. Camera sides are compared in the horizontal
@@ -36,12 +45,23 @@ and are reported as such rather than being assigned an arbitrary sign.
 ## Findings
 
 `check_staging` returns structured findings. `CAM_OCCLUDED` identifies the
-sample frame and obstacle IDs intersecting the sight segment. `CAM_AXIS_CROSS`
+sample frame and obstacle IDs intersecting one or more sightlines. A proposed
+`nudge_m` is rechecked across the same fan and all obstacles. If the bounded
+search cannot find a fully clear offset, the finding reports residual grazing
+explicitly; an unsuccessful offset is never described as clear. `CAM_AXIS_CROSS`
 identifies the cut where the camera changes sides of the ordered actor axis;
 its `objects` identifies that ordered actor pair.
 Where a clear alternative exists, the finding includes a tested camera nudge
-offset in meters. Treat a nudge as a diagnostic suggestion to review; applying
-it is outside this read-only check.
+offset in meters and marks its status clear. Treat it as a diagnostic
+suggestion to review; applying it is outside this read-only check.
+
+`scene_shot` can also carry optional Camera3D projection data through
+`camera_projection`, including the evaluated `projection_matrix`. When
+supplied, the translated camera is tested with its original orientation. If
+the subject leaves its frustum, the checker emits `CAM_SUBJECT_OFFSCREEN`. A
+`suggested_rotation`, when present, is a separate look-at quaternion for the
+translated camera; it does not change the tested translation or suppress an
+offscreen finding. Without projection data, frustum exit is not evaluated.
 
 `scene_shot` packages one evaluated sample and its staging inputs. Build a list
 of these records in cut order and pass it to `check_staging`:
@@ -59,13 +79,15 @@ shots = [
     )
     for sample, actor_a_world, actor_b_world in resolved_samples
 ]
-findings = check_staging(shots, sight_radius_m=0.0, nudge_m=0.1)
+findings = check_staging(shots, sight_radius_m=0.0, nudge_m=0.1,
+                         subject_radius_m=0.33)
 ```
 
 The example reads the subject position from the evaluated node. The sample and
 actor positions must correspond to the exact `time.frame` and `subframe_ticks`
 for each evaluation. Keep the source documents
 untouched; the result is a report, not a repair. This check covers box-based
-sight segments and horizontal dialogue-axis side changes only. It does not test
-mesh intersections or subject volume, and it does not make Director edits or
+sight segments, sampled subject extent, optional projection-based frustum exits
+and horizontal dialogue-axis side changes. It does not test mesh intersections
+or the complete subject volume, and it does not make Director edits or
 establish visual approval.
