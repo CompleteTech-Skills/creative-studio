@@ -38,7 +38,7 @@ def _rgba_image(data, index, expected=None, color=None):
     if not saw_end:
         raise ValueError('invalid or unsafe PNG frame')
     # PNG color declarations, when present, must agree with provenance.
-    silent_video._check_png_color(data, index)
+    transforms = silent_video._check_png_color(data, index)
     declared = any(kind in silent_video.COLOR_CHUNKS or kind == b'iCCP'
                    for kind, _, _ in chunks)
     actual_color = 'srgb' if declared else 'untagged-sdr'
@@ -58,6 +58,7 @@ def _rgba_image(data, index, expected=None, color=None):
             if width < 1 or height < 1 or width > 4096 or height > 4096 or width * height > silent_video.MAX_PIXELS:
                 raise ValueError('frame dimensions exceed supported bounds')
             im.load()
+            silent_video._check_png_pixels(im, transforms, index)
             return im.copy()
     except (OSError, SyntaxError, IndexError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc

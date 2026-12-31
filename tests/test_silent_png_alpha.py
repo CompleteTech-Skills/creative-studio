@@ -10,6 +10,7 @@ from unittest.mock import patch
 import zlib
 
 from PIL import Image
+from PIL import ImageCms
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import silent_video as video
@@ -132,6 +133,31 @@ class SilentPngAlphaTests(unittest.TestCase):
         path.write_bytes(data[:idat] + chunk + data[idat:])
         with self.assertRaises(ValueError):
             self.source()
+
+    def test_icc_profile_is_checked_against_rgba_pixels_between_probes(self):
+        path = self.root / self.paths[0]
+        image = Image.new('RGBA', (3, 2), (15, 30, 45, 255))
+        # The value 8 is between the profile check's 15-step grid values.
+        # Keep it under zero alpha to cover straight-alpha RGB preservation.
+        image.putpixel((1, 1), (8, 8, 8, 0))
+        image.save(path, format='PNG')
+        data = path.read_bytes()
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        payload = b'sRGB profile\x00\x00' + zlib.compress(profile)
+        body = b'iCCP' + payload
+        chunk = struct.pack('>I', len(payload)) + body + struct.pack(
+            '>I', zlib.crc32(body) & 0xffffffff)
+        idat = data.index(b'IDAT') - 4
+        path.write_bytes(data[:idat] + chunk + data[idat:])
+
+        def matches(colors, transform):
+            return all(pixel != (8, 8, 8) for pixel in colors.get_flattened_data())
+
+        with patch.object(video, '_colors_match', side_effect=matches):
+            with self.assertRaisesRegex(ValueError, 'not sRGB'):
+                sequence.build_rgba_source(
+                    self.root, [self.paths[0]], {'numerator': 24, 'denominator': 1},
+                    'synthetic', color='srgb')
 
     def test_rejects_inconsistent_dimensions(self):
         image = Image.new('RGBA', (4, 2), (1, 2, 3, 4))
