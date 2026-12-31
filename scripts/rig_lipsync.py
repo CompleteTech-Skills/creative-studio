@@ -225,13 +225,17 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
     return _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits)
 
 
+def _cue_weight(start, end, time):
+    return min(1., (time - start) / .04, (end - time) / .04)
+
+
 def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-lipsync'):
     """Convert timed ``{start, end, viseme}`` cues into a validated rig clip.
 
     Speech cues ramp at their edges within the windows supplied by the caller.
     Explicit silence and gaps hold full silence, including between frames.
-    Speech cues without an interior frame receive a midpoint key when it
-    can be distinguished from both cue boundaries at glTF precision.
+    If playback frames miss the ramp peak, a midpoint key preserves it when
+    the midpoint is distinct from both cue boundaries at glTF precision.
     The final key is exactly duration, which must remain positive in float32.
     """
     from rig_contracts import DEFAULT_LIMITS
@@ -273,13 +277,12 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
         left, right = np.float32(start), np.float32(end)
         first = bisect_right(exported, left)
         last = bisect_left(exported, right)
-        interior = times[first:last]
-        if not interior:
-            midpoint = (start + end) / 2
-            if left < np.float32(midpoint) < right:
-                interior.append(midpoint)
-        for time in interior:
-            value = min(1., (time - start) / .04, (end - time) / .04)
+        samples = [(time, _cue_weight(start, end, time)) for time in times[first:last]]
+        midpoint = (start + end) / 2
+        peak = _cue_weight(start, end, midpoint)
+        if left < np.float32(midpoint) < right and all(value < peak for _, value in samples):
+            samples.append((midpoint, peak))
+        for time, value in samples:
             amounts = {'viseme-' + viseme: value, 'viseme-sil': 1. - value}
             if viseme in ('aa', 'E', 'ih', 'oh', 'ou'):
                 amounts['jaw-open'] = value

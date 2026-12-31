@@ -45,6 +45,15 @@ _CHAR.update({'j': 'CH', 'h': 'aa', 'r': 'RR', 'w': 'ou', 'y': 'ih'})
 _TOKEN = re.compile(r"\[[^\]]*\]|[^\W_]+(?:'[^\W_]+)?|[^\w\s]", re.UNICODE)
 
 
+def _tokens(transcript):
+    text = unicodedata.normalize('NFC', transcript)
+    # Python's \w excludes marks that remain after normalization. Treat each
+    # as one word character for matching, then validate the original spelling.
+    masked = ''.join('x' if unicodedata.category(c).startswith('M') else c for c in text)
+    for match in _TOKEN.finditer(masked):
+        yield text[match.start():match.end()]
+
+
 def _phones(token):
     bracketed = token.startswith('[') and token.endswith(']')
     body = token[1:-1] if bracketed else token
@@ -101,9 +110,7 @@ def align_transcript(transcript, duration, speech_windows):
         windows.append((float(start), float(end)))
         previous = end
     diagnostics, slots = [], []
-    # Normalize decomposed accents so a letter and its combining mark remain
-    # together in the token and can be reported as one unsupported word.
-    for token in _TOKEN.findall(unicodedata.normalize('NFC', transcript)):
+    for token in _tokens(transcript):
         if not any(char.isalnum() for char in token):
             continue
         phones = _phones(token)

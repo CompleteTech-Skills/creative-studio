@@ -93,6 +93,30 @@ class LipSyncAlignmentTests(unittest.TestCase):
                     self.assertEqual(row['jawOpen'], row['viseme_aa'])
                     self.assertLess(row['viseme_sil'], 1.)
 
+    def test_vowel_peak_across_frame_boundaries(self):
+        for fps, counts in ((1, (7999, 8000, 8001)), (24, (333, 334))):
+            for count in counts:
+                with self.subTest(fps=fps, samples=count):
+                    duration = self.wav(np.full(count, 24000))
+                    clip = generate_lipsync(self.rig, self.audio, transcript='AA', fps=fps)
+                    row = self.weights(clip, duration / 2)
+                    peak = min(1., duration / .08)
+                    self.assertAlmostEqual(row['viseme_aa'], peak)
+                    self.assertAlmostEqual(row['jawOpen'], peak)
+                    self.assertAlmostEqual(row['viseme_sil'], 1. - peak)
+                    times = clip['tracks'][0]['times']
+                    self.assertEqual(times[-1], duration)
+                    self.assertTrue(np.all(np.diff(np.float32(times)) > 0))
+
+    def test_peak_between_two_ramp_frames_counts_toward_budget(self):
+        cues = [{'start': .099, 'end': .151, 'viseme': 'PP'}]
+        clip = timed_cues_to_clip(self.rig, cues, .25, fps=20)
+        self.assertAlmostEqual(self.weights(clip, .125)['viseme_PP'], .65)
+        self.rig.manifest['limits']['keyframes'] = 8  # Six frames and two gap boundaries.
+        with self.assertRaises(RigError) as error:
+            timed_cues_to_clip(self.rig, cues, .25, fps=20)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+
     def test_separated_bursts_at_one_fps(self):
         pcm = np.zeros(8000, dtype='<i2')
         pcm[:120] = pcm[-120:] = 24000
@@ -250,6 +274,14 @@ class LipSyncAlignmentTests(unittest.TestCase):
         cues, warnings = align_transcript('cafe\u0301', 1., [(.1, .9)])
         self.assertEqual(cues, [])
         self.assertEqual(len(warnings), 1)
+
+    def test_combining_marks_keep_unsupported_words_intact(self):
+        for word in ('Pe\u030dh', 'Pe\u030d\u030dh', "Pe\u030d's", 'AA1\u20dd', 'P\u0903h'):
+            with self.subTest(word=word):
+                cues, warnings = align_transcript(word, 1., [(.1, .9)])
+                self.assertEqual(cues, [])
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(repr(word), warnings[0])
 
     def test_digit_tokens_are_reported_without_partial_cues(self):
         cues, warnings = align_transcript('Room 2nd 66 B52', 1., [(.1, .9)])
