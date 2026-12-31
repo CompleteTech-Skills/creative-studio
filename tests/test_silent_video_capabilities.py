@@ -24,7 +24,14 @@ MOCK_LISTS = {
                   ' ....B. = Supports draw_horiz_band\n'
                   ' .....D = Supports direct rendering method 1\n ------\n'
                   ' V....D libx264 Mock H.264 encoder\n'
-                  ' V..... libvpx-vp9 Mock VP9 encoder\n'),
+                  ' V..... libvpx-vp9 Mock VP9 encoder\n'
+                  ' V..... libaom-av1 Mock AV1 encoder\n'),
+    '-decoders': ('Decoders:\n V..... = Video\n A..... = Audio\n'
+                  ' V..... av1 Mock AV1 decoder\n'),
+    'encoder-help': ('Encoder libaom-av1 [libaom AV1]:\n'
+                     'Supported pixel formats: yuv420p yuv420p10le\n'
+                     '  -crf <int> Quality (from 0 to 63)\n'
+                     '  -cpu-used <int> Quality/speed tradeoff (from 0 to 8)\n'),
     '-muxers': ('File formats:\n D. = Demuxing supported\n'
                 ' .E = Muxing supported\n --\n'
                 '  E mp4 Mock MP4 muxer\n  E webm Mock WebM muxer\n'),
@@ -37,7 +44,8 @@ MOCK_LISTS = {
                   'IO... yuv420p 3 12 8-8-8\n'),
 }
 EXPECTED = {'h264-mp4': ('libx264', 'mp4', '.mp4'),
-            'vp9-webm': ('libvpx-vp9', 'webm', '.webm')}
+            'vp9-webm': ('libvpx-vp9', 'webm', '.webm'),
+            'webm-av1-sdr': ('libaom-av1', 'webm', '.webm')}
 
 
 class SilentCapabilityContracts(unittest.TestCase):
@@ -77,7 +85,8 @@ class SilentCapabilityContracts(unittest.TestCase):
             argv = tuple(command)
             allowed = {(self.tools[name], '-version') for name in self.tools}
             allowed.update((self.tools['ffmpeg'], '-hide_banner', flag)
-                           for flag in MOCK_LISTS)
+                           for flag in ('-encoders', '-decoders', '-muxers', '-pix_fmts'))
+            allowed.add((self.tools['ffmpeg'], '-hide_banner', '-h', 'encoder=libaom-av1'))
             self.assertIn(argv, allowed, 'encoding/fallback is forbidden in this harness')
             self.assertFalse(kwargs)
             self.assertGreater(limits['timeout_seconds'], 0)
@@ -87,8 +96,9 @@ class SilentCapabilityContracts(unittest.TestCase):
             calls.append(argv)
             if argv == failure:
                 raise ValueError('mock probe failure')
-            stdout = ('MOCK version 1\n' if argv[-1] == '-version'
-                      else transcripts[argv[-1]])
+            key = ('encoder-help' if argv[-2:] == ('-h', 'encoder=libaom-av1')
+                   else argv[-1])
+            stdout = ('MOCK version 1\n' if argv[-1] == '-version' else transcripts[key])
             return {'command': list(command), 'exit_status': 0,
                     'stdout': stdout, 'stderr': ''}
 
@@ -135,19 +145,25 @@ class SilentCapabilityContracts(unittest.TestCase):
                 self.assertEqual(request['audio'], {'policy': 'forbidden'})
         self.assertEqual(set(calls), {
             (self.tools['ffmpeg'], '-version'), (self.tools['ffprobe'], '-version'),
-            *((self.tools['ffmpeg'], '-hide_banner', flag) for flag in MOCK_LISTS)})
-        self.assertEqual(len(calls), 5)
+            *((self.tools['ffmpeg'], '-hide_banner', flag) for flag in
+              ('-encoders', '-decoders', '-muxers', '-pix_fmts')),
+            (self.tools['ffmpeg'], '-hide_banner', '-h', 'encoder=libaom-av1')})
+        self.assertEqual(len(calls), 7)
         self.assertEqual([call.args for call in which.call_args_list],
                          [('ffmpeg',), ('ffprobe',)])
-        self.assertEqual(report['raw_capabilities'], MOCK_LISTS)
+        self.assertIn('-decoders', report['raw_capabilities'])
         self.assertEqual(set(report['evidence']), {'ffmpeg', 'ffprobe'})
 
     def test_each_missing_encoder_muxer_or_pixel_format_refuses_without_fallback(self):
         rows = [
-            ('-encoders', ' V..... libvpx-vp9 Mock VP9\n', ('h264-mp4',)),
-            ('-encoders', ' V..... libx264 Mock H264\n', ('vp9-webm',)),
+            ('-encoders', ' V..... libvpx-vp9 Mock VP9\n V..... libaom-av1 Mock AV1\n',
+             ('h264-mp4',)),
+            ('-encoders', ' V..... libx264 Mock H264\n V..... libaom-av1 Mock AV1\n',
+             ('vp9-webm',)),
+            ('-encoders', ' V..... libx264 Mock H264\n V..... libvpx-vp9 Mock VP9\n',
+             ('webm-av1-sdr',)),
             ('-muxers', '  E webm Mock WebM\n', ('h264-mp4',)),
-            ('-muxers', '  E mp4 Mock MP4\n', ('vp9-webm',)),
+            ('-muxers', '  E mp4 Mock MP4\n', ('vp9-webm', 'webm-av1-sdr')),
             ('-pix_fmts', 'IO... rgb24 3 24 8-8-8\n', tuple(EXPECTED)),
         ]
         for flag, transcript, unsupported in rows:
@@ -163,10 +179,33 @@ class SilentCapabilityContracts(unittest.TestCase):
                         self.assert_refused_before_encoding(
                             video.make_request(self.request['source'], profile=name))
 
+    def test_av1_requires_a_video_decoder_and_compatible_encoder_options(self):
+        cases = [
+            ('missing decoder', {'-decoders': ' A..... av1 Mock audio decoder\n'}),
+            ('missing cpu-used', {'encoder-help': MOCK_LISTS['encoder-help'].replace(
+                '  -cpu-used <int> Quality/speed tradeoff (from 0 to 8)\n', '')}),
+            ('missing crf', {'encoder-help': MOCK_LISTS['encoder-help'].replace(
+                '  -crf <int> Quality (from 0 to 63)\n', '')}),
+            ('cpu-used range excludes configured value', {
+                'encoder-help': MOCK_LISTS['encoder-help'].replace(
+                    'Quality/speed tradeoff (from 0 to 8)',
+                    'Quality/speed tradeoff (from 0 to 5)')}),
+        ]
+        for label, changes in cases:
+            lists = {**MOCK_LISTS, **changes}
+            with self.subTest(case=label), self.mock_probes(lists=lists):
+                report = video.capabilities()
+                self.assertEqual(report['profiles']['h264-mp4']['status'], 'supported')
+                self.assertEqual(report['profiles']['vp9-webm']['status'], 'supported')
+                self.assertEqual(report['profiles']['webm-av1-sdr']['status'], 'unsupported')
+                request = video.make_request(self.request['source'], profile='webm-av1-sdr')
+                self.assert_refused_before_encoding(request)
+
     def test_wrong_media_type_or_capability_direction_is_unsupported(self):
         rows = [
             ('-encoders', ' A..... libx264 Mock audio encoder\n'
-             ' V..... libvpx-vp9 Mock video encoder\n', ('h264-mp4',)),
+             ' V..... libvpx-vp9 Mock video encoder\n'
+             ' V..... libaom-av1 Mock AV1 encoder\n', ('h264-mp4',)),
             ('-muxers', ' D  mp4 Mock demuxer only\n'
              '  E webm Mock muxer\n', ('h264-mp4',)),
             ('-pix_fmts', 'I.... yuv420p 3 12 8-8-8\n', tuple(EXPECTED)),
@@ -208,9 +247,23 @@ class SilentCapabilityContracts(unittest.TestCase):
                 self.assertFalse(calls)
                 self.assert_refused_before_encoding()
 
+    def test_failed_av1_only_probes_leave_legacy_profiles_available(self):
+        commands = [
+            (self.tools['ffmpeg'], '-hide_banner', '-decoders'),
+            (self.tools['ffmpeg'], '-hide_banner', '-h', 'encoder=libaom-av1'),
+        ]
+        for command in commands:
+            with self.subTest(command=command), self.mock_probes(failure=command):
+                report = video.capabilities()
+                self.assertEqual(report['status'], 'available')
+                self.assertEqual(report['profiles']['h264-mp4']['status'], 'supported')
+                self.assertEqual(report['profiles']['vp9-webm']['status'], 'supported')
+                self.assertEqual(report['profiles']['webm-av1-sdr']['status'], 'unsupported')
+
     def test_every_failed_version_or_list_probe_is_unavailable(self):
         commands = [(self.tools[name], '-version') for name in self.tools]
-        commands += [(self.tools['ffmpeg'], '-hide_banner', flag) for flag in MOCK_LISTS]
+        commands += [(self.tools['ffmpeg'], '-hide_banner', flag) for flag in
+                     ('-encoders', '-muxers', '-pix_fmts')]
         for command in commands:
             with self.subTest(command=command), self.mock_probes(failure=command):
                 report = video.capabilities()
