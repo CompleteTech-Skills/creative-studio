@@ -96,13 +96,29 @@ class LipSyncTests(unittest.TestCase):
             self.assertEqual(row[names['jawOpen']], 0.)
             self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
 
+    def assert_silence_at(self, track, names, times):
+        for time in times:
+            with self.subTest(time=time):
+                row = evaluate_track(track, time)
+                self.assertEqual(row[names['viseme_sil']], 1.)
+                self.assertEqual(row[names['jawOpen']], 0.)
+                self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
+
     def test_explicit_silence_cue_keeps_silence_active(self):
         clip = timed_cues_to_clip(self.rig, [{'start': .1, 'end': .5, 'viseme': 'sil'}], 1.)
         validate_animation(self.rig, clip)
         track, names = self.tracks(clip)
-        row = evaluate_track(track, .25)
-        self.assertEqual(row[names['viseme_sil']], 1.)
-        self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
+        self.assert_silence_at(track, names, (.1, .125, .25, .48, .5))
+
+    def test_explicit_silence_between_frames_stops_neighboring_speech(self):
+        cues = [{'start': 0., 'end': .3, 'viseme': 'aa'},
+                {'start': .3, 'end': .32, 'viseme': 'sil'},
+                {'start': .32, 'end': 1., 'viseme': 'PP'}]
+        clip = timed_cues_to_clip(self.rig, cues, 1., fps=24)
+        track, names = self.tracks(clip)
+        self.assertGreater(evaluate_track(track, 7 / 24)[names['viseme_aa']], 0.)
+        self.assertGreater(evaluate_track(track, 8 / 24)[names['viseme_PP']], 0.)
+        self.assert_silence_at(track, names, (.3, .31, .32))
 
     def test_tone_bursts_stereo_decay_and_repeatability(self):
         rate = 8000

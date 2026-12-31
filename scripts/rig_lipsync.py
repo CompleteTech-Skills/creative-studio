@@ -11,6 +11,7 @@ intended character and dialogue.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import math
 import os
 import wave
@@ -229,8 +230,9 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
 def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-lipsync'):
     """Convert timed ``{start, end, viseme}`` cues into a validated rig clip.
 
-    Cue values are bounded, smoothed at their edges, and gated by the WAV
-    speech windows supplied by the caller. The final key is exactly duration.
+    Speech cues ramp at their edges within the windows supplied by the caller.
+    Explicit silence holds across the entire cue, including between frames.
+    The final key is exactly duration.
     """
     from rig_contracts import DEFAULT_LIMITS
     limits = rig.manifest.get('limits') or DEFAULT_LIMITS
@@ -254,25 +256,35 @@ def timed_cues_to_clip(rig, cues, duration, *, fps=24, identifier='transcript-li
         validated.append(cue)
     count = math.ceil(duration * fps)
     times = [i / fps for i in range(count) if i / fps < duration] + [duration]
-    frames = []
-    for time in times:
-        # A short cosine edge ramp avoids hard viseme changes. Silence is the
-        # default, and jaw opening follows only authored open-vowel cues.
-        amounts = {'viseme-' + name: 0. for name in VISEMES}
-        amounts['viseme-sil'] = 1.
-        amounts['jaw-open'] = 0.
-        for cue in validated:
-            if cue['start'] <= time <= cue['end']:
-                edge = min(1., (time - cue['start']) / .04, (cue['end'] - time) / .04)
-                value = max(0., edge)
-                semantic = 'viseme-' + cue['viseme']
-                amounts[semantic] = value
-                if cue['viseme'] != 'sil':
-                    amounts['viseme-sil'] = 1. - value
-                if cue['viseme'] in ('aa', 'E', 'ih', 'oh', 'ou'):
-                    amounts['jaw-open'] = value
-                break
-        frames.append(amounts)
+    speech = {}
+    silence_edges = []
+    for cue in validated:
+        start, end, viseme = cue['start'], cue['end'], cue['viseme']
+        if viseme == 'sil':
+            silence_edges.extend((start, end))
+            continue
+        # Speech ramps to zero at both endpoints, leaving the default silence.
+        for time in times[bisect_right(times, start):bisect_left(times, end)]:
+            value = min(1., (time - start) / .04, (end - time) / .04)
+            amounts = {'viseme-' + viseme: value, 'viseme-sil': 1. - value}
+            if viseme in ('aa', 'E', 'ih', 'oh', 'ou'):
+                amounts['jaw-open'] = value
+            speech[time] = amounts
+
+    # LINEAR interpolation can carry speech into a silence between frames.
+    # Only the nearest silence boundary on each speech side needs an extra key.
+    if silence_edges:
+        extra_times = set()
+        for left, right in zip(times, times[1:]):
+            first = bisect_right(silence_edges, left)
+            last = bisect_left(silence_edges, right) - 1
+            if first <= last:
+                if left in speech:
+                    extra_times.add(silence_edges[first])
+                if right in speech:
+                    extra_times.add(silence_edges[last])
+        times = sorted([*times, *extra_times])
+    frames = [speech.get(time, {'viseme-sil': 1.}) for time in times]
     previous = set()
     for amounts in frames:
         active = {name for name in bindings if amounts.get(name, 0.) > 0
