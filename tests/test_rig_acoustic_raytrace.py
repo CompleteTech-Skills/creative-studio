@@ -45,9 +45,14 @@ class AcousticRaytraceTests(unittest.TestCase):
                 self.assertAlmostEqual(sum(c * c for c in path['arrival_direction']), 1.0, places=12)
 
     def test_all_six_first_reflections_near_either_endpoint(self):
+        step = 2.0 ** -34
+        tiny = sys.float_info.min / 2
         cases = (
             ((5e-10, 3, 1), (7, 3, 1), 'x_min', (0, 3, 1)),
             ((3, 3, 1), (10 - 5e-10, 3, 1), 'x_max', (10, 3, 1)),
+            ((5e-10, 3, 1), (5e-10, 5, 1), 'y_min', (5e-10, 0, 1)),
+            ((tiny, 3, 1), (tiny, 5, 1), 'y_min', (tiny, 0, 1)),
+            ((10 - 8 * step, 3, 1), (10 - 16 * step, 5, 1), 'y_min', (10 - 11 * step, 0, 1)),
         )
         walls = ('x_min', 'x_max', 'y_min', 'y_max', 'z_min', 'z_max')
         for start, end, wall, hit in cases:
@@ -59,6 +64,25 @@ class AcousticRaytraceTests(unittest.TestCase):
                                           [(name,) for name in walls])
                     reflection = next(path for path in first if path['walls'] == (wall,))
                     self.assertEqual(reflection['hits'], (hit,))
+
+    def test_shallow_crossing_is_distinct_from_an_earlier_hit(self):
+        # The y hit is close to x_min, but their crossing times are 3/8 and 1/2.
+        paths = trace_paths(self.dimensions, (5e-10, 3, 1), (5e-10, 5, 1), max_order=2)
+        hits = {path['walls']: path['hits'] for path in paths}
+        self.assertIn(('y_min', 'x_min'), hits)
+        first, second = hits[('y_min', 'x_min')]
+        self.assertAlmostEqual(first[0], 1.25e-10, delta=1e-24)
+        self.assertEqual(second, (0, 1, 1))
+        self.assertNotIn(('x_min', 'y_min'), hits)
+
+    def test_upper_wall_crossing_preserves_equal_offsets(self):
+        # Reflecting this y across 8 in room coordinates loses one bit.
+        y = 8 - 3 * math.ulp(8) / 2
+        paths = trace_paths(self.dimensions, (2, y, 1), (2, y, 3), max_order=2)
+        hits = {path['walls']: path['hits'] for path in paths}
+        self.assertEqual(hits[('y_max',)], ((2, 8, 2),))
+        self.assertNotIn(('x_min', 'y_max'), hits)
+        self.assertNotIn(('y_max', 'x_min'), hits)
 
     def test_close_successive_crossings_remain_ordered(self):
         # The ray crosses y_min just before x_min, less than 1e-10 apart in t.
@@ -130,6 +154,14 @@ class AcousticRaytraceTests(unittest.TestCase):
             paths = trace_paths(dimensions, source, receiver, max_order=2)
             for path in paths:
                 self.assertNotEqual(set(path['walls']), {'x_min', 'y_min'})
+
+    def test_equal_crossing_times_rounded_one_ulp_apart_are_omitted(self):
+        # Both coordinates cross zero at 1/3, but 0.3 / (0.3 + 0.6)
+        # rounds differently from 1 / (1 + 2).
+        paths = trace_paths(self.dimensions, (1, 0.3, 1), (2, 0.6, 1), max_order=2)
+        walls = [path['walls'] for path in paths]
+        self.assertNotIn(('x_min', 'y_min'), walls)
+        self.assertNotIn(('y_min', 'x_min'), walls)
 
     def test_rejects_invalid_geometry_and_limits(self):
         invalid = (

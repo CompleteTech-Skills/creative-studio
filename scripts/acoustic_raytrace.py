@@ -60,16 +60,18 @@ def _fold_coordinate(value, cell, extent):
 
 def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, from_source):
     """Unfold a sequence and return it only when every hit is visible."""
-    image = end.copy()
+    delta = end - start
     cells = [0, 0, 0]
     transitions = []
-    for axis, side, label in sequence:
-        plane = _wall_plane(cells[axis], axis, side, dimensions[axis])
-        image[axis] = 2.0 * plane - image[axis]
-        transitions.append((axis, side, label, plane))
+    for axis, side, _ in sequence:
+        # Measure to the plane and then from it to the reflected endpoint.
+        # Adding these offsets preserves small distances near an upper wall.
+        offset = _wall_plane(cells[axis], axis, side, dimensions[axis]) - start[axis]
+        remaining = end[axis] if side == 'min' else dimensions[axis] - end[axis]
+        delta[axis] = offset + math.copysign(remaining, offset)
+        transitions.append((axis, side, offset))
         cells[axis] = _step_cell(cells[axis], side)
 
-    delta = image - start
     length = math.hypot(*delta)
     if not math.isfinite(length) or length <= 0:
         return None
@@ -77,23 +79,19 @@ def _path_for_sequence(dimensions, start, end, sequence, sound_speed, *, from_so
     hits = []
     previous_t = 0.0
     current_cells = [0, 0, 0]
-    for axis, side, label, _ in transitions:
-        plane = _wall_plane(current_cells[axis], axis, side, dimensions[axis])
+    for axis, side, offset in transitions:
         denominator = delta[axis]
-        if abs(denominator) <= np.finfo(np.float64).tiny:
+        if denominator == 0:
             return None
-        t = float((plane - start[axis]) / denominator)
+        t = float(offset / denominator)
         if not (previous_t < t < 1.0):
             return None
+        # A visible sequence lists every plane crossing in order, so an
+        # edge hit must tie two adjacent crossings. Allow a few ulps for
+        # unfolding and division, without comparing to the ray endpoints.
+        if hits and t - previous_t <= 8 * math.ulp(t):
+            return None
         point = start + t * delta
-        # A simultaneous crossing of another room plane is an ambiguous corner
-        # hit. Excluding it keeps the wall sequence deterministic.
-        for other in range(3):
-            if other == axis:
-                continue
-            scaled = point[other] / dimensions[other]
-            if abs(scaled - round(scaled)) <= _GEOMETRY_TOLERANCE:
-                return None
         folded = np.array([_fold_coordinate(point[a], current_cells[a], dimensions[a])
                            for a in range(3)], dtype=np.float64)
         folded[axis] = 0.0 if side == 'min' else dimensions[axis]
