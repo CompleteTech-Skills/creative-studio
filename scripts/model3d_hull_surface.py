@@ -54,26 +54,9 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
         require(index not in occupied, 'MODEL3D_HULL_SURFACE', 'Retained cell indices must be unique.')
         occupied.add(index)
 
-    # Edge-diagonal contacts with both shared face neighbors empty create a
-    # non-manifold edge, even when another path joins the cells into one solid.
-    component = {}
-    component_id = 0
-    for seed in sorted(occupied):
-        if seed in component:
-            continue
-        pending = [seed]
-        component[seed] = component_id
-        while pending:
-            current = pending.pop()
-            for axis in range(3):
-                for step in (-1, 1):
-                    neighbor = list(current)
-                    neighbor[axis] += step
-                    neighbor = tuple(neighbor)
-                    if neighbor in occupied and neighbor not in component:
-                        component[neighbor] = component_id
-                        pending.append(neighbor)
-        component_id += 1
+    # Diagonal contacts can be hidden by a route elsewhere in the solid. Edge
+    # pairs need a bridge in their shared 2D neighborhood; corner pairs need a
+    # face-connected path inside their shared local 2x2x2 block.
     for x, y, z in occupied:
         cell = (x, y, z)
         for dx in (-1, 0, 1):
@@ -94,7 +77,28 @@ def build_hull_surface(bounds, grid_shape, retained_cells, *, views=(),
                         if not any(neighbor in occupied for neighbor in shared):
                             require(False, 'MODEL3D_HULL_CONTACT',
                                     'Edge or corner contact between occupied cells prevents a manifold solid.')
-                    elif component[cell] != component[other]:
+                        continue
+                    lower = tuple(min(cell[i], other[i]) for i in range(3))
+                    local_cells = {
+                        (local_x, local_y, local_z)
+                        for local_x in (lower[0], lower[0] + 1)
+                        for local_y in (lower[1], lower[1] + 1)
+                        for local_z in (lower[2], lower[2] + 1)
+                        if (local_x, local_y, local_z) in occupied
+                    }
+                    reachable = {cell}
+                    pending = [cell]
+                    while pending:
+                        current = pending.pop()
+                        for axis in range(3):
+                            for step in (-1, 1):
+                                neighbor = list(current)
+                                neighbor[axis] += step
+                                neighbor = tuple(neighbor)
+                                if neighbor in local_cells and neighbor not in reachable:
+                                    reachable.add(neighbor)
+                                    pending.append(neighbor)
+                    if other not in reachable:
                         require(False, 'MODEL3D_HULL_CONTACT',
                                 'Edge or corner contact between occupied cells prevents a manifold solid.')
 
