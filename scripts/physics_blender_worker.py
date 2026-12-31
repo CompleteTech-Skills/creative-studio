@@ -576,6 +576,7 @@ def zero_restitution_rebound(world, tracks, bodies):
                  up[2]*tangent_a[0]-up[0]*tangent_a[2],
                  up[0]*tangent_a[1]-up[1]*tangent_a[0])
     materials = {item['id']: item for item in world['materials']}
+    specifications = {body['id']: body for body in world['bodies']}
 
     def dot(a, b):
         return sum(x*y for x, y in zip(a, b))
@@ -619,11 +620,12 @@ def zero_restitution_rebound(world, tracks, bodies):
         return None
     for first_index, first in enumerate(dynamics):
         for second in dynamics[first_index+1:]:
-            heavy, light = sorted((first, second), key=lambda body: body['mass']['kilograms'], reverse=True)
-            if heavy['mass']['kilograms'] <= light['mass']['kilograms']:
+            heavy, light = sorted((first, second), key=lambda body: specifications[body['id']]['mass']['kilograms'], reverse=True)
+            heavy_spec, light_spec = specifications[heavy['id']], specifications[light['id']]
+            if heavy_spec['mass']['kilograms'] <= light_spec['mass']['kilograms']:
                 continue
-            if (materials[heavy['colliders'][0]['material']]['restitution'] != 0 or
-                    materials[light['colliders'][0]['material']]['restitution'] != 0):
+            if (materials[heavy_spec['colliders'][0]['material']]['restitution'] != 0 or
+                    materials[light_spec['colliders'][0]['material']]['restitution'] != 0):
                 continue
             relative = [dot(tuple(a-b for a, b in zip(heavy_pose, light_pose)), up)
                         for heavy_pose, light_pose in zip(tracks[heavy['id']], tracks[light['id']])]

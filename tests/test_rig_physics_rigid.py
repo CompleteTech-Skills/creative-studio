@@ -16,7 +16,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as physics
 from physics_backend_example import build_inputs
 from physics_contracts import validate_contract
-from physics_rigid import density_mass, sample_translation
+from physics_rigid import blender_collision_bodies, density_mass, sample_translation
 
 
 def force(kind='force',vector=None,*,point=None,start=0,end=12,application='center'):
@@ -198,7 +198,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
             rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
-        native=deepcopy(bodies)
+        native=self.native_bodies(world,states[0]['bodies'])
         for body,pose in zip(native,states[0]['bodies']):
             body['transform']=pose
             if half_extents and body['id'] in half_extents:
@@ -213,6 +213,14 @@ class TrajectoryCheckTests(unittest.TestCase):
             self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
             return failure
         self.assertEqual(self.worker['LAST_VALID_FRAME'],count-1)
+
+    def native_bodies(self,world,poses):
+        meshes={}
+        for body in world['bodies']:
+            shape=body['colliders'][0]['shape']
+            half=([shape['radius']]*3 if shape['type']=='sphere' else [size/2 for size in shape['size']])
+            meshes[body['id']]=dict(vertices=[[-v for v in half],half])
+        return blender_collision_bodies(world,poses,meshes)
 
     def drop(self,heights,*,shape=.25,slab=(10,.2,10),x=0,**options):
         bodies=[self.body('ball','dynamic',shape,(x,heights[0],0)),self.body('floor','static',slab,(0,-slab[1]/2,0))]
@@ -240,7 +248,8 @@ class TrajectoryCheckTests(unittest.TestCase):
                    fps=dict(numerator=24,denominator=1))
         tracks=dict(heavy=heavy,light=light,floor=[(0,-.5,0)]*len(rise))
         self.last_stack=(world,tracks,bodies)
-        return self.worker['zero_restitution_rebound'](world,tracks,bodies)
+        native=self.native_bodies(world,[b['transform'] for b in bodies])
+        return self.worker['zero_restitution_rebound'](world,tracks,native)
 
     @staticmethod
     def elastic(height,floor,fps,count,gain=1.):
@@ -281,11 +290,30 @@ class TrajectoryCheckTests(unittest.TestCase):
         self.worker['energy_gain']=lambda *args:None
         try:
             failure=self.trajectory_failure(bodies,tracks,materials=world['materials'])
+            self.assertEqual(self.worker['LAST_VALID_FRAME'],3)
+            self.stack_rebound(.445,.465)
+            settled_world,settled_tracks,settled_bodies=self.last_stack
+            self.assertIsNone(self.trajectory_failure(settled_bodies,settled_tracks,materials=settled_world['materials']))
         finally:
             self.worker['energy_gain']=original
         self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
         self.assertEqual(failure.body_ids,['heavy','light'])
-        self.assertEqual(self.worker['LAST_VALID_FRAME'],3)
+
+    def test_rebound_uses_each_body_specification_by_id(self):
+        self.stack_rebound(.449,.586)
+        world,tracks,bodies=self.last_stack
+        native=self.native_bodies(world,[b['transform'] for b in bodies])
+        native.reverse()
+        check=lambda: self.worker['zero_restitution_rebound'](world,tracks,native)
+        self.assertEqual(check()[3],['heavy','light'])
+        bodies[0]['mass']['kilograms']=1
+        self.assertIsNone(check())
+        bodies[0]['mass']['kilograms']=10
+        world['materials'].append(dict(id='elastic',restitution=.2))
+        for body in bodies[:2]:
+            body['colliders'][0]['material']='elastic'
+            self.assertIsNone(check())
+            body['colliders'][0]['material']='engineering'
 
     def test_recorded_tunneling_through_a_thin_slab_is_refused(self):
         for heights,step,last in [(self.TUNNEL_24,24,14),(self.TUNNEL_240,240,15)]:
