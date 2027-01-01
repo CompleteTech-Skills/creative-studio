@@ -22,9 +22,10 @@ def capabilities():
                 stroke_width_modes=list(STROKE_WIDTH_MODES), omitted_features=list(OMITTED_FEATURES),
                 layer_modes=list(LAYER_MODES), easing_modes=list(EASING_MODES),
                 unsupported_feature_policies=list(UNSUPPORTED_FEATURE_POLICIES), limits=LIMITS,
-                implemented=['contract-validation', 'svg-binding', 'multi-dpi-baking', 'nine-slice-packing'],
+                implemented=['contract-validation', 'svg-binding', 'multi-dpi-baking', 'nine-slice-packing',
+                            'shape-key-interpolation'],
                 multi_dpi_rest_pose_only=True,
-                not_implemented=['path-morphing', 'lottie-export', 'visual-review'],
+                not_implemented=['lottie-export', 'visual-review'],
                 network_calls=False)
 
 

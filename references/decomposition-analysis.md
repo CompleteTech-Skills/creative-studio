@@ -49,6 +49,18 @@ malformed XML fails the attempt before any proposals are published. Local detect
 probabilities: its conservative `0.5` annotation confidence is explicitly marked
 unknown in each part's notes and must not be interpreted as measured accuracy.
 
+For detection only, the local worker decodes the verified source bytes as RGBA
+and composites them over neutral gray (RGB 128, 128, 128) before grayscale
+conversion. Opaque pixels retain their RGB values. Fractional alpha blends
+edge colors with gray, and fully transparent pixels contribute no color.
+
+The worker checks rectangles from front to back in extraction order. It omits
+any rectangle with no nonzero source alpha left after higher layers take their
+pixels. If a face drops out, surviving eyes and mouths have no parent. If
+nothing remains, the job reports `unsupported`. The original bytes still
+identify the source, and extraction uses the original RGBA pixels and the
+existing foreground selection. External proposals bypass this detector step.
+
 ## Import, analyze, inspect
 
 Use a new run directory. Original bytes and source coordinates remain unchanged:
@@ -212,7 +224,7 @@ with an explicit unsupported result. Run them separately from an ordinary 2D
 installation:
 
 ```bash
-python -m unittest discover -s tests -p 'test_decomposition_analysis.py' -v
+python -m unittest discover -s tests -p 'test_decomposition_analysis*.py' -v
 HATCH_ANALYSIS_BACKEND_TEST=1 python -m unittest discover -s tests/optional \
   -p 'test_decomposition_analysis_backend.py' -v
 ```

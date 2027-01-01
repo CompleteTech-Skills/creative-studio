@@ -145,7 +145,8 @@ A piece lasts at most 3600 seconds.
   tick at which another one ends. It ends no later than `length_ticks`.
 - Within a track, notes are in the order of tick, then channel, then pitch. The same pitch on the same
   channel cannot start again while it is still held, because a MIDI file could not say which of the
-  two a note-off ends. Two tracks may do so.
+  two a note-off ends. A sequence can hold such overlaps on separate tracks, but
+  `write_smf` refuses them in both formats.
 - **At one tick,** first notes end, then controllers and programs change in the order of the tracks
   and lists, and then notes start. Bank select belongs before its program, so controllers come first.
 - **Not applied:** controllers and programs are kept for other programs. A renderer of version 1
@@ -182,8 +183,28 @@ replacement for invalid bytes. It keeps the last name on each track and reports
 each displaced name by track and tick. The reader skips unknown chunks by their declared
 length and reports the number skipped. Missing tempo or meter at tick 0 becomes 120 bpm
 or 4/4 respectively. Type 1 track 0 without musical events is omitted unless
-it is needed to provide the required track. This reader does not serialize,
-quantize or make audio. `midi_seq.py` remains a record-validation CLI.
+it is needed to provide the required track. `write_smf(sequence, fmt=1)` returns bytes, with format 0 or 1 selected explicitly;
+the caller saves them. It uses whole-microsecond tempos, deterministic event ordering,
+and an end-of-track at the sequence length on every track. Format 1 writes a separate
+conductor track. Players can merge simultaneous events from different tracks in any
+order. For that reason, if several tracks use one channel at the same tick, format 1
+accepts only a group of note starts or a group of note ends on that channel. Keep
+ordered events such as bank select and program change together on one track.
+Format 0 merges tracks and retains only the first track name. Both formats refuse
+overlapping notes of the same pitch on the same channel across tracks. When a player
+sends tracks to a shared MIDI output, a note-off cannot identify the track that
+started the note. Track IDs, beat-grid links, extensions,
+and sequence identity have no SMF representation. Both formats enforce the 8 MiB,
+50000 encoded-event and four-byte delta limits. Names that the reader would trim are
+refused. No audio is produced. `midi_seq.py` remains a record-validation CLI.
+
+`quantize_starts(sequence, division, swing=0)` is separate and returns a copy. Division
+is 4, 8, 16 or 32; swing ranges from 0 to 1 and delays each odd grid line by up to half
+one grid step. Nearest-grid ties and fractional-tick ties go later. Within each track,
+repeated notes on the same channel and pitch start at least one tick apart. Earlier
+notes are shortened if needed. A collision without room before the end is refused.
+Quantization can create overlaps between tracks that `write_smf` will refuse.
+Other events and the sequence length are unchanged.
 
 
 This is how a [standard MIDI file](https://www.music.mcgill.ca/~ich/classes/mumt306/StandardMIDIfileformat.html)
@@ -207,25 +228,21 @@ timelines. Refuse any conversion that cannot meet the sequence limits.
 | End of track | Use the latest end as the initial `length_ticks`, then allow for same-tick hits below |
 | Pitch bend, pressure, lyrics, markers and system messages | No field. Report what was left out |
 
-For a key signature (`FF 59 02 sf mi`), write the signed `key_sharps(tonic, scale)` count
-as the first data byte (`sf`, negative for flats), then the mode byte (`mi`, 0 for major,
-1 for minor). On import, use both bytes to recover the major or minor key. On export,
-report each loss below with its tick, original key and resulting key. Note pitches stay unchanged.
+For a key signature (`FF 59 02 sf mi`), export the signed `key_sharps(tonic, scale)` count
+and the mode byte below. Other scales cannot be represented exactly and are refused.
+Import recovers the conventional major or minor name for those bytes.
 
-| Scale | Mode byte | Loss to report |
-| --- | --- | --- |
-| `major` | 0 | None |
-| `minor` | 1 | None |
-| `harmonic_minor` | 1 | Minor omits the raised seventh distinction |
-| `major_pentatonic` | 0 | Major loses the five-note restriction |
-| `minor_pentatonic` | 1 | Minor loses the five-note restriction |
-| `dorian` | 0 | Relative major replaces the Dorian tonic and mode |
-| `phrygian` | 0 | Relative major replaces the Phrygian tonic and mode |
-| `lydian` | 0 | Relative major replaces the Lydian tonic and mode |
-| `mixolydian` | 0 | Relative major replaces the Mixolydian tonic and mode |
-
-For example, C major writes `00 00` and A minor writes `00 01`. D Dorian writes
-`00 00` and comes back as C major.
+| Scale | Mode byte |
+| --- | --- |
+| `major` | 0 |
+| `minor` | 1 |
+| `harmonic_minor` | Refused |
+| `dorian` | Refused |
+| `phrygian` | Refused |
+| `lydian` | Refused |
+| `mixolydian` | Refused |
+| `major_pentatonic` | Refused |
+| `minor_pentatonic` | Refused |
 
 On import, collect tempos, time signatures and keys from every track. Report any in later tracks
 of a type 1 file. Sort by tick, then track number, then order within the track. At each tick keep

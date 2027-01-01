@@ -1,10 +1,15 @@
-"""Straight, watertight extrusion of planar typography outlines."""
+"""Straight and beveled watertight extrusion of planar typography outlines."""
 from __future__ import annotations
 
 import math
 
-from typography_caps import MAX_POINTS, triangulate_rings, _containers, _signed_area2
-from typography_contracts import bevel_steps
+from typography_caps import (MAX_POINTS, triangulate_rings, _containers, _edges,
+                             _signed_area2, _usable_cap_triangle, _validate_rings)
+from typography_contracts import BEVEL_PROFILES, LIMITS, bevel_steps
+
+# Room for 256 points on both ends of a 32-step bevel, including hole bridges.
+MAX_VERTICES = 34_000
+MAX_TRIANGLES = 68_000
 
 
 def _normal(a, b, c):
@@ -46,12 +51,157 @@ def _offset_ring(ring, distance, miter_limit):
     return output
 
 
+def _bevel_samples(preset, depth_m, point_count, cap_count):
+    profile = preset.get('bevel_profile')
+    count = preset.get('bevel_segments')
+    depth = preset['bevel_depth_m']
+    miter = preset.get('miter_limit')
+    if profile not in BEVEL_PROFILES:
+        raise ValueError('Unknown bevel profile.')
+    if type(count) is not int or not 1 <= count <= LIMITS['bevel_segments']:
+        raise ValueError('Invalid bevel segment count.')
+    if type(depth) not in (int, float) or not 0 < depth < depth_m / 2:
+        raise ValueError('Bevel must be positive and leave a straight side wall.')
+    if type(miter) not in (int, float) or not 1 <= miter <= LIMITS['miter_limit']:
+        raise ValueError('Invalid bevel miter limit.')
+
+    # Bound the sampler itself above. Only identical pairs are redundant:
+    # a step alternates equal axial distances with equal inward distances.
+    samples = []
+    for point in bevel_steps(preset):
+        if not samples or point != samples[-1]:
+            samples.append(point)
+    rings = 2 * len(samples)
+    vertices = rings * point_count
+    triangles = 2 * ((rings - 1) * point_count + cap_count)
+    if vertices > MAX_VERTICES or triangles > MAX_TRIANGLES:
+        raise ValueError('Bevel exceeds the vertex or triangle budget.')
+    return samples
+
+
+def _offset_levels(source, samples, miter_limit):
+    containment = _containers(source)
+    levels = [[point for ring in source for point in ring]]
+    offset = source
+    for (previous, _), (inset, _) in zip(samples, samples[1:]):
+        if inset == previous:
+            # A riser reuses XY coordinates, but still gets its own Z level.
+            levels.append(levels[-1])
+            continue
+        offset = [_offset_ring(ring, inset, miter_limit) for ring in source]
+        for before, after in zip(source, offset):
+            # A stroke can collapse across both axes without changing area sign.
+            if _signed_area2(before) * _signed_area2(after) <= 0:
+                raise ValueError('Bevel offset collapses or reverses an outline.')
+            for (a, b), (c, d) in zip(_edges(before), _edges(after)):
+                if (b[0] - a[0]) * (d[0] - c[0]) + (b[1] - a[1]) * (d[1] - c[1]) <= 0:
+                    raise ValueError('Bevel offset collapses or reverses an edge.')
+        # Intermediate levels need the cap helper's intersection and
+        # containment checks, but only the final inset needs triangles.
+        if inset != samples[-1][0]:
+            _, _, contained = _validate_rings(offset)
+            if contained != containment:
+                raise ValueError('Bevel offset changes outline topology.')
+        levels.append([point for ring in offset for point in ring])
+    _, cap_faces, _ = triangulate_rings(offset)
+    if _containers(offset) != containment:
+        raise ValueError('Bevel offset changes outline topology.')
+    return levels, cap_faces
+
+
+def _fillet_edge(level, source, cap, i, j, sample, depth, sign):
+    """Normals at both ends of an edge, shared along the arc but not across corners."""
+    inward, axial = sample
+    dx, dy = level[j][0] - level[i][0], level[j][1] - level[i][1]
+    length = math.hypot(dx, dy)
+    nx, ny = dy / length, -dx / length
+    # The arc tangent has inward and axial components (axial, depth-inward).
+    # Project the actual corner travel to account for a clamped miter.
+    result = []
+    for k in (i, j):
+        travel = ((source[k][0] - cap[k][0]) * nx + (source[k][1] - cap[k][1]) * ny) / depth
+        side, end = depth - inward, sign * axial * travel
+        scale = math.hypot(side, end)
+        if travel <= 0 or scale == 0:
+            raise ValueError('Fillet corner does not move inward.')
+        result.append((nx * side / scale, ny * side / scale, end / scale))
+    return result
+
+
+def _quad(a, b, c, d, sign):
+    """Split positions and corner attributes along the same diagonal."""
+    if sign == 1:
+        return (a, b, c), (a, c, d)
+    return (a, c, b), (a, d, c)
+
+
+def _ledge(positions, corners, sign):
+    """Choose an outward split in XY before reversing the back rim."""
+    # Clamping a miter can make the ledge concave even with two valid rings.
+    # Rotating the corners once selects the other diagonal.
+    for a, b, c, d in (corners, corners[1:] + corners[:1]):
+        if (_usable_cap_triangle(positions[a], positions[b], positions[c], 0)
+                and _usable_cap_triangle(positions[a], positions[c], positions[d], 0)):
+            return _quad(a, b, c, d, sign)
+    raise ValueError('Bevel ledge folds or collapses.')
+
+
+def _beveled_mesh(planar, boundaries, cap_count, depth_m, preset):
+    count = len(planar)
+    samples = _bevel_samples(preset, depth_m, count, cap_count)
+    depth = preset['bevel_depth_m']
+    source = [[planar[index] for index in boundary] for boundary in boundaries]
+    levels, caps = _offset_levels(source, samples, preset['miter_limit'])
+    # Flatten each oriented level in input ring order, as for the cap indices.
+    edges = []
+    start = 0
+    for ring in source:
+        edges.extend(_edges(list(range(start, start + len(ring)))))
+        start += len(ring)
+    positions = []
+    for front in (True, False):
+        for level, (_, axial) in zip(levels, samples):
+            z = depth_m - depth + axial if front else depth - axial
+            positions.extend((x, y, float(z)) for x, y in level)
+
+    back = count * len(levels)
+    faces = []
+    for i, j in edges:
+        faces.extend(_quad(back + i, back + j, j, i, 1))
+
+    # The back uses the same diagonal with opposite winding. Keep the two
+    # triangles' shading normals in that same order without splitting vertices.
+    smooth = []
+    for base, sign in ((0, 1), (back, -1)):
+        for k in range(len(levels) - 1):
+            a = base + k * count
+            b = a + count
+            horizontal = samples[k][1] == samples[k + 1][1]
+            for i, j in edges:
+                corners = (a + i, a + j, b + j, b + i)
+                if horizontal:
+                    faces.extend(_ledge(positions, corners, sign))
+                    continue
+                faces.extend(_quad(*corners, sign))
+                if preset['bevel_profile'] == 'fillet':
+                    ai, aj = _fillet_edge(levels[k], levels[0], levels[-1], i, j,
+                                          samples[k], depth, sign)
+                    bi, bj = _fillet_edge(levels[k + 1], levels[0], levels[-1], i, j,
+                                          samples[k + 1], depth, sign)
+                    smooth.extend(_quad(ai, aj, bj, bi, sign))
+    front_cap, back_cap = back - count, 2 * back - count
+    faces.extend((front_cap + i, front_cap + j, front_cap + k) for i, j, k in caps)
+    faces.extend((back_cap + i, back_cap + k, back_cap + j) for i, j, k in caps)
+    return positions, faces, smooth
+
+
 def extrude_rings(rings, depth_m, preset=None):
     """Extrude disjoint XY outline rings into a canonical meter mesh.
 
     Returns shared-topology positions and triangle faces, outward unit normals
     per face, and normalized UVs per face corner. Rings are unclosed and can
-    arrive in any winding; the cap helper orients filled boundaries and holes.
+    arrive in any winding. Fillets and steps also supply corner_normals in
+    face order for smooth arcs and sharp ledges respectively.
     """
     if (isinstance(depth_m, bool) or not isinstance(depth_m, (int, float))
             or depth_m <= 0 or depth_m > 10):
@@ -74,80 +224,9 @@ def extrude_rings(rings, depth_m, preset=None):
     if len(planar) < 3 or not cap_faces:
         raise ValueError('Outline has no filled faces.')
 
-    if preset is not None and preset.get('bevel_depth_m', 0):
-        if preset.get('bevel_profile') != 'chamfer':
-            raise ValueError('Only straight chamfer bevels are supported.')
-        bevel_depth = preset['bevel_depth_m']
-        if bevel_depth * 2 >= depth_m:
-            raise ValueError('Bevel leaves no straight side wall.')
-        steps = bevel_steps(preset)
-        source_rings = [[planar[index] for index in boundary] for boundary in boundaries]
-        original_containment = _containers(source_rings)
-        # Validate every ring before emitting any face. The cap triangulator checks
-        # self-crossings, inter-ring crossings and containment at each offset.
-        front_levels, back_levels = [], []
-        for inset, toward in steps:
-            offset = [_offset_ring(r, inset, preset['miter_limit']) for r in source_rings]
-            if any(_signed_area2(before) * _signed_area2(after) <= 0
-                   for before, after in zip(source_rings, offset)):
-                raise ValueError('Bevel offset collapses or reverses an outline.')
-            triangulate_rings(offset)
-            contained = _containers(offset)
-            if contained != original_containment:
-                raise ValueError('Bevel offset changes outline topology.')
-            front_levels.append((offset, depth_m - bevel_depth + toward))
-            back_levels.append((offset, bevel_depth - toward))
-
-        # Construct each level with stable per-ring vertex order. For the front,
-        # rings run from the outside wall up to the inset cap; the back is mirrored.
-        positions = []
-        ring_indices = []
-        for level, z in front_levels:
-            indices = []
-            for ring in level:
-                ids = list(range(len(positions), len(positions) + len(ring)))
-                positions.extend((float(x), float(y), float(z)) for x, y in ring)
-                indices.append(ids)
-            ring_indices.append(indices)
-        # Back rings are separately indexed so their normals face away from the solid.
-        back_indices = []
-        for level, z in back_levels:
-            indices = []
-            for ring in level:
-                ids = list(range(len(positions), len(positions) + len(ring)))
-                positions.extend((float(x), float(y), float(z)) for x, y in ring)
-                indices.append(ids)
-            back_indices.append(indices)
-        faces = []
-        # The central straight wall joins the two outer rings. Its sharp edge
-        # remains split from each bevel ring, preserving a hard shading crease.
-        for rindex, boundary in enumerate(boundaries):
-            low_ids, high_ids = back_indices[0][rindex], ring_indices[0][rindex]
-            for i in range(len(boundary)):
-                j = (i + 1) % len(boundary)
-                faces.extend(((low_ids[i], low_ids[j], high_ids[j]),
-                              (low_ids[i], high_ids[j], high_ids[i])))
-        # Front and back bevel strips; each edge gets outward winding.
-        for level in range(len(ring_indices) - 1):
-            for rindex, boundary in enumerate(boundaries):
-                a_ids, b_ids = ring_indices[level][rindex], ring_indices[level + 1][rindex]
-                for i in range(len(boundary)):
-                    j = (i + 1) % len(boundary)
-                    faces.extend(((a_ids[i], a_ids[j], b_ids[j]), (a_ids[i], b_ids[j], b_ids[i])))
-        for level in range(len(back_indices) - 1):
-            for rindex, boundary in enumerate(boundaries):
-                a_ids, b_ids = back_indices[level][rindex], back_indices[level + 1][rindex]
-                for i in range(len(boundary)):
-                    j = (i + 1) % len(boundary)
-                    faces.extend(((a_ids[i], b_ids[j], a_ids[j]), (a_ids[i], b_ids[i], b_ids[j])))
-        # cap triangulation at terminal inset levels; indices map by input ring offsets.
-        for level, reverse in ((ring_indices[-1], False), (back_indices[-1], True)):
-            cap_rings = front_levels[-1][0]
-            cap_vertices, cap_faces, _ = triangulate_rings(cap_rings)
-            mapping = [index for ids in level for index in ids]
-            for face in cap_faces:
-                mapped = tuple(mapping[index] for index in face)
-                faces.append(tuple(mapped[i] for i in ((0, 2, 1) if reverse else (0, 1, 2))))
+    beveled = preset is not None and preset.get('bevel_depth_m', 0)
+    if beveled:
+        positions, faces, smooth = _beveled_mesh(planar, boundaries, len(cap_faces), depth_m, preset)
     else:
         count = len(planar)
         positions = [(float(x), float(y), 0.0) for x, y in planar]
@@ -173,4 +252,11 @@ def extrude_rings(rings, depth_m, preset=None):
     # the same coordinates remain continuous around the outline and through depth.
     uvs = [[((positions[index][0] - min_x) / span_x,
              (positions[index][1] - min_y) / span_y) for index in face] for face in faces]
-    return dict(positions=positions, faces=faces, normals=normals, uvs=uvs)
+    mesh = dict(positions=positions, faces=faces, normals=normals, uvs=uvs)
+    if beveled and preset['bevel_profile'] in ('fillet', 'step'):
+        corners = [(normal,) * 3 for normal in normals]
+        # Only the fillet strips between the central wall and caps are smooth.
+        start = 2 * len(planar)
+        corners[start:start + len(smooth)] = smooth
+        mesh['corner_normals'] = corners
+    return mesh
