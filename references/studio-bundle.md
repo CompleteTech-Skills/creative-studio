@@ -67,12 +67,16 @@ escapes and a final newline.
 An artifact's `fixture` is true if any direct reference in its ledger entry
 has origin `fixture`. A receipt's flag covers all its entries. False means
 no such reference was recorded. Every member is `unreviewed`. The exporter
-requires null ledger `review` metadata and rejects `fixture`, `review`,
-`review_status` and `approved` keys anywhere in transforms. It also rejects
-explicit review or approval claims in other Studio fields, including
+requires null ledger `review` metadata. It reserves the keys `fixture`,
+`fixture_mode`, `hatchFixture`, `review`, `review_status` and `approved` at
+every level of transforms, regardless of case or value.
+
+The exporter also rejects explicit review or approval claims, including
 `production_approved`, `visual_approved` or `production_artwork_approved` set
-to true and `review_state` set to `approved`. False flags and a pending
-`review_state` grant no approval and leave the member `unreviewed`.
+to true, `review_state` set to `approved` and `visual_review` set to
+`recorded-production-review` or `current-fixture-gate`. False approval flags,
+a pending `review_state` and `visual_review` values of `pending` or
+`not-performed` leave the member `unreviewed`.
 
 `reproducible_archive.pack` writes the ZIP from private copies, with its
 standard limits of 10,000 members and 1 GiB uncompressed including the

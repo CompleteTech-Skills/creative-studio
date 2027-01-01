@@ -14,6 +14,10 @@ import studio_provenance_ledger as ledger
 _MANIFEST = 'bundle-manifest.json'
 _MANIFEST_KEYS = frozenset(reproducible_archive._name_keys(_MANIFEST))
 
+_RESERVED_TRANSFORM_KEYS = frozenset({
+    'fixture', 'fixture_mode', 'hatchfixture', 'review', 'review_status', 'approved',
+})
+
 # Producers use these fields for both approvals and disclaimers.
 _REVIEW_FIELDS = frozenset({
     'production_approved', 'visual_approved', 'production_artwork_approved',
@@ -94,7 +98,10 @@ def _claims_review(key, value):
     if key not in _REVIEW_FIELDS:
         return False
     if isinstance(value, str):
-        return value.strip().casefold() in ('approved', 'reviewed', 'accepted', 'true', '1')
+        value = value.strip().casefold()
+        if key == 'visual_review' and value in ('recorded-production-review', 'current-fixture-gate'):
+            return True
+        return value in ('approved', 'reviewed', 'accepted', 'true', '1')
     return bool(value)
 
 
@@ -103,7 +110,7 @@ def _check_metadata(value):
     if isinstance(value, dict):
         for key, child in value.items():
             key = key.casefold()
-            if key in ('fixture', 'review', 'review_status', 'approved') or _claims_review(key, child):
+            if key in _RESERVED_TRANSFORM_KEYS or _claims_review(key, child):
                 raise ValueError('unverified fixture or review claim in transforms')
             _check_metadata(child)
     elif isinstance(value, list):

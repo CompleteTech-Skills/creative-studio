@@ -155,6 +155,9 @@ class StudioBundleTests(unittest.TestCase):
             dict(transforms={'nested': [{'review_status': 'approved'}]}),
             dict(transforms={'nested': [{'Review_State': 'APPROVED'}]}),
             dict(transforms={'visual_review': {'accepted': True}}),
+            dict(transforms={'visual_review': 'recorded-production-review'}),
+            dict(transforms={'visual_review': 'current-fixture-gate'}),
+            dict(transforms={'nested': [{'Visual_Review': ' CURRENT-FIXTURE-GATE '}]}),
             dict(transforms={'approval_status': 'reviewed'}),
             dict(transforms={'production_approved': 'true'}),
         ]
@@ -178,9 +181,24 @@ class StudioBundleTests(unittest.TestCase):
         (self.root / self.receipts['mesh']).unlink()
         self.record(self.mesh, transforms={'production_approved': False, 'visual_approved': False,
                                            'review_state': 'pending', 'status': 'complete',
+                                           'visual_review': 'pending',
+                                           'nested': [{'visual_review': 'not-performed'}],
                                            'approved_props': ['hat']})
         members = self.export(['mesh'])['members']
         self.assertEqual([m['review_status'] for m in members], ['unreviewed', 'unreviewed'])
+
+    def test_fixture_labels_in_transforms_are_reserved_for_any_origin(self):
+        path = self.root / self.receipts['mesh']
+        for origin in ('generated', 'fixture'):
+            for flag in (True, False):
+                for transforms in ({'fixture_mode': flag}, {'extras': {'hatchFixture': flag}},
+                                   {'nodes': [{'Fixture_Mode': flag}]}, {'HATCHFIXTURE': flag}):
+                    with self.subTest(origin=origin, transforms=transforms):
+                        path.unlink()
+                        self.record(self.mesh, references=[dict(path='source.txt', origin=origin)],
+                                    transforms=transforms)
+                        self.assertEqual(ledger.verify(path, self.root)['status'], 'VALID')
+                        self.reject('unverified fixture', ['mesh'])
 
     def test_conflicting_or_aliased_reference_origins(self):
         path = self.root / self.receipts['atlas']
