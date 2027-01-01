@@ -64,8 +64,22 @@ The canonical Scene3D base hierarchy supplies actor placement, two perspective
 cameras and two lights. Native rig evaluation supplies skeletal animation and
 skinned vertices. These authorities remain separate: the adapter does not add
 a competing general scene graph or animation engine. Camera cuts select the
-wide view before frame60 and the investigation view afterward. Both robots
-must fit the selected camera frustum at the verification frames.
+wide view before frame 60 and the investigation view afterward. The native
+framing check uses the selected scene camera’s Camera3D projection and near/far
+clip planes, while preserving the scene’s output dimensions. It evaluates the
+verified robot meshes and key mesh in world space at each of the 120 displayed
+frames; the key mesh is transformed by that frame’s evaluated `key_matrix`.
+Geometry is streamed per frame so the full performance does not need to be
+resident in memory. The existing reopened-sample measurements remain in the
+report, alongside a compact summary of the tightest framing margin and its
+frame.
+
+A passing frustum check establishes that tested mesh vertices lie within the
+camera’s projection and clip interval at the checked frames. It does not
+establish visibility through occlusion, a readable silhouette, composition
+quality, focus, lighting quality or artistic approval. The check also does not
+validate rendered pixels. Blender execution, reopened sample selection,
+rendering and artistic approval remain separate steps.
 
 Every actor has one full five-second native clip and two exact 2.5-second
 segments. The Scene3D shot bindings use the segments in their own local time:

@@ -141,12 +141,30 @@ its usual cubic approximation for arcs. The binder refuses unsupported visible f
 non-centered or non-meet aspect settings, root or group opacity other than 1, and element
 opacity other than 1 over both fill and stroke. Individual paint opacities are supported.
 
-For reviewed decomposition pivots, pass `decomposition_pivots={layer_id: [x, y]}` using
-**visible top-level SVG layer IDs** and source pixel coordinates. Supply the same `width`,
-`height` or `dpi` options as the decomposition. The binder inverts the viewport and layer
-transform. It does not match components by name or change review status. Otherwise each
-bone uses its explicit `transform-origin`, including zero, or the center of the local
-geometric bounds of its descendant curves, excluding stroke width.
+For reviewed decomposition pivots, pass `decomposition_pivots={svg_id: [x, y]}` in source
+pixel coordinates. Existing visible top-level layer IDs remain valid keys. A key may also
+name a visible nested SVG group by its `id`; that ID must identify exactly one visible
+element in the document. Missing, hidden or repeated IDs are errors. Supply the same
+`width`, `height` or `dpi` options as the decomposition. The binder maps each point through
+the inverse viewport and the target's full ancestor and local rest transforms into the
+target group's own space. Pivot entries take precedence over that group's `transform-origin`;
+other bones keep their existing pivot behavior. The binder does not match components by
+name or change review status. Without a reviewed pivot, each bone uses its explicit
+`transform-origin`, including zero, or the center of the local geometric bounds of its
+descendant curves, excluding stroke width.
+
+For example, to put a reviewed wrist pivot on a nested group, give that group a unique ID
+such as `wrist`, then pass its source-image pixel point along with the decomposition's image
+dimensions:
+
+```python
+rig = bind_svg(svg_bytes,
+               decomposition_pivots={'wrist': [184, 92]}, width=320, height=180)
+```
+
+The point is still in the full source image's pixel coordinates even when the group is
+inside a translated, rotated or scaled arm group. Its resulting bone pivot is stored in the
+wrist group's local SVG units.
 
 An empty group or move-only path with an explicit origin or decomposition pivot creates a
 bone without a path. The binder keeps its ancestors, but the anchor does not contribute to

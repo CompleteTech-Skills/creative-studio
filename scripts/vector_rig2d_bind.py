@@ -124,8 +124,8 @@ def _path(node, name, bone):
 
 
 def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=None, width=None, height=None, dpi=None):
-    """Bind SVG bytes. Optional source-pixel pivots use top-level SVG layer IDs
-    and the same width/height or dpi arguments used for the decomposition.
+    """Bind SVG bytes. Source-pixel pivots address visible SVG IDs and use
+    the same width/height or dpi arguments used for the decomposition.
     """
     document = svg.parse_svg(data)
     missing = svg.omitted(document)
@@ -136,8 +136,33 @@ def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=No
         _fail('Use an opaque root and centered meet view box for a vector rig.')
     layers = [layer for layer in document.layers if layer.visible and layer.node is not None]
     pivots = {} if decomposition_pivots is None else decomposition_pivots
-    if not isinstance(pivots, dict) or pivots.keys() - {layer.id for layer in layers}:
-        _fail('Map decomposition pivots to visible SVG layer IDs.')
+    if not isinstance(pivots, dict) or any(not isinstance(key, str) for key in pivots):
+        _fail('Map decomposition pivots to visible SVG IDs.')
+    targets = {}
+    def collect(node):
+        if node is None:
+            return
+        if node.svg_id is not None:
+            targets.setdefault(node.svg_id, []).append(node)
+        if isinstance(node, svg.Group):
+            for child in node.children:
+                collect(child)
+    for layer in layers:
+        collect(layer.node)
+    for layer in layers:
+        if layer.id != layer.svg_id:
+            targets.setdefault(layer.id, []).append(layer.node)
+    if any(key not in targets for key in pivots):
+        _fail('Each decomposition pivot must name a visible SVG element ID.')
+    if any(len(targets[key]) != 1 for key in pivots):
+        _fail('A decomposition pivot ID is ambiguous; use a unique visible SVG ID.')
+    pivot_nodes = {targets[key][0]: key for key in pivots}
+    targeted_nodes = set(pivot_nodes)
+
+    def contains_target(node):
+        return node in targeted_nodes or (isinstance(node, svg.Group) and
+                                          any(contains_target(child) for child in node.children))
+
     if pivots:
         size, viewport = svg._viewport(document, width, height, dpi)
     elif any(value is not None for value in (width, height, dpi)):
@@ -146,9 +171,12 @@ def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=No
     bones, paths = [], []
     vertex_count = 0
 
-    def visit(node, parent, layer_id=None):
+    def visit(node, parent, layer_id=None, ancestor_matrix=svg.IDENTITY):
         nonlocal vertex_count
-        if layer_id not in pivots and not _needs_binding(node):
+        target_id = pivot_nodes.get(node)
+        if target_id is None and layer_id in pivots:
+            target_id = layer_id
+        if target_id is None and not _needs_binding(node) and not contains_target(node):
             return
         group = isinstance(node, svg.Group)
         if group and node.opacity != 1:
@@ -165,7 +193,7 @@ def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=No
             bone = None
         if group:
             for child in node.children:
-                visit(child, parent)
+                visit(child, parent, ancestor_matrix=svg._multiply(ancestor_matrix, node.matrix))
         elif node.subpaths:
             if len(paths) >= LIMITS['paths'] or len(node.subpaths) > LIMITS['subpaths']:
                 _fail('Too many paths or subpaths for a vector rig.')
@@ -175,8 +203,9 @@ def bind_svg(data, *, rig_id='puppet', source_path=None, decomposition_pivots=No
                 _fail('Too many vertices for a vector rig.')
             paths.append(_path(node, f'path-{len(paths) + 1}', parent))
         if bone is not None:
-            if layer_id in pivots:
-                pivot = _local_pivot(svg._multiply(viewport, node.matrix), pivots[layer_id], size)
+            if target_id is not None:
+                transform = svg._multiply(viewport, svg._multiply(ancestor_matrix, node.matrix))
+                pivot = _local_pivot(transform, pivots[target_id], size)
                 bone.update(pivot=pivot, pivot_source='decomposition')
             elif node.transform_origin is not None:
                 bone.update(pivot=list(node.transform_origin), pivot_source='svg-attribute')
