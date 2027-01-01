@@ -1,7 +1,11 @@
 import math
+from pathlib import Path
 import unittest
 
-from rig_procedural_gait import sample_gait
+from rig_procedural_gait import sample_gait, bake_gait_clip
+from rig_animation import evaluate_animation, validate_animation
+from rig_models import load_rig
+from rig_skeleton import evaluate_fk, neutral_pose
 
 
 class ProceduralGaitTests(unittest.TestCase):
@@ -127,6 +131,149 @@ class ProceduralGaitTests(unittest.TestCase):
                         dict(times=[0, math.nan]), dict(swing_height=-1)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.sample(**changes)
+
+
+class BakedProceduralGaitTests(unittest.TestCase):
+    """Exercise gait output through native clip validation and playback."""
+
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1]
+        self.rig = load_rig(root / 'examples/rig-3d/quadruped')
+
+    def test_trot_bakes_explicit_chains_and_keeps_playback_contacts(self):
+        # Start each target at its actual neutral foot position. A short root
+        # travel makes the contact solver do real work while remaining within
+        # the leg reach. The terrain tilts gently under the feet.
+        feet = evaluate_fk(self.rig.skeleton, neutral_pose(self.rig.skeleton))
+        mapping = {
+            'FL': ('leg.front.left', feet['paw.front.left']),
+            'FR': ('leg.front.right', feet['paw.front.right']),
+            'HL': ('leg.rear.left', feet['paw.rear.left']),
+            'HR': ('leg.rear.right', feet['paw.rear.right']),
+        }
+        offsets = {leg: (float(point[0, 3]), float(point[2, 3]))
+                   for leg, (_, point) in mapping.items()}
+        root_path = lambda t: (0.04 * t, 0., 0.)
+        ground = lambda x, z: 0.1 + 0.002 * x - 0.001 * z
+        times = [i / 40 for i in range(17)]
+        gait = sample_gait(path=lambda t: root_path(t)[::2], legs=offsets,
+                           pattern='trot', times=times, stride_duration=.4,
+                           duty_factor=.6, swing_height=.025,
+                           ground_height=ground)
+
+        clip = bake_gait_clip(self.rig, gait,
+                              {leg: chain for leg, (chain, _) in mapping.items()},
+                              identifier='test-trot', root_path=root_path, fps=40)
+        validate_animation(self.rig, clip)
+        self.assertTrue(clip['contacts'])
+        self.assertEqual({contact['kind'] for contact in clip['contacts']}, {'foot'})
+        for contact in clip['contacts']:
+            self.assertIn(contact['chain'], {chain for chain, _ in mapping.values()})
+            self.assertEqual(len(contact['target']), 3)
+
+        # Evaluate just inside each half-open contact, including starts and
+        # releases. Native playback must solve the bound chain and keep the
+        # actual effector on its declared world target within 2 mm.
+        sample_times = sorted({t for c in clip['contacts']
+                               for t in (c['start'],
+                                         math.nextafter(c['start'], c['end']),
+                                         math.nextafter(c['end'], c['start']))})
+        for time in sample_times:
+            played = evaluate_animation(self.rig, clip, time)
+            world = evaluate_fk(self.rig.skeleton, played['pose'])
+            for contact in played['contacts']:
+                chain = next(c for c in self.rig.manifest['controllers']['ik']
+                             if c['id'] == contact['chain'])
+                effector = chain['bones'][-1]
+                target = next(c['target'] for c in clip['contacts']
+                              if c['chain'] == contact['chain']
+                              and c['start'] <= time < c['end'])
+                error = math.dist(world[effector][:3, 3], target)
+                self.assertLessEqual(error, .002)
+                x, y, z = world[effector][:3, 3]
+                self.assertGreaterEqual(y + 1e-9, ground(x, z))
+
+    def test_baker_reports_missing_chain_with_leg_label(self):
+        # The explicit mapping is the contract: templates may carry additional
+        # controllers, and the baker must not infer or require extra legs.
+        gait = self.sample_gait_for_mapping()
+        mapping = {'FL': 'leg.front.left', 'FR': 'leg.front.right',
+                   'HL': 'leg.rear.left', 'HR': 'missing-chain'}
+        with self.assertRaisesRegex(ValueError, r'HR.*missing-chain|missing-chain.*HR'):
+            bake_gait_clip(self.rig, gait, mapping, identifier='bad-binding',
+                           root_path=lambda t: (0., 0., 0.))
+
+    def test_baker_reports_unreachable_plant_with_leg_and_time(self):
+        bindings = {'FL': 'leg.front.left', 'FR': 'leg.front.right',
+                    'HL': 'leg.rear.left', 'HR': 'leg.rear.right'}
+        targets = {leg: [100., 100., 100.] for leg in bindings}
+        gait = {'samples': [{'time': 0., 'targets': targets,
+                             'stance': {leg: True for leg in bindings}},
+                            {'time': .1, 'targets': targets,
+                             'stance': {leg: True for leg in bindings}}],
+                'contacts': []}
+        with self.assertRaisesRegex(ValueError, r'unreachable plant for leg FL at time 0s'):
+            bake_gait_clip(self.rig, gait, bindings, identifier='unreachable',
+                           root_path=lambda t: (0., 0., 0.))
+
+    def test_walk_and_trot_clips_play_on_flat_and_sloped_ground(self):
+        feet = evaluate_fk(self.rig.skeleton, neutral_pose(self.rig.skeleton))
+        mapping = {'FL': ('leg.front.left', 'paw.front.left'),
+                   'FR': ('leg.front.right', 'paw.front.right'),
+                   'HL': ('leg.rear.left', 'paw.rear.left'),
+                   'HR': ('leg.rear.right', 'paw.rear.right')}
+        offsets = {leg: (feet[bone][0, 3], feet[bone][2, 3])
+                   for leg, (_, bone) in mapping.items()}
+        bindings = {leg: chain for leg, (chain, _) in mapping.items()}
+        root_path = lambda t: (0.01 * t, 0., 0.)
+        for pattern, ground in (('walk', lambda x, z: 0.1),
+                                ('trot', lambda x, z: 0.1 + 0.001*x - 0.001*z)):
+            gait = sample_gait(path=lambda t: root_path(t)[::2], legs=offsets,
+                               pattern=pattern, times=[i/20 for i in range(9)],
+                               stride_duration=.4, duty_factor=.6, swing_height=.02,
+                               ground_height=ground)
+            clip = bake_gait_clip(self.rig, gait, bindings,
+                                  identifier='test-'+pattern, root_path=root_path, fps=20)
+            validate_animation(self.rig, clip)
+            for contact in clip['contacts']:
+                time = (contact['start'] + contact['end']) / 2
+                played = evaluate_animation(self.rig, clip, time)
+                world = evaluate_fk(self.rig.skeleton, played['pose'])
+                chain = next(c for c in self.rig.manifest['controllers']['ik']
+                             if c['id'] == contact['chain'])
+                position = world[chain['bones'][-1]][:3, 3]
+                self.assertLessEqual(math.dist(position, contact['target']), .002)
+                self.assertGreaterEqual(position[1] + 1e-9,
+                                        ground(float(position[0]), float(position[2])))
+
+    def test_winged_creature_tripod_uses_only_explicit_six_leg_bindings(self):
+        root = Path(__file__).resolve().parents[1]
+        rig = load_rig(root / 'examples/rig-3d/winged-creature')
+        feet = evaluate_fk(rig.skeleton, neutral_pose(rig.skeleton))
+        mapping = {'FL': ('leg.front.left', 'paw.front.left'),
+                   'FR': ('leg.front.right', 'paw.front.right'),
+                   'HL': ('leg.rear.left', 'paw.rear.left'),
+                   'HR': ('leg.rear.right', 'paw.rear.right'),
+                   'ML': ('leg.middle.left', 'paw.middle.left'),
+                   'MR': ('leg.middle.right', 'paw.middle.right')}
+        offsets = {leg: (feet[bone][0, 3], feet[bone][2, 3])
+                   for leg, (_, bone) in mapping.items()}
+        gait = sample_gait(path=lambda t: (0.005*t, 0.), legs=offsets,
+                           pattern='tripod', times=[0., .1, .2, .3, .4],
+                           stride_duration=.4, duty_factor=.5, swing_height=.015,
+                           ground_height=lambda x, z: 0.1)
+        clip = bake_gait_clip(rig, gait,
+                              {leg: chain for leg, (chain, _) in mapping.items()},
+                              identifier='test-winged-tripod',
+                              root_path=lambda t: (0.005*t, 0., 0.), fps=20)
+        self.assertEqual(validate_animation(rig, clip)['contacts'], len(clip['contacts']))
+
+    def sample_gait_for_mapping(self):
+        return sample_gait(path=lambda t: (0., 0.),
+                           legs={'FL': (-.2, .5), 'FR': (.2, .5),
+                                 'HL': (-.2, -.2), 'HR': (.2, -.2)},
+                           pattern='trot', times=[0., .1, .2],
+                           stride_duration=.4, duty_factor=.5, swing_height=.02)
 
 
 if __name__ == '__main__':

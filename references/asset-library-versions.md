@@ -128,14 +128,18 @@ file references in the native object and inventoried JSON documents. Native
 rig and cast fixtures must retain fixture provenance. A clip also requires
 fixture provenance if any full-frame image declares `fixture: true` or
 `kind: fixture`. The adapter checks
-`path` with `sha256` and `receipt_path` with `receipt_sha256` against exact
-inventory names. It does not follow unpaired paths or inspect embedded
-binary dependencies. Native JSON is limited to 32 MiB.
-`apply` repeats those checks before registering the original
+`path` with `sha256`, `receipt_path` with `receipt_sha256`, and native rig
+export `roundtrip_path` with `roundtrip_sha256` against exact inventory names.
+Each reference is a path and digest pair: incomplete pairs fail, and a digest
+cannot stand in for a path or match some other inventory entry by its bytes.
+Optional verification pairs may be omitted when the native report does not
+include those fields. Preview checks referenced bytes, and `apply` repeats the
+inventory checks before registering the original
 bytes and preserving native IDs. Unsupported kinds, missing or changed files
 and stale plans fail. The owning cast and native validator remain responsible
 for complete clip semantics. Migration verifies stored payloads and grants no
-production approval.
+production approval. Retained native export evidence does not establish that a
+render or round-trip is visually correct.
 
 ## Earlier validation
 
