@@ -1,7 +1,7 @@
-"""Bounded NumPy XPBD stretch and sewing constraints for pre-drape meshes.
+"""Bounded NumPy XPBD stretch, bending and sewing constraints for pre-drape meshes.
 
-This module deliberately leaves bending, contact and topological welding to
-separate stages. Coordinates and all lengths are in meters.
+This module deliberately leaves contact and topological welding to separate
+stages. Coordinates and all lengths are in meters.
 """
 from __future__ import annotations
 
@@ -31,10 +31,99 @@ def _index(value, count, name):
     return int(value)
 
 
+def _dihedral_angle_and_gradients(p0, p1, p2, p3):
+    """Return signed dihedral angle and vertex gradients for hinge (p0, p1, p2, p3).
+
+    Returns ``None`` if the hinge edge or either incident triangle is degenerate.
+    """
+    edge = p1 - p0
+    edge_sq = float(np.dot(edge, edge))
+    if edge_sq <= 1e-24:
+        return None
+    edge_len = math.sqrt(edge_sq)
+    n1 = np.cross(edge, p2 - p0)
+    n2 = np.cross(p3 - p0, edge)
+    n1_sq = float(np.dot(n1, n1))
+    n2_sq = float(np.dot(n2, n2))
+    if n1_sq <= 1e-24 or n2_sq <= 1e-24:
+        return None
+    n1_hat = n1 / math.sqrt(n1_sq)
+    n2_hat = n2 / math.sqrt(n2_sq)
+    edge_hat = edge / edge_len
+    phi = math.atan2(
+        float(np.dot(np.cross(n1_hat, n2_hat), edge_hat)),
+        float(np.dot(n1_hat, n2_hat)),
+    )
+    g2 = -(edge_len / n1_sq) * n1
+    g3 = -(edge_len / n2_sq) * n2
+    t1 = float(np.dot(p2 - p0, edge)) / edge_sq
+    t2 = float(np.dot(p3 - p0, edge)) / edge_sq
+    g0 = (t1 - 1.0) * g2 + (t2 - 1.0) * g3
+    g1 = -t1 * g2 - t2 * g3
+    return phi, (g0, g1, g2, g3)
+
+
+def _build_bending_hinges(panels, coordinates, bend_stiffness):
+    """Build deterministic interior-edge dihedral bending hinges within each panel."""
+    hinges = []
+    if bend_stiffness <= 0.0:
+        return hinges
+    for panel_id in sorted(panels.keys()):
+        panel = panels[panel_id]
+        edge_map = {}
+        for triangle in panel['triangles']:
+            ids = tuple(int(i) for i in triangle)
+            pattern_points = coordinates[list(ids)]
+            u, v = pattern_points[1] - pattern_points[0], pattern_points[2] - pattern_points[0]
+            pattern_area = abs(float(u[0] * v[1] - u[1] * v[0])) * 0.5
+            for i, j, k in ((ids[0], ids[1], ids[2]), (ids[1], ids[2], ids[0]), (ids[2], ids[0], ids[1])):
+                if i < j:
+                    edge = (i, j)
+                    forward = True
+                else:
+                    edge = (j, i)
+                    forward = False
+                edge_map.setdefault(edge, []).append((forward, k, pattern_area))
+        for a, b in sorted(edge_map.keys()):
+            adjacent = edge_map[(a, b)]
+            if len(adjacent) == 1:
+                continue
+            if len(adjacent) > 2:
+                raise ValueError(f'nonmanifold bending hinge in panel {panel_id!r} on edge {(a, b)}')
+            (fwd0, opp0, area0), (fwd1, opp1, area1) = adjacent
+            if opp0 == opp1:
+                raise ValueError(f'degenerate bending hinge in panel {panel_id!r} on edge {(a, b)}')
+            if fwd0 == fwd1:
+                raise ValueError(f'nonmanifold or inconsistently wound bending hinge in panel {panel_id!r} on edge {(a, b)}')
+            if fwd0:
+                c, d = opp0, opp1
+            else:
+                c, d = opp1, opp0
+            p0 = np.array((coordinates[a, 0], coordinates[a, 1], 0.0), dtype=np.float64)
+            p1 = np.array((coordinates[b, 0], coordinates[b, 1], 0.0), dtype=np.float64)
+            p2 = np.array((coordinates[c, 0], coordinates[c, 1], 0.0), dtype=np.float64)
+            p3 = np.array((coordinates[d, 0], coordinates[d, 1], 0.0), dtype=np.float64)
+            edge_len = float(np.linalg.norm(p1 - p0))
+            if edge_len <= 1e-15 or area0 <= 1e-15 or area1 <= 1e-15:
+                raise ValueError(f'degenerate bending hinge in panel {panel_id!r} on edge {(a, b)}')
+            rest_state = _dihedral_angle_and_gradients(p0, p1, p2, p3)
+            if rest_state is None:
+                raise ValueError(f'degenerate bending hinge in panel {panel_id!r} on edge {(a, b)}')
+            rest_angle = rest_state[0]
+            compliance = (area0 + area1) / (bend_stiffness * edge_len * edge_len)
+            hinges.append({
+                'panel': panel_id,
+                'vertices': (a, b, c, d),
+                'rest_angle': rest_angle,
+                'compliance': compliance,
+            })
+    return hinges
+
+
 def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0),
                 dt=1 / 60, substeps=4, iterations=12, seam_ramp_interval=0.5,
                 masses=None, grain_angles_deg=None):
-    """Advance a mesh through bounded XPBD edge stretch and seam constraints.
+    """Advance a mesh through bounded XPBD stretch, bending and seam constraints.
 
     ``grain_angles_deg`` optionally maps panel ids to their warp direction in
     the panel's pattern coordinates. Otherwise each panel must carry the
@@ -66,6 +155,7 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
         raise ValueError('invalid gravity')
     warp = _finite_scalar(material.get('warp_stretch_compliance_m_per_n'), 'warp compliance', nonnegative=True)
     weft = _finite_scalar(material.get('weft_stretch_compliance_m_per_n'), 'weft compliance', nonnegative=True)
+    bend_stiffness = _finite_scalar(material.get('bend_stiffness_n_m', 0.0), 'bend stiffness', nonnegative=True)
     density = _finite_scalar(material.get('areal_density_g_per_m2', 1000.0), 'areal density', positive=True) * 0.001
 
     # Every triangle contributes one third of its panel area to each vertex.
@@ -133,6 +223,7 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
     structural = []
     for (a, b), (value, occurrences) in sorted(edge_panels.items()):
         structural.append({'vertices': (a, b), 'compliance': value / occurrences})
+    bending_hinges = _build_bending_hinges(panels, coordinates, bend_stiffness)
     rests = []
     for pair in stitch_pairs:
         if not isinstance(pair, (list, tuple)) or len(pair) != 3:
@@ -152,6 +243,7 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
         free = inverse_mass > 0
         x[free] += velocity[free] * h + h * h * gravity
         stretch_lambda = np.zeros(len(structural), dtype=np.float64)
+        bend_lambda = np.zeros(len(bending_hinges), dtype=np.float64)
         seam_lambda = np.zeros(len(rests), dtype=np.float64)
         elapsed = (substep + 1) * h
         fraction = 1.0 if ramp == 0 else min(1.0, elapsed / ramp)
@@ -173,6 +265,30 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
                 correction = change * (delta / length)
                 x[a] -= inverse_mass[a] * correction
                 x[b] += inverse_mass[b] * correction
+            for k, hinge in enumerate(bending_hinges):
+                a, b, c, d = hinge['vertices']
+                state = _dihedral_angle_and_gradients(x[a], x[b], x[c], x[d])
+                if state is None:
+                    continue
+                phi, grads = state
+                diff = phi - hinge['rest_angle']
+                constraint = math.atan2(math.sin(diff), math.cos(diff))
+                alpha = hinge['compliance'] / (h * h)
+                w_sum = (
+                    inverse_mass[a] * float(np.dot(grads[0], grads[0]))
+                    + inverse_mass[b] * float(np.dot(grads[1], grads[1]))
+                    + inverse_mass[c] * float(np.dot(grads[2], grads[2]))
+                    + inverse_mass[d] * float(np.dot(grads[3], grads[3]))
+                )
+                denominator = w_sum + alpha
+                if denominator <= 1e-18:
+                    continue
+                change = (-constraint - alpha * bend_lambda[k]) / denominator
+                bend_lambda[k] += change
+                x[a] += inverse_mass[a] * change * grads[0]
+                x[b] += inverse_mass[b] * change * grads[1]
+                x[c] += inverse_mass[c] * change * grads[2]
+                x[d] += inverse_mass[d] * change * grads[3]
             for k, (a, b, rest) in enumerate(rests):
                 delta = x[b] - x[a]
                 length = float(np.linalg.norm(delta))
@@ -204,4 +320,5 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
     if not np.isfinite(x).all():
         raise ValueError('solver produced non-finite positions')
     return {'positions': x.tolist(), 'max_seam_gap': max(seam_gaps, default=0.0),
-            'max_strain': max(strains, default=0.0), 'structural_edges': structural}
+            'max_strain': max(strains, default=0.0), 'structural_edges': structural,
+            'bending_hinges': bending_hinges}
