@@ -1,4 +1,4 @@
-"""Offline point-to-point registration and boundary tests."""
+"""Offline point-to-point and point-to-plane registration tests."""
 import importlib.util
 from pathlib import Path
 import sys
@@ -81,6 +81,107 @@ class PointCloudICPTests(unittest.TestCase):
                                                       np.array([[1., 0, 0], [-1., 0, 0]]))
         np.testing.assert_array_equal(indices, [0])
         np.testing.assert_array_equal(distances, [1])
+
+    @staticmethod
+    def curved_surface(seed=731, count=320):
+        """Asymmetric curved graph and its analytic, consistently oriented normals."""
+        rng = np.random.default_rng(seed)
+        xy = rng.uniform([-0.9, -0.6], [0.8, 0.7], size=(count, 2))
+        x, y = xy.T
+        z = 5 * (0.21 * x * x + 0.13 * x * y + 0.08 * y * y + 0.04 * x)
+        dz_dx = 5 * (0.42 * x + 0.13 * y + 0.04)
+        dz_dy = 5 * (0.13 * x + 0.16 * y)
+        normals = np.column_stack((-dz_dx, -dz_dy, np.ones(count)))
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        return np.column_stack((x, y, z)), normals
+
+    @staticmethod
+    def apply_pose(points, rotation, translation):
+        return points @ rotation.T + translation
+
+    def assert_proper_pose(self, transform):
+        rotation = transform[:3, :3]
+        np.testing.assert_allclose(rotation.T @ rotation, np.eye(3), rtol=0, atol=1e-10)
+        self.assertAlmostEqual(np.linalg.det(rotation), 1.0, places=10)
+
+    def test_point_to_plane_curved_surface_recovers_clean_motion(self):
+        source, source_normals = self.curved_surface()
+        angle = np.deg2rad(8.0)
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0.0],
+                             [np.sin(angle), np.cos(angle), 0.0],
+                             [0.0, 0.0, 1.0]])
+        translation = np.array([0.018, -0.014, 0.012])
+        target = self.apply_pose(source, rotation, translation)
+        target_normals = source_normals @ rotation.T
+
+        result = pointcloud_icp.register(source, target, point_to_plane=True,
+                                         target_normals=target_normals)
+        error = self.apply_pose(source, result.transform[:3, :3],
+                                result.transform[:3, 3]) - target
+        actual_rmse = np.sqrt(np.mean(np.sum(error * error, axis=1)))
+        self.assertLess(actual_rmse, 1e-4)
+        self.assertTrue(result.converged)
+        self.assert_proper_pose(result.transform)
+
+        repeated = pointcloud_icp.register(source, target, point_to_plane=True,
+                                           target_normals=target_normals)
+        np.testing.assert_array_equal(result.transform, repeated.transform)
+        self.assertEqual(result.rmse_history, repeated.rmse_history)
+
+    def test_point_to_plane_noisy_surface_with_ten_percent_clutter(self):
+        clean_source, source_normals = self.curved_surface(seed=931, count=300)
+        angle = np.deg2rad(6.0)
+        rotation = np.array([[np.cos(angle), 0.0, np.sin(angle)],
+                             [0.0, 1.0, 0.0],
+                             [-np.sin(angle), 0.0, np.cos(angle)]])
+        translation = np.array([0.012, -0.009, 0.015])
+        rng = np.random.default_rng(77)
+        target = self.apply_pose(clean_source, rotation, translation)
+        target += rng.normal(0.0, 0.0002, target.shape)
+        target_normals = source_normals @ rotation.T
+        contaminated = clean_source.copy()
+        contaminated[:30] = rng.uniform([-1.5, -1.5, 1.0], [1.5, 1.5, 2.0], (30, 3))
+
+        result = pointcloud_icp.register(contaminated, target, point_to_plane=True,
+                                         target_normals=target_normals,
+                                         trim_quantile=0.9)
+        recovered = self.apply_pose(clean_source[30:], result.transform[:3, :3],
+                                    result.transform[:3, 3])
+        actual_rmse = np.sqrt(np.mean(np.sum((recovered - target[30:]) ** 2, axis=1)))
+        self.assertLess(actual_rmse, 2e-3)
+        self.assertTrue(result.converged)
+        self.assertEqual(result.inlier_ratio, 0.9)
+        self.assert_proper_pose(result.transform)
+
+        repeated = pointcloud_icp.register(contaminated, target, point_to_plane=True,
+                                           target_normals=target_normals,
+                                           trim_quantile=0.9)
+        np.testing.assert_array_equal(result.transform, repeated.transform)
+        self.assertEqual(result.rmse_history, repeated.rmse_history)
+
+    def test_point_to_plane_rejects_invalid_normals_and_respects_iteration_limit(self):
+        source, normals = self.curved_surface(seed=413, count=80)
+        target = source + [0.01, -0.005, 0.008]
+        for bad_normals in (np.zeros_like(normals), normals[:-1],
+                            np.full_like(normals, np.nan),
+                            np.column_stack((normals[:, :2], np.full(len(normals), np.inf)))):
+            with self.subTest(shape=bad_normals.shape), self.assertRaises(ValueError):
+                pointcloud_icp.register(source, target, point_to_plane=True,
+                                        target_normals=bad_normals)
+        limited = pointcloud_icp.register(source, target, point_to_plane=True,
+                                          target_normals=normals, max_iterations=1)
+        self.assertFalse(limited.converged)
+        self.assertEqual(len(limited.rmse_history), 1)
+        self.assert_proper_pose(limited.transform)
+
+    def test_point_to_plane_single_plane_is_underconstrained(self):
+        xy = np.array([(x, y) for x in (-0.7, -0.2, 0.3, 0.8)
+                       for y in (-0.6, -0.1, 0.4, 0.9)])
+        plane = np.column_stack((xy, np.zeros(len(xy))))
+        normals = np.tile([0.0, 0.0, 1.0], (len(plane), 1))
+        with self.assertRaisesRegex(ValueError, "underconstrained"):
+            pointcloud_icp.register(plane, plane + [0.03, -0.02, 0.0],
+                                    point_to_plane=True, target_normals=normals)
 
     def test_complex_controls_are_rejected(self):
         triangle = np.eye(3)
