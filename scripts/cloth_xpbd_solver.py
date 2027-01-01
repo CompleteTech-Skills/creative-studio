@@ -1,7 +1,6 @@
-"""Bounded NumPy XPBD stretch, bending and sewing constraints for pre-drape meshes.
+"""Bounded NumPy XPBD cloth constraints and swept capsule contact.
 
-This module deliberately leaves contact and topological welding to separate
-stages. Coordinates and all lengths are in meters.
+Coordinates and all lengths are in meters. Topological welding is separate.
 """
 from __future__ import annotations
 
@@ -56,24 +55,101 @@ def _validated_capsules(capsules, substeps):
     return result
 
 
-def _closest_axis(point, start, end):
-    axis = end - start
+def _axis_offset(relative, axis):
+    """Return the offset from the closest axis point and its segment fraction."""
     denom = float(np.dot(axis, axis))
-    t = 0.0 if denom <= 1e-24 else min(1.0, max(0.0, float(np.dot(point - start, axis) / denom)))
-    return start + t * axis
+    along = 0.0 if denom == 0.0 else min(1.0, max(0.0, float(np.dot(relative, axis) / denom)))
+    return relative - along * axis, along
 
 
-def _closest_segments(p0, p1, q0, q1):
-    """Closest pair on two finite segments (particle sweep and capsule axis)."""
-    u, v, w = p1 - p0, q1 - q0, p0 - q0
-    a, b, c = float(np.dot(u, u)), float(np.dot(u, v)), float(np.dot(v, v))
-    d, e = float(np.dot(u, w)), float(np.dot(v, w))
-    den = a * c - b * b
-    s = 0.0 if a <= 1e-24 else min(1.0, max(0.0, (b * e - c * d) / den if den > 1e-24 else -d / a))
-    t = 0.0 if c <= 1e-24 else min(1.0, max(0.0, (b * s + e) / c))
-    if a > 1e-24:
-        s = min(1.0, max(0.0, (b * t - d) / a))
-    return p0 + s * u, q0 + t * v
+def _contact_normal(delta, distance, axis):
+    if distance > 1e-15:
+        return delta / distance
+    if not axis.any():  # Sphere with the particle at its center.
+        return np.array((1.0, 0.0, 0.0))
+    # Crossing with the least aligned coordinate avoids a nearly zero vector.
+    basis = np.zeros(3)
+    basis[np.argmin(np.abs(axis))] = 1.0
+    normal = np.cross(axis, basis)
+    return normal / math.hypot(*normal)
+
+
+def _rotate_normal(normal, hit_axis, final_axis):
+    """Turn the contact plane with the capsule, without twisting about its axis."""
+    if not hit_axis.any() or not final_axis.any():
+        return normal
+    start = hit_axis / math.hypot(*hit_axis)
+    end = final_axis / math.hypot(*final_axis)
+    turn = np.cross(start, end)
+    sine = math.hypot(*turn)
+    if sine == 0.0:
+        return normal
+    # Rodrigues' rotation about the common perpendicular.
+    turn /= sine
+    cosine = float(start @ end)
+    return (cosine * normal + sine * np.cross(turn, normal)
+            + (1.0 - cosine) * float(turn @ normal) * turn)
+
+
+def _sweep_candidates(relative, motion, axis, axis_change, radius):
+    """Candidate times inside either cap or the cylinder during a sweep."""
+    yield 1.0
+    for offset, travel in ((relative, motion), (relative - axis, motion - axis_change)):
+        speed_sq = float(travel @ travel)
+        if speed_sq > 0.0:
+            yield -float(offset @ travel) / speed_sq
+
+    if not axis_change.any():
+        # Translation only. Minimize distance perpendicular to the axis.
+        length_sq = float(axis @ axis)
+        if length_sq > 0.0:
+            lateral = motion - axis * (float(motion @ axis) / length_sq)
+            speed_sq = float(lateral @ lateral)
+            if speed_sq > 0.0:
+                yield -float(relative @ lateral) / speed_sq
+        return
+
+    # With independently sampled ends, the side is penetrated where
+    # |relative(t) × axis(t)|² - radius² |axis(t)|² < 0 and the closest
+    # point lies between the ends. Any such interval that misses both caps
+    # and both boundary poses contains a minimum of this quartic.
+    c0 = np.cross(relative, axis)
+    c1 = np.cross(relative, axis_change) + np.cross(motion, axis)
+    c2 = np.cross(motion, axis_change)
+    derivative = (2 * (c2 @ c2), 3 * (c1 @ c2),
+                  (c1 @ c1) + 2 * (c0 @ c2) - radius * radius * (axis_change @ axis_change),
+                  (c0 @ c1) - radius * radius * (axis @ axis_change))
+    for root in np.roots(derivative):
+        if root.imag == 0.0:
+            yield float(root.real)
+
+
+def _sweep_contact(relative, motion, axis, axis_change, radius):
+    """Find first entry with particle motion measured from the moving start."""
+    delta, along = _axis_offset(relative, axis)
+    distance = float(np.linalg.norm(delta))
+    if distance < radius:
+        return 0.0, along, _contact_normal(delta, distance, axis)
+
+    def inside(t):
+        offset, _ = _axis_offset(relative + t * motion, axis + t * axis_change)
+        return float(offset @ offset) < radius * radius
+
+    for high in sorted(_sweep_candidates(relative, motion, axis, axis_change, radius)):
+        if not 0.0 < high <= 1.0 or not inside(high):
+            continue
+        # The earliest interior sample brackets the first surface crossing.
+        low = 0.0
+        for _ in range(48):
+            middle = (low + high) * 0.5
+            if inside(middle):
+                high = middle
+            else:
+                low = middle
+        hit_axis = axis + low * axis_change
+        delta, along = _axis_offset(relative + low * motion, hit_axis)
+        return low, along, _contact_normal(delta, float(np.linalg.norm(delta)), hit_axis)
+    return None
 
 
 def _dihedral_angle_and_gradients(p0, p1, p2, p3):
@@ -177,11 +253,12 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
     material's areal density (defaulting to 1 kg/m² when omitted).
     ``capsules`` is a bounded sequence of mappings with ``start``, ``end`` and
     positive ``radius`` in the garment's metric frame. Endpoints may be static
-    3-vectors or sampled arrays with one 3-vector per substep boundary. Swept
-    particle contact and final-pose projection use those samples. ``friction``
-    is a nonnegative Coulomb coefficient applied to tangential velocity relative
-    to capsule motion; unsatisfiable pinned contacts are returned by vertex and
-    capsule index.
+    3-vectors or sampled arrays with one 3-vector per substep boundary. The
+    sweep interpolates each endpoint linearly between samples. Contact planes
+    follow the axis through the remainder of a substep, then each iteration
+    projects penetrations at the final pose. ``friction`` is a nonnegative
+    Coulomb coefficient applied to tangential velocity relative to the support
+    at each contact. Pinned intersections are reported by vertex and capsule.
     """
     if not isinstance(mesh, dict) or not isinstance(material, dict):
         raise ValueError('mesh and material must be mappings')
@@ -301,48 +378,45 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
         previous = x.copy()
         free = inverse_mass > 0
         x[free] += velocity[free] * h + h * h * gravity
-        # Continuous point sweep against the capsule axis over this substep.
-        # Relative translation keeps the start axis fixed. Radius expansion
-        # covers the endpoint motion that differs from the average translation.
-        for starts, ends, radius in capsule_tracks:
+        # Keep the normal correction and support motion for each actual
+        # contact, including impacts that need no final-pose projection.
+        contacts = {}
+        for capsule_index, (starts, ends, radius) in enumerate(capsule_tracks):
             a0, b0 = starts[substep], ends[substep]
             a1, b1 = starts[substep + 1], ends[substep + 1]
-            shift = ((a1 - a0) + (b1 - b0)) * 0.5
-            sweep_radius = radius + max(float(np.linalg.norm(a1 - a0 - shift)),
-                                        float(np.linalg.norm(b1 - b0 - shift)))
-            for i in range(len(x)):
-                if inverse_mass[i] == 0:
+            axis = b0 - a0
+            final_axis = b1 - a1
+            shift = a1 - a0
+            axis_change = (b1 - b0) - shift
+            # Restrict the continuous solve to overlapping swept bounds.
+            lower = np.minimum.reduce((a0, b0, a1, b1)) - radius
+            upper = np.maximum.reduce((a0, b0, a1, b1)) + radius
+            overlap = (np.maximum(previous, x) >= lower) & (np.minimum(previous, x) <= upper)
+            for i in np.flatnonzero(overlap.all(axis=1)).tolist():
+                travel = x[i] - previous[i]
+                hit = _sweep_contact(previous[i] - a0, travel - shift, axis, axis_change, radius)
+                if hit is None:
                     continue
-                # Existing penetration is resolved by the final-pose projection;
-                # treating it as a new crossing would push by a full radius twice.
-                if np.linalg.norm(previous[i] - _closest_axis(previous[i], a0, b0)) < radius:
+                if not free[i]:
+                    unsatisfiable.add((i, capsule_index))
                     continue
-                relative_end = x[i] - shift
-                hit, axis_point = _closest_segments(previous[i], relative_end, a0, b0)
-                delta = hit - axis_point
-                distance = float(np.linalg.norm(delta))
-                if distance < sweep_radius:
-                    # Stop at the first contact point so a clear final endpoint
-                    # on the far side cannot hide a crossing through the capsule.
-                    relative_motion = relative_end - previous[i]
-                    motion_sq = float(np.dot(relative_motion, relative_motion))
-                    minimum_fraction = (0.0 if motion_sq <= 1e-24 else
-                                        min(1.0, max(0.0, float(np.dot(hit - previous[i], relative_motion) / motion_sq))))
-                    # The closest pair gives the minimum-distance fraction, not
-                    # the first surface crossing. Distance to a segment is
-                    # convex along the path, so bisect the descending interval.
-                    low, high = 0.0, minimum_fraction
-                    for _ in range(48):
-                        middle = (low + high) * 0.5
-                        point = previous[i] + relative_motion * middle
-                        axis_point = _closest_axis(point, a0, b0)
-                        if float(np.linalg.norm(point - axis_point)) <= sweep_radius:
-                            high = middle
-                        else:
-                            low = middle
-                    contact_fraction = high
-                    x[i] = previous[i] + relative_motion * contact_fraction + shift * contact_fraction
-        normal_contact_budget = np.zeros(len(x), dtype=np.float64)
+                t, along, normal = hit
+                # Follow the first contact plane to the final pose. Removing
+                # only inward relative travel leaves the particle free to slide.
+                if axis_change.any():
+                    normal = _rotate_normal(normal, axis + t * axis_change, final_axis)
+                support_point = a1 + along * final_axis
+                correction = radius - float((x[i] - support_point) @ normal)
+                if correction <= 0.0:
+                    continue
+                if t > 0.0 and along in (0.0, 1.0):
+                    # Stop a new cap impact at the first point on the curved
+                    # surface before applying the normal push.
+                    x[i] -= (1.0 - t) * (travel - float(travel @ normal) * normal)
+                x[i] += correction * normal
+                if friction:
+                    support = shift + along * axis_change
+                    contacts[capsule_index, i] = (normal, support, correction)
         stretch_lambda = np.zeros(len(structural), dtype=np.float64)
         bend_lambda = np.zeros(len(bending_hinges), dtype=np.float64)
         seam_lambda = np.zeros(len(rests), dtype=np.float64)
@@ -409,43 +483,35 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
             # Final-pose contact projection participates in every XPBD iteration.
             for capsule_index, (starts, ends, radius) in enumerate(capsule_tracks):
                 ca, cb = starts[substep + 1], ends[substep + 1]
+                axis = cb - ca
                 for i in range(len(x)):
-                    closest = _closest_axis(x[i], ca, cb)
-                    delta = x[i] - closest
+                    delta, along = _axis_offset(x[i] - ca, axis)
                     distance = float(np.linalg.norm(delta))
                     if distance >= radius:
                         continue
                     if inverse_mass[i] == 0:
                         unsatisfiable.add((i, capsule_index))
                         continue
-                    normal = delta / distance if distance > 1e-15 else np.array((1.0, 0.0, 0.0))
+                    normal = _contact_normal(delta, distance, axis)
                     depth = radius - distance
                     x[i] += normal * depth
-                    normal_contact_budget[i] = max(normal_contact_budget[i], depth / h)
+                    if friction:
+                        support = (1.0 - along) * (ca - starts[substep]) + along * (cb - ends[substep])
+                        key = (capsule_index, i)
+                        if key in contacts:
+                            depth += contacts[key][2]
+                        contacts[key] = (normal, support, depth)
         x[inverse_mass == 0] = original[inverse_mass == 0]
         velocity[free] = (x[free] - previous[free]) / h
         velocity[~free] = 0.0
-        if friction > 0.0:
-            for starts, ends, radius in capsule_tracks:
-                ca, cb = starts[substep + 1], ends[substep + 1]
-                collider_velocity = ((starts[substep + 1] - starts[substep]) +
-                                     (ends[substep + 1] - ends[substep])) / (2.0 * h)
-                for i in range(len(x)):
-                    if not free[i]:
-                        continue
-                    closest = _closest_axis(x[i], ca, cb)
-                    delta = x[i] - closest
-                    distance = float(np.linalg.norm(delta))
-                    if distance <= radius + 1e-8:
-                        normal = delta / distance if distance > 1e-15 else np.array((1.0, 0.0, 0.0))
-                        relative = velocity[i] - collider_velocity
-                        tangent = relative - normal * float(np.dot(relative, normal))
-                        tangent_length = float(np.linalg.norm(tangent))
-                        if tangent_length > 1e-15:
-                            # Coulomb bound: tangential velocity change is limited
-                            # by the normal velocity correction from this contact.
-                            limit = friction * normal_contact_budget[i]
-                            velocity[i] -= tangent * (min(tangent_length, limit) / tangent_length)
+        for (_, i), (normal, support, correction) in contacts.items():
+            relative = velocity[i] - support / h
+            tangent = relative - normal * float(np.dot(relative, normal))
+            tangent_length = float(np.linalg.norm(tangent))
+            if tangent_length > 1e-15:
+                # Coulomb bound for this vertex and this capsule only.
+                limit = friction * correction / h
+                velocity[i] -= tangent * (min(tangent_length, limit) / tangent_length)
 
     seam_gaps = [max(0.0, float(np.linalg.norm(x[b] - x[a])) - rest * (1.0 - (1.0 if ramp == 0 else min(1.0, total_time / ramp))))
                  for a, b, rest in rests]
