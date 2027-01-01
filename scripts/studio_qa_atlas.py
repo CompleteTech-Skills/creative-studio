@@ -126,7 +126,7 @@ def evaluate_atlas(atlas_path, rubric_path, profile_path=None):
     from profile_spec import load_profile
 
     profile = load_profile(profile_path)
-    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
     descriptor = os.open(atlas_path, flags)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):

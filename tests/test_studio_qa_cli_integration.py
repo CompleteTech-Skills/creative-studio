@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 from PIL import Image, ImageDraw
@@ -99,6 +100,28 @@ class AtlasCliIntegration(unittest.TestCase):
         self.assertEqual(report['status'], 'passed')
         self.assertEqual(report['evidence_scope'], 'fixture_gate')
         self.assertIn('visual', report.get('meaning', report.get('evidence_note', '')).lower())
+
+    def test_atlas_descriptor_uses_binary_mode(self):
+        with mock.patch.object(sys, 'path', [str(CLI.parent), *sys.path]):
+            from studio_qa_atlas import evaluate_atlas
+
+        atlas_path = self.directory / 'sheet.png'
+        Image.new('RGBA', (16, 8)).save(atlas_path)
+        rubric_path = self.write_json('rubric.json', rubric([
+            rule('alpha-zero', 'transparent_zero_rgb', {'max_pixels': 0})]))
+        real_open = os.open
+        native_binary = getattr(os, 'O_BINARY', 0)
+        # Stand in for the Windows flag on hosts where it is absent.
+        binary = native_binary or (1 << 30)
+
+        def checked_open(path, flags):
+            self.assertTrue(flags & binary, 'PNG input requires O_BINARY')
+            return real_open(path, (flags & ~binary) | native_binary)
+
+        with mock.patch.object(os, 'O_BINARY', binary, create=True), \
+                mock.patch.object(os, 'open', checked_open):
+            report = evaluate_atlas(atlas_path, rubric_path, profile())
+        self.assertEqual(report['status'], 'passed')
 
     def test_non_integral_thresholds_are_rejected_without_float_rounding(self):
         image = Image.new('RGBA', (16, 8))
