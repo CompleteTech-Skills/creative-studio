@@ -19,6 +19,7 @@ from fractions import Fraction
 from html import escape
 from itertools import islice
 import io
+import math
 import os
 import wave
 
@@ -32,6 +33,11 @@ MAX_PIXELS = 4_000_000
 WAVE_COLOR = (29, 78, 137)
 BEAT_COLOR = (206, 106, 26)
 SHOT_COLOR = (177, 39, 52)
+SPECTRUM_WINDOW = 1024
+SPECTRUM_BANDS = 48
+SPECTRUM_FLOOR_DB = -72.0
+MAX_SPECTROGRAM_CELLS = 300_000
+SPECTRUM_REFERENCE_POWER = ((SPECTRUM_WINDOW - 1) / 4) ** 2
 
 
 def _fraction(value):
@@ -114,11 +120,105 @@ def _markers(values, duration, shots=False):
     return result
 
 
-def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240):
-    """Return deterministic SVG and PNG bytes for a bounded PCM WAV file."""
+def _fft(values):
+    n = len(values)
+    real, imag = list(values), [0.0] * n
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            real[i], real[j] = real[j], real[i]
+    size = 2
+    while size <= n:
+        angle = -2 * math.pi / size
+        dr, di = math.cos(angle), math.sin(angle)
+        half = size // 2
+        for start in range(0, n, size):
+            wr, wi = 1.0, 0.0
+            for offset in range(half):
+                even, odd = start + offset, start + offset + half
+                tr, ti = wr * real[odd] - wi * imag[odd], wr * imag[odd] + wi * real[odd]
+                real[odd], imag[odd] = real[even] - tr, imag[even] - ti
+                real[even], imag[even] = real[even] + tr, imag[even] + ti
+                wr, wi = wr * dr - wi * di, wr * di + wi * dr
+        size *= 2
+    return real, imag
+
+
+def _spectrogram(raw, frames, channels, size, rate, width):
+    """1024-frame Hann STFT with independent spectra summed by power."""
+    window, bands = SPECTRUM_WINDOW, SPECTRUM_BANDS
+    if width * bands > MAX_SPECTROGRAM_CELLS:
+        raise ValueError('spectrogram output exceeds cell limit')
+    upper, lower = min(20_000.0, rate / 2.0), min(40.0, rate / 4.0)
+    edges = [lower * (upper / lower) ** (i / bands) for i in range(bands + 1)]
+    bin_groups = []
+    for band in range(bands):
+        lo = max(1, math.ceil(edges[band] * window / rate))
+        hi = min(window // 2, max(lo, math.floor(edges[band + 1] * window / rate)))
+        bin_groups.append(range(lo, hi + 1))
+    result = [[0.0] * bands for _ in range(width)]
+    received_window = [False] * width
+    hop, stride = window // 4, size * channels
+    scale = 1 << (size * 8 - 1)
+    hann = [0.5 - 0.5 * math.cos(2 * math.pi * i / (window - 1)) for i in range(window)]
+    for start in range(-window // 2, frames, hop):
+        channel_samples = [[0.0] * window for _ in range(channels)]
+        for i in range(window):
+            frame = start + i
+            if 0 <= frame < frames:
+                base = frame * stride
+                for channel in range(channels):
+                    offset = base + channel * size
+                    value = int.from_bytes(raw[offset:offset + size], 'little', signed=size != 1)
+                    if size == 1:
+                        value -= 128
+                    channel_samples[channel][i] = value / scale * hann[i]
+        spectra = [_fft(samples) for samples in channel_samples]
+        center = min(frames - 1, max(0, start + window // 2))
+        x = min(width - 1, round(center * width / frames))
+        received_window[x] = True
+        for band, bins in enumerate(bin_groups):
+            energy = max((sum(real[k] ** 2 + imag[k] ** 2 for real, imag in spectra)
+                          for k in bins), default=0.0)
+            result[x][band] = max(result[x][band], energy)
+    # A window is held until the next center, keeping every timeline pixel filled.
+    prev = [0.0] * bands
+    for x in range(width):
+        if received_window[x]:
+            prev = result[x]
+        else:
+            result[x] = prev.copy()
+    return result, edges
+
+
+def _heat_color(power):
+    # Reference is one full-scale peak sine per channel; summed channels can
+    # exceed 0 dBFS, so saturate at the bright end of the display scale.
+    db = SPECTRUM_FLOOR_DB if power <= 0 else max(SPECTRUM_FLOOR_DB, min(0.0,
+        10 * math.log10(power / SPECTRUM_REFERENCE_POWER)))
+    value = round(18 + 237 * (db - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB)
+    return (value, value, value)
+
+
+def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240, mode='waveform'):
+    """Render waveform by default or a log spectrogram (full-scale peak sine
+    reference, summed channels saturating at 0 dBFS,
+    -72 dBFS floor, 40 Hz to min(20 kHz, Nyquist), zero-padded 1024-frame
+    Hann windows with 75% overlap for short clips and boundaries. Spectrogram
+    mode requires height >= 178 so all 48 frequency bands have a row.
+    """
+    if mode not in ('waveform', 'spectrogram'):
+        raise ValueError('mode must be waveform or spectrogram')
     if (type(width) is not int or type(height) is not int or
             not 200 <= width <= 4096 or not 160 <= height <= 2048 or width * height > MAX_PIXELS):
         raise ValueError('canvas dimensions exceed limits')
+    if mode == 'spectrogram' and height < 178:
+        raise ValueError('spectrogram mode requires height of at least 178')
     fps = _fraction(fps)
     if fps <= 0 or fps > 1000:
         raise ValueError('fps must be positive and at most 1000')
@@ -209,24 +309,38 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
     def xpos(time):
         return left + round(time * (right - left) / duration)
 
-    # Assign each sample to its nearest pixel; min/max keeps even isolated peaks.
-    columns = {}
-    step = size * channels
-    scale = 1 << (size * 8 - 1)
-    for frame in range(frames):
-        x = left + round(Fraction(frame * (right - left), frames))
-        low, high = columns.get(x, (scale, -scale))
-        base = frame * step
-        for channel in range(channels):
-            offset = base + channel * size
-            value = int.from_bytes(raw[offset:offset + size], 'little', signed=size != 1)
-            if size == 1:
-                value -= 128
-            low, high = min(low, value), max(high, value)
-        columns[x] = (low, high)
-    for x, (low, high) in sorted(columns.items()):
-        line('wave', x, center - round(high * amplitude / scale),
-             center - round(low * amplitude / scale), WAVE_COLOR)
+    if mode == 'waveform':
+        columns = {}
+        step = size * channels
+        scale = 1 << (size * 8 - 1)
+        for frame in range(frames):
+            x = left + round(Fraction(frame * (right - left), frames))
+            low, high = columns.get(x, (scale, -scale))
+            base = frame * step
+            for channel in range(channels):
+                offset = base + channel * size
+                value = int.from_bytes(raw[offset:offset + size], 'little', signed=size != 1)
+                if size == 1:
+                    value -= 128
+                low, high = min(low, value), max(high, value)
+            columns[x] = (low, high)
+        for x, (low, high) in sorted(columns.items()):
+            line('wave', x, center - round(high * amplitude / scale),
+                 center - round(low * amplitude / scale), WAVE_COLOR)
+    else:
+        spectrum, edges = _spectrogram(raw, frames, channels, size, rate, right - left + 1)
+        rows = SPECTRUM_BANDS
+        top, bottom = 90, height - 40
+        row_height = max(1, (bottom - top) // rows)
+        for band in range(rows):
+            y = bottom - (band + 1) * row_height
+            frequency = math.sqrt(edges[band] * edges[band + 1])
+            for column, values in enumerate(spectrum):
+                x = left + column
+                color = _heat_color(values[band])
+                draw.rectangle((x, y, x, y + row_height - 1), fill=color)
+                elements.append(f'<rect class="spectrogram-cell" x="{x}" y="{y}" width="1" height="{row_height}" '
+                                f'data-frequency="{frequency:.6f}" fill="#%02x%02x%02x"/>' % color)
     for time, _ in beats:
         line('beat', xpos(time), 50, 65, BEAT_COLOR)
     for time, _ in shots:

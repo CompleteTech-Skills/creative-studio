@@ -16,3 +16,10 @@ class GateScopeTests(unittest.TestCase):
         }
         self.assertNotIn(filename, compatibility)
         self.assertIn(filename, test_rig_gate.GROUPS['interoperability'])
+
+    def test_interoperability_keeps_landmarks_and_rig_comparison(self):
+        group = test_rig_gate.GROUPS['interoperability']
+        for filename in ('test_rig_continuity_rig_comparison.py',
+                         'test_rig_continuity_landmark_distance_geometry.py'):
+            with self.subTest(filename=filename):
+                self.assertEqual(group.count(filename), 1)

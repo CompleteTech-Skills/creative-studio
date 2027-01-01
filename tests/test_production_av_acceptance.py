@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from production_contracts import load_project
 from production_fixture import build_fixture_project, refresh_project_hashes
 from production_render import render_scene
+from production_stems import export_stems
 from production_subtitles import export_subtitles
 
 
@@ -125,6 +127,57 @@ class ProductionAVAcceptanceTests(unittest.TestCase):
                         self.assertEqual(parse_captions(text, kind), expected)
                 outputs.append((pcm, captions))
         self.assertEqual(outputs[0], outputs[1])
+
+    def test_exported_stems_decode_aligned_to_two_shot_captions(self):
+        with tempfile.TemporaryDirectory(prefix='production-stems-') as tmp:
+            home = Path(tmp)
+            scene, fps, rate, _, _, captions = self.render_fixture(home)
+            num, den = fps['numerator'], fps['denominator']
+            def sample(frame):
+                return (2 * frame * rate * den + num) // (2 * num)
+
+            shots = scene['shots']
+            cut = shots[0]['duration_frames']
+            total = sum(shot['duration_frames'] for shot in shots)
+            line_ranges = [(shots[0]['audio'][0]['start_frame'],
+                            shots[0]['audio'][0]['start_frame'] + shots[0]['audio'][0]['duration_frames']),
+                           (cut + shots[1]['audio'][0]['start_frame'],
+                            cut + shots[1]['audio'][0]['start_frame'] + shots[1]['audio'][0]['duration_frames'])]
+            frames = sample(total)
+            dialogue = [[.30 if any(sample(a) <= i < sample(b) for a, b in line_ranges) else 0.0]
+                        for i in range(frames)]
+            # Continuous foley spans dialogue and silence so attack and release are observable.
+            effects = [[.20] for _ in range(frames)]
+            paths = export_stems(dialogue, effects, rate, home / 'stems',
+                                 attack_ms=20, release_ms=100, duck_db=12, threshold=.05)
+            self.assertEqual(set(paths), {'dialogue', 'sfx', 'master'})
+            decoded = {}
+            for name, path in paths.items():
+                with wave.open(str(path), 'rb') as stream:
+                    self.assertEqual((stream.getnchannels(), stream.getsampwidth(), stream.getframerate()),
+                                     (1, 2, rate))
+                    self.assertEqual(stream.getnframes(), frames)
+                    data = stream.readframes(frames)
+                decoded[name] = [value[0] / 32768 for value in struct.iter_unpack('<h', data)]
+
+            speech_start, speech_end = (sample(line_ranges[0][0]), sample(line_ranges[0][1]))
+            self.assertTrue(all(abs(value - .30) < 1 / 32768 for value in decoded['dialogue'][speech_start:speech_end]))
+            self.assertTrue(all(value == 0 for value in decoded['dialogue'][:speech_start]))
+            # Gain is applied after the attack ramp; silence after the cue recovers to unity.
+            steady_start = speech_start + rate // 5
+            before_power = sum(frame[0] * frame[0] for frame in effects[steady_start:speech_end])
+            after_power = sum(value * value for value in decoded['sfx'][steady_start:speech_end])
+            self.assertAlmostEqual(10 * math.log10(after_power / before_power), -12, delta=.5)
+            recovery_start = speech_end + rate // 2
+            self.assertGreater(decoded['sfx'][-1], .199)
+            self.assertGreater(decoded['sfx'][-1], decoded['sfx'][recovery_start])
+            self.assertLessEqual(max(abs(value) for value in decoded['master']), 1.0)
+            expected = [parse_captions(captions[kind], kind) for kind in ('srt', 'vtt')]
+            self.assertEqual(expected[0], expected[1])
+            for (start_ms, end_ms, _), (start, end) in zip(expected[0], line_ranges):
+                self.assertEqual(start_ms, start * 1000 * den // num)
+                self.assertEqual(end_ms, end * 1000 * den // num)
+                self.assertTrue(any(abs(value) > 0 for value in decoded['dialogue'][sample(start):sample(end)]))
 
 
 if __name__ == '__main__':

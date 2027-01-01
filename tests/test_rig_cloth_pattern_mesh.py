@@ -73,6 +73,8 @@ class MeshTests(unittest.TestCase):
         validate_contract(value)
         sampled = sample_boundaries(value)
         m = mesh_pattern(value)
+        self.assertEqual({name: item['grain_angle_deg'] for name, item in m['panels'].items()},
+                         {item['id']: item['grain_angle_deg'] for item in value['panels']})
         self.assertEqual(len(m['stitch_pairs']), len(sampled['stitches'][0]['pairs']))
         for ((pa, ia), (pb, ib), rest), (x, y, r) in zip(sampled['stitches'][0]['pairs'], m['stitch_pairs']):
             self.assertEqual((x, y, r), (m['panels'][pa]['offset'] + ia, m['panels'][pb]['offset'] + ib, rest))

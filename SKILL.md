@@ -19,6 +19,7 @@ For casts and scenes, use `scripts/production.py` and its separate schema. Read 
 - **Generate artwork:** read the installed `$imagegen` skill for every production model call; there is no alternate backend. Follow its attachment, transparency, display and save-path rules. Only an unreferenced base may be text-only. Attach every image claimed in a handoff, including references, identity and layout. Preserve constraints on retries and repair.
 - **Import artwork:** use `import-source` with explicit origin and ordered image, strip or frame source. It is not imagegen output; validate and visually review it. Follow [sources and identity](references/sources-and-identity.md) for the recipe, reference roles and identity schema.
 - **Import layered SVG:** use the [SVG guide](references/vector-svg.md) to inspect and render transparent PNGs.
+- **Build beveled SVG badges:** use [`bevel_shape`](references/vector-svg-bevel.md) for supported convex outlines.
 - **Decompose a character:** follow [character decomposition](references/character-decomposition.md). Add semantic annotations or correct the review desk; retain unassigned regions, uncertainty and status. Assisted reconstruction is opt-in; retain extracted pixels and never present inferred art as source evidence. Export separately from the fixed Codex pet package; use `decompose-prepare` to reuse components.
 - **Develop or test:** use labeled synthetic fixtures. Receipts test gates, not artwork acceptance; never relabel fixtures as user artwork or model output.
 - **Rig a genuine 3D model:** follow [the rig workflow](references/rig-workflow.md) and use `python scripts/hatch.py rig ...`. Preserve original GLB/glTF, OBJ or packed Blender bytes and canonical coordinates (right-handed, +Y up, +Z forward, meters, XYZW, seconds). Auto-fitting needs review; a 2D component or depth cue is not a mesh.
@@ -96,7 +97,7 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 - [3D rigging](references/3d-rigging.md); [native 3D frames into 2D runs](references/rig-2d-bridge.md).
 - [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md); [rig/bind comparison](references/continuity-rig-comparison.md).
 - [Production contracts](references/production-contracts.md); [operations](references/production-operations.md); [rendering and editor handoff](references/production-rendering.md); [pilot recipe and migration](references/production-pilot.md); [production traceability](references/production-traceability.md); [current validation](references/production-validation.md); [demonstration index](examples/production-pilot/README.md).
-- [Silent video export](references/silent-video.md).
+- [Silent video export](references/silent-video.md); [opt-in transparent PNG preparation](references/silent-video-composite.md) documents the compositing path.
 
 ## 3D document foundations
 
