@@ -6,6 +6,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RigCICoverageTests(unittest.TestCase):
+    def test_studio_pack_gate_runs_in_its_own_rig_job(self):
+        workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
+        studio_pack = workflow.split('  studio-pack:', 1)[1].split('  artifact-integrity:', 1)[0]
+        self.assertIn('python -m pip install -r requirements-rig-test.txt', studio_pack)
+        self.assertIn('python scripts/test_rig_gate.py studio-pack', studio_pack)
+
     def test_animation_gate_runs_both_independent_eyelid_tests(self):
         workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
         animation = workflow.split('  animation-ik:', 1)[1].split('  interchange:', 1)[0]

@@ -12,3 +12,8 @@ class OfflineBundleGateTests(unittest.TestCase):
         filename = 'test_rig_studio_offline_bundle.py'
         self.assertNotIn(filename, compatibility_files())
         self.assertIn(filename, GROUPS['operations-archive'])
+
+    def test_main_gate_suites_survive_merge(self):
+        self.assertIn('test_rig_continuity_landmark_distance_geometry.py', GROUPS['interoperability'])
+        self.assertIn('test_rig_studio_pack_measurements.py', GROUPS['studio-pack'])
+        self.assertIn('test_rig_offline_bundle_gate.py', GROUPS['operations-archive'])
