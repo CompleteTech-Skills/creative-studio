@@ -14,10 +14,49 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_merged_gate_preserves_bloom_editor_and_landmark_tests(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for name, expected in (
+            ('test_rig_cinematics3d_bloom_grain_workflow.py', 'schema-math'),
+            ('test_rig_editor3d_commands.py', 'schema-math'),
+            ('test_rig_continuity_landmark_distance_geometry.py', 'interoperability'),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual([group for group, files in groups.items()
+                                  for item in files if item == name], [expected])
+
     def test_bloom_grain_workflow_runs_only_in_schema_math(self):
         self.assert_rig_test_only_in_schema_math(
             'test_rig_cinematics3d_bloom_grain_workflow.py',
             'test_cinematics3d_bloom_grain_workflow.py')
+
+    def test_continuity_landmark_distance_runs_only_in_interoperability(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_continuity_landmark_distance_geometry.py'
+        old_name = 'test_continuity_landmark_distance_geometry.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertFalse((ROOT / 'tests' / old_name).exists())
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+            self.assertIn(name, regression_modules('all'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        matches = [gate for gate, files in groups.items() for file in files if file == name]
+        self.assertEqual(matches, ['interoperability'])
+
+        patterns = []
+        with patch.object(sys, 'path', list(sys.path)), \
+             patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
 
     def test_lens_forward_oracle_runs_only_in_schema_math(self):
         self.assert_rig_test_only_in_schema_math(
@@ -210,6 +249,20 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         self.assert_rig_test_only_in_schema_math(
             'test_rig_vfx_volumetrics_acceptance.py',
             'test_vfx_volumetrics_acceptance.py')
+
+    def test_editor3d_commands_run_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        filename = 'test_rig_editor3d_commands.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            self.assertIn(filename, regression_modules('all'))
+            self.assertNotIn(filename, regression_modules('2d'))
+            self.assertNotIn('test_editor3d_commands.py', regression_modules('2d'))
+            gates = [gate for gate, files in GROUPS.items() for name in files if name == filename]
+            self.assertEqual(gates, ['schema-math'])
 
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']

@@ -360,3 +360,194 @@ def read_smf(path):
     return dict(schema_version=1, kind=SEQUENCE, id='imported', version='1.0.0',
                 conventions=deepcopy(CONVENTIONS[SEQUENCE]), ppqn=ppqn, length_ticks=length,
                 tracks=result_tracks, beat_grid=None, **maps), notices
+
+
+def _sequence_for_output(sequence):
+    """Check the sequence schema and semantics without optional dependencies."""
+    import math
+    import re
+    from midi_contracts import schemas, _sequence, _files, _decimal
+
+    def matches(value, schema):
+        kind = schema.get('type')
+        types = {'object': lambda v: isinstance(v, dict), 'array': lambda v: isinstance(v, list),
+                 'string': lambda v: isinstance(v, str), 'integer': lambda v: type(v) is int,
+                 'number': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+                 and (isinstance(v, int) or math.isfinite(v)),
+                 'null': lambda v: v is None}
+        if kind and not types[kind](value):
+            return False
+        if 'const' in schema and value != schema['const'] or 'enum' in schema and value not in schema['enum']:
+            return False
+        if 'anyOf' in schema and not any(matches(value, sub) for sub in schema['anyOf']):
+            return False
+        if 'not' in schema and matches(value, schema['not']):
+            return False
+        if isinstance(value, dict):
+            props = schema.get('properties', {})
+            if any(key not in value for key in schema.get('required', [])):
+                return False
+            if schema.get('additionalProperties') is False and any(key not in props for key in value):
+                return False
+            if any(key in value and not matches(value[key], sub) for key, sub in props.items()):
+                return False
+        if isinstance(value, list):
+            if not schema.get('minItems', 0) <= len(value) <= schema.get('maxItems', len(value)):
+                return False
+            if 'items' in schema and not all(matches(item, schema['items']) for item in value):
+                return False
+        if isinstance(value, str):
+            if not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', len(value)):
+                return False
+            if 'pattern' in schema and not re.search(schema['pattern'], value):
+                return False
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if isinstance(value, float) and not math.isfinite(value):
+                return False
+            if ('minimum' in schema and _decimal(value) < _decimal(schema['minimum']) or
+                    'maximum' in schema and _decimal(value) > _decimal(schema['maximum'])):
+                return False
+        return True
+
+    if not matches(sequence, schemas()[SEQUENCE + '.schema.json']):
+        _fail('Invalid MIDI sequence.')
+    _sequence(sequence)
+    _files(sequence)
+
+
+def _vlq(value):
+    if not 0 <= value <= 0x0fffffff:
+        _fail('MIDI delta exceeds four bytes.')
+    data = [value & 127]
+    value >>= 7
+    while value:
+        data.append(128 | (value & 127))
+        value >>= 7
+    return bytes(reversed(data))
+
+
+def write_smf(sequence, fmt=1):
+    """Return deterministic SMF bytes for a sequence, in format 0 or 1.
+
+    Format 0 merges tracks and retains only the first track name. The caller
+    chooses where to save the returned bytes. Both formats reject overlapping
+    notes on the same channel and pitch. Format 1 also refuses same-channel
+    events whose required order would depend on how a player merges tracks.
+    """
+    from midi_contracts import key_sharps, tempo_microseconds
+    _sequence_for_output(sequence)
+    if type(fmt) is not int or fmt not in (0, 1):
+        _fail('Unsupported MIDI format.')
+    # Even in format 1, a note-off on a shared MIDI output has no track ID.
+    sounding = {}
+    notes = sorted((n for track in sequence['tracks'] for n in track['notes']),
+                   key=lambda n: n['tick'])
+    for note in notes:
+        key = note['channel'], note['pitch']
+        if sounding.get(key, 0) > note['tick']:
+            _fail('Cannot export overlapping notes on the same channel and pitch across tracks.')
+        sounding[key] = note['tick'] + note['duration_ticks']
+    maps = []
+    for item in sequence['tempo_events']:
+        micros = tempo_microseconds(item['bpm'])
+        maps.append((item['tick'], 0, b'\xff\x51\x03' + micros.to_bytes(3, 'big')))
+    for item in sequence['time_signatures']:
+        maps.append((item['tick'], 0, bytes((0xff, 0x58, 4, item['numerator'],
+                                              item['denominator'].bit_length() - 1, 24, 8))))
+    for item in sequence['keys']:
+        if item['scale'] not in ('major', 'minor'):
+            _fail('MIDI key signatures cannot represent this scale.')
+        maps.append((item['tick'], 0, bytes((0xff, 0x59, 2, key_sharps(item['tonic'], item['scale']) & 255,
+                                              int(item['scale'] == 'minor')))))
+    chunks = []
+    groups = [sequence['tracks']] if fmt == 0 else [[track] for track in sequence['tracks']]
+    if fmt == 1:
+        groups.insert(0, [])
+    channel_events = {}
+    count = 0
+    for index, group in enumerate(groups):
+        events = list(maps) if index == 0 else []
+        if group and group[0]['name'] is not None:
+            name = group[0]['name'].encode('utf-8')
+            if group[0]['name'] != group[0]['name'].strip():
+                _fail('Track name cannot round-trip through the MIDI reader.')
+            events.append((0, 0, b'\xff\x03' + _vlq(len(name)) + name))
+        for track in group:
+            for note in track['notes']:
+                ch, pitch = note['channel'], note['pitch']
+                events.append((note['tick'] + note['duration_ticks'], 1, bytes((0x80 | ch, pitch, 0))))
+                events.append((note['tick'], 4, bytes((0x90 | ch, pitch, note['velocity']))))
+            for control in track['controls']:
+                events.append((control['tick'], 2, bytes((0xb0 | control['channel'], control['controller'], control['value']))))
+            for program in track['programs']:
+                events.append((program['tick'], 3, bytes((0xc0 | program['channel'], program['program']))))
+        events.sort(key=lambda event: (event[0], event[1]))
+        count += len(events) + 1
+        if count > MAX_EVENTS:
+            _fail('MIDI event budget exceeded.')
+        data = bytearray()
+        previous = 0
+        for tick, priority, payload in events:
+            if fmt == 1 and priority:
+                # A player can interleave tracks arbitrarily at one tick. Only
+                # simultaneous starts or simultaneous ends need no tie-break.
+                key = tick, payload[0] & 0x0f
+                tracks, priorities = channel_events.setdefault(key, (set(), set()))
+                tracks.add(index)
+                priorities.add(priority)
+                if len(tracks) > 1 and priorities not in ({1}, {4}):
+                    _fail('Cannot preserve same-tick channel event order across tracks.')
+            data.extend(_vlq(tick - previous))
+            data.extend(payload)
+            previous = tick
+        data.extend(_vlq(sequence['length_ticks'] - previous) + b'\xff\x2f\x00')
+        chunks.append(b'MTrk' + len(data).to_bytes(4, 'big') + data)
+    result = (b'MThd\x00\x00\x00\x06' + fmt.to_bytes(2, 'big') + len(chunks).to_bytes(2, 'big')
+              + sequence['ppqn'].to_bytes(2, 'big') + b''.join(chunks))
+    if len(result) > MAX_BYTES:
+        _fail('MIDI output exceeds the byte limit.')
+    return result
+
+
+def quantize_starts(sequence, division, swing=0):
+    """Return a copy with starts moved to a swung grid; never create zero-length notes.
+
+    division is 4, 8, 16 or 32. Swing 0..1 delays odd grid lines by up to
+    half a step. Nearest-grid and fractional-tick ties round later. Collisions
+    of the same channel and pitch within a track are separated by one tick, trimming earlier
+    notes as needed; if there is no room, the operation is refused.
+    """
+    from fractions import Fraction
+    import math
+    _sequence_for_output(sequence)
+    if type(division) is not int or division not in (4, 8, 16, 32):
+        _fail('Unsupported grid division.')
+    if isinstance(swing, bool) or not isinstance(swing, (int, float)) or not math.isfinite(swing) or not 0 <= swing <= 1:
+        _fail('Swing must be between zero and one.')
+    step = Fraction(4 * sequence['ppqn'], division)
+    delay = step * Fraction(str(swing)) / 2
+    result = deepcopy(sequence)
+    # Each occurrence must be independent, even when the input shares objects.
+    result['tracks'] = [dict(track, notes=[deepcopy(note) for note in track['notes']])
+                        for track in result['tracks']]
+    length = result['length_ticks']
+    for track in result['tracks']:
+        last = {}
+        for note in track['notes']:
+            original = note['tick']
+            base = int(Fraction(original, 1) / step)
+            choices = [step * i + (delay if i % 2 else 0) for i in range(max(0, base - 1), base + 3)]
+            target = min(choices, key=lambda x: (abs(x - original), -x))
+            rounded = (2 * target.numerator + target.denominator) // (2 * target.denominator)
+            key = note['channel'], note['pitch']
+            prior = last.get(key)
+            start = max(rounded, prior['tick'] + 1 if prior else 0)
+            if start >= length:
+                _fail('Not enough room to quantize colliding notes.')
+            if prior and prior['tick'] + prior['duration_ticks'] > start:
+                prior['duration_ticks'] = start - prior['tick']
+            note['tick'] = start
+            note['duration_ticks'] = min(note['duration_ticks'], length - start)
+            last[key] = note
+        track['notes'].sort(key=lambda n: (n['tick'], n['channel'], n['pitch']))
+    return result
