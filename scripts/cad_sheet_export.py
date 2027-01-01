@@ -120,6 +120,12 @@ def validate_parts(doc):
         ident = part['id']
         if not isinstance(ident, str) or not ident:
             raise RigError('CAD_CAM_PARTS', 'Part id must be a nonempty string.', asset=f'{prefix}/id')
+        # SVG data-part-id must preserve the exact ID as XML 1.0 text.
+        if not all(c in '\t\n\r' or '\x20' <= c <= '\ud7ff' or
+                   '\ue000' <= c <= '\ufffd' or '\U00010000' <= c <= '\U0010ffff'
+                   for c in ident):
+            raise RigError('CAD_CAM_PARTS', 'Part id contains a character forbidden in XML 1.0.',
+                           asset=f'{prefix}/id')
         if ident in seen_ids:
             raise RigError('CAD_CAM_PARTS', f'Duplicate part id: {ident}.', asset=f'{prefix}/id')
         if len(_dxf_part_id_field(ident)) > 255:

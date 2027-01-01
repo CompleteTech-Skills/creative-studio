@@ -37,10 +37,14 @@ The spec is validated with `cad_cam_contracts.validate_spec` using the
 schema version `1`, `kind` `"sheet-nest-parts"`, and `units` `"mm"`:
 
 - `parts`: nonempty array of `1` to `256` part objects with no extra fields.
-  - `id`: unique nonempty string identifying the part. Its DXF XDATA field must
-    fit in 255 ASCII bytes, including `part_id=` or `part_id_json=` and any
-    JSON quotes and escapes. Printable ASCII IDs can contain up to 247 bytes;
-    other IDs are measured after ASCII JSON encoding.
+  - `id`: unique nonempty string containing only
+    [XML 1.0 characters](https://www.w3.org/TR/xml/#charsets) so the SVG can
+    preserve it exactly. Tab, line feed and carriage return are allowed.
+    Other characters below U+0020, lone surrogates, U+FFFE and U+FFFF cause
+    a `CAD_CAM_PARTS` error before nesting. The DXF XDATA field must fit in
+    255 ASCII bytes, including `part_id=` or `part_id_json=` and any JSON
+    quotes and escapes. Printable ASCII IDs can contain up to 247 bytes.
+    Other IDs are measured after ASCII JSON encoding.
   - `outer`: array of `3` to `256` finite `[x, y]` coordinate pairs in
     millimetres forming a simple, non-degenerate outer contour. A duplicate
     closing vertex is allowed and normalized.
@@ -109,7 +113,8 @@ digits):
   - One explicitly closed `LWPOLYLINE` (group `70 = 1`) per outer or inner cut
     ring on layer `OUTER` or `INNER`, with exact `.17g` vertex coordinates.
   - Extended entity data (`XDATA`, app `HATCH_CAM`) records `part_id=<id>` (or
-    `part_id_json=<ascii-json>` for non-ASCII or control-character IDs),
+    `part_id_json=<ascii-json>` for IDs containing non-ASCII characters,
+    tab, line feed, carriage return or DEL),
     `role=outer` or `role=hole`, and `hole_index=<idx>` for holes.
 - `report.json`:
   - Deterministic JSON report containing `schema_version`, `kind`

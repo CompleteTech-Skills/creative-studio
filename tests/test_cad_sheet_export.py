@@ -366,6 +366,41 @@ class CadSheetExportTests(unittest.TestCase):
                     self.assertFalse(out.exists())
                     self.assertFalse(json.loads(proc.stderr)['ok'])
 
+    def test_part_ids_must_be_xml_10_characters(self):
+        spec = {
+            'schema_version': 1, 'kind': 'sheet-nest-spec',
+            'width_mm': 50, 'height_mm': 50, 'kerf_mm': 0,
+            'edge_margin_mm': 1, 'rotations_deg': [0],
+        }
+        part = {'outer': rect(0, 0, 10, 10), 'holes': [rect(2, 2, 2, 2)]}
+        parts = {
+            'schema_version': 1, 'kind': 'sheet-nest-parts', 'units': 'mm',
+            'parts': [part],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for code in (0, 1, 8, 11, 12, 14, 31, 0xD800, 0xDFFF, 0xFFFE, 0xFFFF):
+                with self.subTest(code=code):
+                    part['id'] = 'plate' + chr(code)
+                    out = Path(tmp) / f'bad-{code}'
+                    proc = self._run_nest(parts, spec, out)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    error = json.loads(proc.stderr)['error']
+                    self.assertEqual(error['code'], 'CAD_CAM_PARTS')
+                    self.assertEqual(error['asset'], '/parts/0/id')
+                    self.assertFalse(out.exists())
+
+            ident = 'plate\t\n\r <&>"\ud7ff\ue000\ufffd\U00010000\U0010ffff'
+            part['id'] = ident
+            out = Path(tmp) / 'valid'
+            proc = self._run_nest(parts, spec, out)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            root, paths = parse_svg_paths(out / 'sheet-01.svg')
+            self.assertEqual(root.find('{*}g[@data-part-id]').get('data-part-id'), ident)
+            self.assertEqual([path['part_id'] for path in paths], [ident, ident])
+            polylines = parse_dxf_polylines(out / 'sheet-01.dxf')['polylines']
+            self.assertEqual([json.loads(xdata_meta(p)['part_id_json']) for p in polylines],
+                             [ident, ident])
+
     def test_dxf_part_id_field_length_limit(self):
         spec = {
             'schema_version': 1, 'kind': 'sheet-nest-spec',
