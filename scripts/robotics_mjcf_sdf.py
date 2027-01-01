@@ -151,3 +151,110 @@ def write_mjcf(root: Link) -> str:
     if undersized:
         raise ValueError(f"moving body {min(undersized)!r} lacks mass or inertia meeting mjMINVAL")
     return ET.tostring(document, encoding='unicode')
+
+
+def read_mjcf(source) -> Link:
+    """Read the bounded MJCF subset emitted by :func:`write_mjcf`."""
+    from defusedxml import ElementTree as SafeET
+
+    if isinstance(source, str):
+        try:
+            data = source.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            raise ValueError('invalid MJCF text') from exc
+    elif isinstance(source, bytes):
+        data = source
+    else:
+        raise ValueError('MJCF must be XML text or bytes')
+    if len(data) > 1024 * 1024:
+        raise ValueError('MJCF document too large')
+    try:
+        xml = SafeET.fromstring(data)
+    except Exception as exc:
+        raise ValueError('invalid or unsafe MJCF XML') from exc
+
+    def exact(node, tag, attrs, child_tags):
+        if node.tag != tag or set(node.attrib) != set(attrs) or [c.tag for c in node] != child_tags:
+            raise ValueError(f'unsupported MJCF {tag} feature')
+
+    exact(xml, 'mujoco', (), ['compiler', 'worldbody'])
+    compiler, world = list(xml)
+    exact(compiler, 'compiler', ('angle',), [])
+    if compiler.get('angle') != 'radian':
+        raise ValueError('unsupported MJCF angle unit')
+    if world.tag != 'worldbody' or world.attrib or len(world) != 1:
+        raise ValueError('MJCF must have one root body')
+
+    def numbers(value, size, label):
+        if value is None:
+            raise ValueError(f'missing {label}')
+        try:
+            result = tuple(float(n) for n in value.split())
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f'invalid {label}') from exc
+        if len(result) != size or any(not math.isfinite(n) or abs(n) > 1e12 for n in result):
+            raise ValueError(f'invalid {label}')
+        return result
+
+    links, joints = set(), set()
+    count = 0
+
+    def parse_body(body, depth):
+        nonlocal count
+        count += 1
+        if count > MAX_LINKS or depth > MAX_DEPTH:
+            raise ValueError('invalid or oversized link tree')
+        if body.tag != 'body' or set(body.attrib) != {'name', 'pos', 'quat'}:
+            raise ValueError('unsupported MJCF body feature')
+        name = _name(body.get('name'))
+        if name == 'world' or name in links:
+            raise ValueError('duplicate link name')
+        links.add(name)
+        children = list(body)
+        inertials = [n for n in children if n.tag == 'inertial']
+        joint_nodes = [n for n in children if n.tag == 'joint']
+        bodies = [n for n in children if n.tag == 'body']
+        if (len(inertials) != 1 or len(joint_nodes) > 1 or
+                len(children) != len(inertials) + len(joint_nodes) + len(bodies) or
+                [n.tag for n in children] != ['inertial'] + (['joint'] if joint_nodes else []) + ['body'] * len(bodies)):
+            raise ValueError('unsupported MJCF body feature')
+        inertial = inertials[0]
+        exact(inertial, 'inertial', ('pos', 'quat', 'mass', 'diaginertia'), [])
+        pos = numbers(body.get('pos'), 3, 'body position')
+        quat = numbers(body.get('quat'), 4, 'body quaternion')
+        qlength = math.hypot(*quat)
+        if qlength < 1e-10 or abs(qlength - 1) > 1e-6:
+            raise ValueError('invalid body quaternion')
+        qwxyz = np.array(quat) / qlength
+        rotation_matrix = _BASIS.T @ qmatrix((qwxyz[1], qwxyz[2], qwxyz[3], qwxyz[0])) @ _BASIS
+        rotation = matrix_quaternion(rotation_matrix)
+        translation = _BASIS.T @ np.array(pos)
+        center = _BASIS.T @ np.array(numbers(inertial.get('pos'), 3, 'inertial position'))
+        iquat = numbers(inertial.get('quat'), 4, 'inertial quaternion')
+        ilength = math.hypot(*iquat)
+        if ilength < 1e-10 or abs(abs(np.dot(np.array(iquat) / ilength, np.array(_quat(_BASIS).split(), dtype=float))) - 1) > 1e-7:
+            raise ValueError('unsupported inertial orientation')
+        mass = numbers(inertial.get('mass'), 1, 'mass')[0]
+        inertia = numbers(inertial.get('diaginertia'), 3, 'inertia')
+        joint = None
+        if joint_nodes:
+            node = joint_nodes[0]
+            exact(node, 'joint', ('name', 'type', 'pos', 'axis', 'limited', 'range'), [])
+            jname = _name(node.get('name'))
+            if jname in joints:
+                raise ValueError('duplicate joint name')
+            joints.add(jname)
+            kind = node.get('type')
+            if kind not in ('hinge', 'slide') or node.get('limited') != 'true':
+                raise ValueError('unsupported MJCF joint feature')
+            axis = _BASIS.T @ np.array(numbers(node.get('axis'), 3, 'joint axis'))
+            position = _BASIS.T @ np.array(numbers(node.get('pos'), 3, 'joint position'))
+            limits = numbers(node.get('range'), 2, 'joint range')
+            joint = Joint(jname, kind, tuple(axis), tuple(position), limits)
+        descendants = [parse_body(node, depth + 1) for node in bodies]
+        return Link(name, tuple(translation), tuple(rotation), mass, inertia, tuple(center), joint, descendants)
+
+    result = parse_body(list(world)[0], 1)
+    # Apply all structural, joint, inertia and moving-body checks from the writer.
+    write_mjcf(result)
+    return result

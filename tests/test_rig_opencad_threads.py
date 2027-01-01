@@ -8,11 +8,109 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from opencad_threads import external_thread
+from opencad_threads import external_thread, internal_thread
 from model3d_topology import topology_report
 
 
 class ThreadTests(unittest.TestCase):
+    def test_m12_mating_internal_sleeve_clearance_and_topology(self):
+        pitch, length, clearance = 1.75, 4.1, 0.15
+        for resolution in (24, 48):
+            with self.subTest(resolution=resolution):
+                male = external_thread(12, pitch, length, resolution=resolution)
+                female = internal_thread(12, pitch, length, clearance_mm=clearance,
+                                         wall_thickness_mm=2.0,
+                                         resolution=resolution)
+                for mesh in (male, female):
+                    report = topology_report(mesh)
+                    for key in ('boundary_edges', 'nonmanifold_edges',
+                                'inconsistent_edges', 'degenerate_faces',
+                                'isolated_vertices', 'duplicate_positions'):
+                        self.assertFalse(report[key], key)
+                    self.assertEqual(len(report['face_components']), 1)
+                    p, t = mesh.positions, mesh.triangles
+                    volume = np.einsum('ij,ij->i', p[t[:, 0]],
+                                       np.cross(p[t[:, 1]], p[t[:, 2]])).sum() / 6
+                    self.assertGreater(volume, 0)
+
+                def inner_samples(mesh):
+                    points = mesh.positions
+                    radii = np.hypot(points[:, 0], points[:, 2])
+                    result = {}
+                    # The 2 mm sleeve wall puts its outer skin well outside this bound.
+                    for point, radius in zip(points, radii):
+                        if 0.005 <= radius <= 0.0065:
+                            y = round(float(point[1]), 12)
+                            angle = round(math.atan2(-point[2], point[0]) %
+                                          (2 * math.pi), 12)
+                            result[(y, angle)] = float(radius)
+                    return result
+
+                male_radii = inner_samples(male)
+                female_radii = inner_samples(female)
+                # The 4.1 mm length ends partway through a turn. Exclude only
+                # the clipped terminal ring; sample several complete interior rings.
+                self.assertNotAlmostEqual(length / pitch,
+                                          round(length / pitch))
+                sections = {key[0] for key in male_radii
+                            if 0.00025 < key[0] < length / 1000 - 0.00025}
+                self.assertGreaterEqual(len(sections), 3)
+                selected = [(key, radius) for key, radius in male_radii.items()
+                            if key[0] in sections]
+                self.assertGreater(len(selected), resolution * 3)
+                for key, male_radius in selected:
+                    self.assertIn(key, female_radii)
+                    self.assertAlmostEqual(female_radii[key] - male_radius,
+                                           clearance / 1000, delta=1e-12)
+
+                def radial_at_angle(ring, angle):
+                    vertices = sorted((a, r) for (y, a), r in ring.items()
+                                      if y == section)
+                    self.assertEqual(len(vertices), resolution)
+                    unit = np.array((math.cos(angle), -math.sin(angle)))
+                    for index, (a0, r0) in enumerate(vertices):
+                        a1, r1 = vertices[(index + 1) % len(vertices)]
+                        if index == len(vertices) - 1:
+                            a1 += 2 * math.pi
+                        sample_angle = angle if angle >= a0 else angle + 2 * math.pi
+                        if not a0 <= sample_angle <= a1:
+                            continue
+                        p0 = np.array((r0 * math.cos(a0), -r0 * math.sin(a0)))
+                        p1 = np.array((r1 * math.cos(a1), -r1 * math.sin(a1)))
+                        delta = p1 - p0
+                        cross = delta[0] * unit[1] - delta[1] * unit[0]
+                        t = -(p0[0] * unit[1] - p0[1] * unit[0]) / cross
+                        point = p0 + t * delta
+                        return float(np.dot(point, unit))
+                    self.fail('intermediate angle was not bracketed by ring vertices')
+
+                # Measure the actual polygonal cross-section at every angular
+                # midpoint, along the same ray for the male and female surfaces.
+                for section in sorted(sections):
+                    for j in range(resolution):
+                        angle = 2 * math.pi * (j + 0.5) / resolution
+                        male_radius = radial_at_angle(male_radii, angle)
+                        female_radius = radial_at_angle(female_radii, angle)
+                        self.assertAlmostEqual(female_radius - male_radius,
+                                               clearance / 1000,
+                                               delta=2e-6)
+
+    def test_internal_sleeve_rejects_impossible_geometry_before_allocation(self):
+        for kwargs in (
+                {'clearance_mm': -0.01},
+                {'clearance_mm': float('nan')},
+                {'wall_thickness_mm': 0},
+                {'wall_thickness_mm': 1e-6},
+                {'wall_thickness_mm': True},
+                {'resolution': 7}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                internal_thread(12, 1.75, 4.1, **kwargs)
+        with patch('opencad_threads.np.empty', side_effect=AssertionError('allocated')):
+            with self.assertRaises(ValueError):
+                internal_thread(1, 1.75, 4.1, wall_thickness_mm=2)
+            with self.assertRaises(ValueError):
+                internal_thread(12, 1.75, 100, max_triangles=1000)
+
     def test_m12_partial_turn_and_topology(self):
         pitch, length, n = 1.75, 4.1, 32
         mesh = external_thread(12, pitch, length, resolution=n)
