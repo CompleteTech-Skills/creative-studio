@@ -387,9 +387,31 @@ class TextureTests(unittest.TestCase):
 
     def test_uv_transform_order_and_wrapping(self):
         result=t.transform_uv([[1,0]],scale=(2,1),rotation=np.pi/2,offset=(.2,.3),wrap='none')
-        np.testing.assert_allclose(result,[[.2,2.3]],atol=1e-10)
+        np.testing.assert_allclose(result,[[.2,-1.7]],atol=1e-10)
         np.testing.assert_allclose(t.transform_uv([[-.2,1.2]],wrap='mirror'),[[.2,.8]])
         with self.assertRaises(RigError):t.transform_uv([[float('nan'),0]])
+
+    def test_uv_rotation_examples_and_inverse(self):
+        corners=[[0,0],[1,0],[0,1],[1,1]]
+        result=t.transform_uv(corners,scale=(.5,.5),rotation=np.pi/2,offset=(0,1),wrap='none')
+        np.testing.assert_allclose(result,[[0,1],[0,.5],[.5,1],[.5,.5]],atol=1e-10)
+        result=t.transform_uv([[1,2]],scale=(2,3),rotation=-np.pi/2,offset=(.25,-.5),wrap='none')
+        np.testing.assert_allclose(result,[[-5.75,1.5]],atol=1e-10)
+        np.testing.assert_allclose(t.transform_uv([[1,2]],rotation=np.pi,wrap='none'),[[-1,-2]],atol=1e-10)
+        points=np.array([[.2,.7],[-2,3],[0,0]])
+        rotated=t.transform_uv(points,rotation=.73,wrap='none')
+        np.testing.assert_allclose(t.transform_uv(rotated,rotation=-.73,wrap='none'),points,atol=1e-10)
+
+    def test_uv_wrap_modes_after_transform(self):
+        points=[[.25,.5],[-.75,-1.5],[1.25,2.5]]
+        expected={'none':[[1.5,-.75],[-2.5,1.25],[5.5,-2.75]],
+                  'repeat':[[.5,.25],[.5,.25],[.5,.25]],
+                  'mirror':[[.5,.75],[.5,.75],[.5,.75]],
+                  'clamp':[[1,0],[0,1],[1,0]]}
+        for wrap, values in expected.items():
+            with self.subTest(wrap=wrap):
+                result=t.transform_uv(points,scale=(2,2),rotation=np.pi/2,offset=(.5,-.25),wrap=wrap)
+                np.testing.assert_allclose(result,values,atol=1e-10)
 
     def test_uv_overlap_and_mirrored_reports(self):
         uv=np.array([[0,0],[1,0],[0,1],[0,0],[0,1],[1,0]],float)

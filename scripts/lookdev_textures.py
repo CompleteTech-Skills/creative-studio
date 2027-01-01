@@ -568,7 +568,11 @@ def pack_channels(textures, *, channels=("r", "r", "r"), limits=Limits()):
 
 
 def transform_uv(uv, *, scale=(1,1), offset=(0,0), rotation=0.0, wrap="repeat"):
-    """glTF KHR_texture_transform order: scale, rotate around origin, translate."""
+    """Scale, rotate, offset, then wrap top-left-origin image UVs.
+
+    Positive rotation is counterclockwise with V pointing down. UVs are row
+    vectors, so the matrix below gives u' = c*u + s*v, v' = -s*u + c*v.
+    """
     np = _np()
     values, scale, offset = (_numbers(value, "TEXTURE_UV", name, np.float64, max_elements=limit, max_rows=rows) for value, name, limit, rows in
                              ((uv, "UVs", 2_000_000, 1_000_000), (scale, "UV scale", 2, 2), (offset, "UV offset", 2, 2)))
@@ -578,7 +582,7 @@ def transform_uv(uv, *, scale=(1,1), offset=(0,0), rotation=0.0, wrap="repeat"):
     rotation = _finite(rotation, -1e9, 1e9, "UV rotation")
     require(wrap in ("repeat", "clamp", "mirror", "none"), "TEXTURE_WRAP", "Unsupported wrap mode.")
     c,s=math.cos(rotation),math.sin(rotation)
-    result=(values*scale) @ np.array(((c,s),(-s,c))) + offset
+    result=(values*scale) @ np.array(((c,-s),(s,c))) + offset
     require(np.isfinite(result).all(), "TEXTURE_UV", "UV transform overflowed.")
     if wrap=="repeat":result=result-np.floor(result)
     elif wrap=="clamp":result=np.clip(result,0,1)
