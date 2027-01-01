@@ -142,6 +142,17 @@ class ArtworkBleedTests(unittest.TestCase):
                 sheet = compose_artwork(blank(bleed), art, pixels_per_m=1250)
                 self.assertEqual(sheet.getpixel((141, 25)), expected)
 
+    def test_fractional_slot_tie_uses_panel_id_order(self):
+        spec = blank(2.3)
+        art = {'right_top_flap': Image.new('RGBA', (1, 1), BLUE),
+               'right': Image.new('RGBA', (1, 1), RED)}
+        # At 1000 px/m the center (44.5, 11.5) is 0.8 px from both the
+        # wall at y=12.3 and the flap at x=45.3. Scaling down favors the flap.
+        for ppm, expected in ((999, BLUE), (1000, RED), (1001, RED)):
+            with self.subTest(ppm=ppm):
+                sheet = compose_artwork(spec, art, pixels_per_m=ppm)
+                self.assertEqual(sheet.getpixel((44, 11)), expected)
+
     def test_angled_cut_uses_perpendicular_distance(self):
         sheet = compose_artwork(blank(), {'glue_tab': Image.new('RGBA', (3, 3), RED)},
                                 pixels_per_m=1000, bleed_m=.002)
@@ -202,6 +213,17 @@ class ArtworkBleedTests(unittest.TestCase):
 
 
 class ArtworkValidationTests(unittest.TestCase):
+    def test_sheet_side_limit_applies_to_rounded_pixel_size(self):
+        spec = build_fefco_0201_spec(.300, .030, .030, .002)
+        width = spec['bleed_bounds_m']['width']
+        # Inspect the allocation request without rasterizing 28 million pixels.
+        with patch('PIL.Image.new') as allocate, patch('packaging_artwork._extend'):
+            with self.assertRaises(ValueError):
+                compose_artwork(spec, {}, pixels_per_m=16_384.001 / width)
+            allocate.assert_not_called()
+            compose_artwork(spec, {}, pixels_per_m=16_384 / width)
+            allocate.assert_any_call('RGBA', (16_384, 1713))
+
     def test_refuse_missing_references_and_invalid_orientation(self):
         spec = blank()
         art = {'front': letter_f()}

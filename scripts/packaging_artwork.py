@@ -18,8 +18,7 @@ else:
 
 MAX_SIDE = 16_384
 MAX_SHEET_PIXELS = 32_000_000
-# Sheet edges are rounded to billionths of a pixel. Include samples on
-# the outer limit even when a unit conversion rounds the radius down.
+# Match the precision of sheet coordinates for bleed limits and cut ties.
 _PIXEL_EPSILON = 1e-9
 _TURNS = {0: None, 90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
           270: Image.Transpose.ROTATE_90}
@@ -186,9 +185,10 @@ def _extend(sheet, occupied, panels, edges, radius):
                 x = i + .5
                 t = min(1, max(0, ((x - x0) * dx + (y - y0) * dy) / length2))
                 u, v = x0 + t * dx, y0 + t * dy
-                distance2 = (x - u) ** 2 + (y - v) ** 2
-                if distance2 <= radius * radius and distance2 < best[i]:
-                    best[i] = distance2
+                distance = math.hypot(x - u, y - v)
+                # Cuts arrive in panel ID order. Keep the first within rounding error.
+                if distance <= radius and distance + _PIXEL_EPSILON < best[i]:
+                    best[i] = distance
                     pixels[i, j] = pixels[panel.boundary_pixel(u, v)]
 
 
@@ -208,8 +208,8 @@ def compose_artwork(spec, artwork, *, pixels_per_m, rotations=None, side='outsid
         raise ValueError('pixels_per_m must be positive and bleed_m non-negative')
     bounds = spec['bounds_m']
     span = [(_number(bounds[key]) + 2 * bleed) * scale for key in ('width', 'height')]
-    if not all(0 < value <= MAX_SIDE for value in span):
-        raise ValueError('sheet dimensions exceed pixel limits')
+    if not all(0 < value < math.inf for value in span):
+        raise ValueError('sheet dimensions must be positive and finite')
     size = tuple(math.ceil(round(value, 9)) for value in span)
     _check_size(size, MAX_SHEET_PIXELS)
 
