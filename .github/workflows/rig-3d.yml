@@ -290,6 +290,24 @@ jobs:
           path: |
             /tmp/rig-demo-gate/acceptance*.json
             /tmp/rig-demo-gate/**/preview/*.png
+  studio-pack:
+    name: Studio pack measurements
+    runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-rig-test.txt
+      - run: python scripts/test_rig_gate.py studio-pack 2>&1 | tee rig-studio-pack.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: rig-studio-pack-test-log
+          path: rig-studio-pack.log
   artifact-integrity:
     name: Operations, local API and archive restoration
     runs-on: [self-hosted, linux, x64, cs-linux]
