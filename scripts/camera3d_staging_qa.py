@@ -37,7 +37,7 @@ def _obstacles(value):
 
 
 def scene_shot(evaluated, *, subject_id, obstacles, subject_world=None, actors=None,
-               dialogue_pair=None):
+               dialogue_pair=None, subject_radius_m=None, camera_projection=None):
     """Package one evaluated sample with explicitly resolved world positions.
 
     ``evaluated`` uses the Camera3D evaluated contract's ``time`` and
@@ -91,9 +91,26 @@ def scene_shot(evaluated, *, subject_id, obstacles, subject_world=None, actors=N
                 or any(item not in actor_positions for item in dialogue_pair)):
             raise ValueError('dialogue_pair must name two distinct supplied actor IDs in order')
         dialogue_pair = tuple(dialogue_pair)
-    return {'time': dict(time), 'camera_world': camera, 'subjects': subjects,
+    if subject_radius_m is not None:
+        subject_radius_m = _radius(subject_radius_m)
+    if camera_projection is not None and not isinstance(camera_projection, Mapping):
+        raise ValueError('camera_projection must be a mapping')
+    result = {'time': dict(time), 'camera_world': camera, 'subjects': subjects,
             'obstacles': obstacle_map, 'actors': actor_positions,
             'dialogue_pair': dialogue_pair}
+    if subject_radius_m is not None:
+        result['subject_radius_m'] = subject_radius_m
+    if camera_projection is not None:
+        result['camera_projection'] = dict(camera_projection)
+    result['camera_world_matrix'] = [[float(value) for value in row] for row in matrix]
+    return result
+
+
+def _radius(value):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0):
+        raise ValueError('subject_radius_m must be finite and nonnegative')
+    return float(value)
 
 
 def _segment_box_distance_sq(start, end, box):
@@ -145,9 +162,68 @@ def _blocked(camera, subject, obstacles, radius):
         distance_sq, t = _segment_box_distance_sq(camera, subject, bounds)
         # The subject itself is the terminal endpoint: boxes only touched at
         # exactly t=1 lie beyond the tested sight segment.
-        if t < 1.0 and distance_sq <= radius * radius:
+        # Roundoff can leave a mathematically zero gap around 1e-32 when a
+        # translated ray is parallel to a box face. Preserve exact-contact
+        # blocking at a sub-picometer squared tolerance.
+        if t < 1.0 and distance_sq <= radius * radius + 1e-24:
             hits.append(identifier)
     return sorted(hits)
+
+
+def _sight_samples(camera, subject, radius):
+    """Center and eight points around the apparent subject cross-section."""
+    if radius <= 0:
+        return [subject]
+    view = [subject[i] - camera[i] for i in range(3)]
+    length = math.sqrt(sum(value * value for value in view))
+    if length <= 1e-12:
+        return [subject]
+    view = [value / length for value in view]
+    reference = [0.0, 1.0, 0.0] if abs(view[1]) < 0.9 else [1.0, 0.0, 0.0]
+    right = [view[1]*reference[2]-view[2]*reference[1],
+             view[2]*reference[0]-view[0]*reference[2],
+             view[0]*reference[1]-view[1]*reference[0]]
+    norm = math.sqrt(sum(value*value for value in right))
+    right = [value / norm for value in right]
+    up = [right[1]*view[2]-right[2]*view[1],
+          right[2]*view[0]-right[0]*view[2],
+          right[0]*view[1]-right[1]*view[0]]
+    return [list(subject)] + [[subject[i] + radius * (math.cos(angle)*right[i] +
+            math.sin(angle)*up[i]) for i in range(3)] for angle in
+            (2*math.pi*n/8 for n in range(8))]
+
+
+def _blocked_samples(camera, subject, obstacles, radius, subject_radius):
+    hits = set()
+    for target in _sight_samples(camera, subject, subject_radius):
+        hits.update(_blocked(camera, target, obstacles, radius))
+    return sorted(hits)
+
+
+def _inside_projection(shot, camera, subject):
+    metadata = shot.get('camera_projection')
+    if not isinstance(metadata, Mapping):
+        return None
+    if 'projection_matrix' in metadata:
+        try:
+            from camera3d_math import frustum_contains
+            world = [list(row) for row in shot['camera_world_matrix']]
+            for i in range(3):
+                world[i][3] = camera[i]
+            return frustum_contains(subject, world, metadata['projection_matrix'])
+        except (KeyError, TypeError, ValueError, ImportError):
+            return None
+    focal, sensor = metadata.get('focal_length_mm'), metadata.get('sensor_width_mm')
+    if (isinstance(focal, (int, float)) and not isinstance(focal, bool) and focal > 0
+            and isinstance(sensor, (int, float)) and not isinstance(sensor, bool) and sensor > 0):
+        half_fov = math.atan(sensor / (2 * focal))
+        delta = [subject[i] - camera[i] for i in range(3)]
+        matrix = shot.get('camera_world_matrix')
+        forward = [-matrix[i][2] for i in range(3)] if matrix else [0.0, 0.0, -1.0]
+        depth = sum(delta[i] * forward[i] for i in range(3))
+        lateral = math.sqrt(max(0.0, sum(v*v for v in delta) - depth*depth))
+        return depth > 0 and math.atan2(lateral, depth) <= half_fov
+    return None
 
 
 def _nudge(camera, subject, obstacles, radius, distance, directions, accept=None):
@@ -181,7 +257,7 @@ def _axis_side(shot, pair):
     return (1 if signed > 0 else -1), None
 
 
-def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1):
+def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1, subject_radius_m=None):
     """Return occlusion and dialogue-axis diagnostics without mutating inputs."""
     if (isinstance(sight_radius_m, bool) or not isinstance(sight_radius_m, (int, float))
             or not math.isfinite(sight_radius_m) or sight_radius_m < 0):
@@ -189,6 +265,8 @@ def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1):
     if (isinstance(nudge_m, bool) or not isinstance(nudge_m, (int, float))
             or not math.isfinite(nudge_m) or nudge_m < 0):
         raise ValueError('nudge_m must be finite and nonnegative')
+    if subject_radius_m is not None:
+        subject_radius_m = _radius(subject_radius_m)
     if not isinstance(shots, (list, tuple)):
         raise ValueError('shots must be an ordered list of scene_shot records')
     findings = []
@@ -203,15 +281,36 @@ def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1):
     for shot in shots:
         if not isinstance(shot, Mapping):
             raise ValueError('each shot must be a scene_shot record')
-        blocked = _blocked(shot['camera_world'], shot['subjects'][next(iter(shot['subjects']))],
-                          shot['obstacles'], float(sight_radius_m))
+        subject = shot['subjects'][next(iter(shot['subjects']))]
+        subject_radius = shot.get('subject_radius_m', subject_radius_m)
+        subject_radius = 0.0 if subject_radius is None else _radius(subject_radius)
+        blocked = _blocked_samples(shot['camera_world'], subject, shot['obstacles'],
+                                   float(sight_radius_m), subject_radius)
         if blocked:
-            subject = shot['subjects'][next(iter(shot['subjects']))]
+            clear = lambda candidate: not _blocked_samples(candidate, subject, shot['obstacles'],
+                                                           float(sight_radius_m), subject_radius)
             offset = _nudge(shot['camera_world'], subject, shot['obstacles'], float(sight_radius_m),
-                            float(nudge_m), directions)
+                            float(nudge_m), directions, accept=clear)
             finding = {'code': 'CAM_OCCLUDED', 'frame': dict(shot['time']), 'objects': blocked}
             if offset is not None:
                 finding['nudge_m'] = offset
+                finding['nudge_status'] = 'clear'
+                candidate = [shot['camera_world'][i] + offset[i] for i in range(3)]
+                inside = _inside_projection(shot, candidate, subject)
+                if inside is False:
+                    findings.append({'code': 'CAM_SUBJECT_OFFSCREEN', 'frame': dict(shot['time']),
+                                     'objects': [next(iter(shot['subjects']))]})
+                    length = math.sqrt(sum((subject[i]-candidate[i])**2 for i in range(3)))
+                    if length:
+                        try:
+                            from camera3d_math import look_at
+                            finding['suggested_rotation'] = [float(value) for value in
+                                                             look_at(candidate, subject)]
+                        except (ValueError, ImportError):
+                            pass
+            else:
+                finding['nudge_status'] = 'residual_grazing'
+                finding['residual_grazing'] = True
             findings.append(finding)
 
     previous = None
@@ -234,15 +333,23 @@ def check_staging(shots, *, sight_radius_m=0.0, nudge_m=0.1):
             direction = (-(b[2] - a[2]) / axis_len * prior_side, 0.0,
                          (b[0] - a[0]) / axis_len * prior_side)
             subject = shot['subjects'][next(iter(shot['subjects']))]
+            subject_radius = shot.get('subject_radius_m', subject_radius_m)
+            subject_radius = 0.0 if subject_radius is None else _radius(subject_radius)
             offset = _nudge(shot['camera_world'], subject, shot['obstacles'], float(sight_radius_m),
                             float(nudge_m), (direction,
                                              (-direction[0], 0.0, -direction[2])),
                             accept=lambda candidate: _axis_side(
-                                {**shot, 'camera_world': candidate}, pair)[0] == prior_side)
+                                {**shot, 'camera_world': candidate}, pair)[0] == prior_side and
+                                not _blocked_samples(candidate, subject, shot['obstacles'],
+                                                     float(sight_radius_m), subject_radius))
             finding = {'code': 'CAM_AXIS_CROSS', 'frame': dict(shot['time']),
                        'objects': list(pair)}
             if offset is not None:
                 finding['nudge_m'] = offset
+                finding['nudge_status'] = 'clear'
+            else:
+                finding['nudge_status'] = 'residual_grazing'
+                finding['residual_grazing'] = True
             findings.append(finding)
         previous = (pair, side, shot)
     return findings

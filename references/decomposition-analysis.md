@@ -11,8 +11,14 @@ image, or treats a detector rectangle as a source-faithful segmentation.
   bounded subprocess without network calls. This is useful for photographic
   human faces. It produces coarse `face/region` and `face/eye-region` proposals;
   it does not find full heads, limbs, clothing, animals, robots or general cartoon
-  anatomy. Even supported inputs can yield false positives or no detections.
-  The backend records the installed OpenCV version and both cascade SHA-256s.
+  anatomy. An explicitly requested `face/mouth-region` taxonomy additionally
+  enables OpenCV's installed smile cascade. It searches only within detected
+  face rectangles and can return at most one coarse mouth proposal for each
+  face. This is an optional smile-cascade result, not a mouth inferred from face
+  proportions; supported images can still yield false positives or no mouth
+  detections. The default face/eye request does not load or bind the smile
+  cascade. The backend records the installed OpenCV version and exact SHA-256s
+  for only the cascades required by that request.
 - `external`: an explicit request and strict response ingestion interface. No
   endpoint, remote model or API key is invented or called. A separate authorized
   analyzer can supply inline polygon/run proposals, its actual identity and
@@ -30,8 +36,8 @@ OpenCV's [cascade tutorial](https://docs.opencv.org/4.13.0/db/d28/tutorial_casca
 describes the same trained face/eye detector and its rectangle output. The
 cascade XML files retain their Intel Open Source Computer Vision license headers (redistribution permitted with notices) in the installed OpenCV
 package. No model or optional dependency is downloaded at runtime. Model
-identity changes require a new request. Each attempt captures both installed XML
-files once through regular-file descriptors, with an 8 MiB limit per file. The
+identity changes require a new request. Each attempt captures the installed XML
+files required by its taxonomy once through regular-file descriptors, with an 8 MiB limit per file. The
 recorded model hashes are computed from those exact immutable bytes. The worker
 uses [OpenCV memory-mode FileStorage](https://docs.opencv.org/4.x/da/d56/classcv_1_1FileStorage.html)
 and [CascadeClassifier.read](https://docs.opencv.org/4.x/d1/de5/classcv_1_1CascadeClassifier.html)
@@ -42,6 +48,18 @@ recorded identity. Missing memory-loading APIs are explicitly unavailable;
 malformed XML fails the attempt before any proposals are published. Local detection has no calibrated
 probabilities: its conservative `0.5` annotation confidence is explicitly marked
 unknown in each part's notes and must not be interpreted as measured accuracy.
+
+For detection only, the local worker decodes the verified source bytes as RGBA
+and composites them over neutral gray (RGB 128, 128, 128) before grayscale
+conversion. Opaque pixels retain their RGB values. Fractional alpha blends
+edge colors with gray, and fully transparent pixels contribute no color.
+
+The worker checks rectangles from front to back in extraction order. It omits
+any rectangle with no nonzero source alpha left after higher layers take their
+pixels. If a face drops out, surviving eyes and mouths have no parent. If
+nothing remains, the job reports `unsupported`. The original bytes still
+identify the source, and extraction uses the original RGBA pixels and the
+existing foreground selection. External proposals bypass this detector step.
 
 ## Import, analyze, inspect
 
@@ -56,9 +74,24 @@ python scripts/hatch.py decompose-analyze --run-dir output/person \
 
 The second command returns a job SHA-256. Without `--analysis-backend`, the
 legacy `decompose-analyze` command still returns the passive manual handoff.
-`--enable-analysis` is mandatory when creating an automated job. Local detection
-only accepts the two declared categories; unsupported taxonomies and prompts
-fail. This controller does not solve complex-background isolation.
+`--enable-analysis` is mandatory when creating an automated job. The default
+local taxonomy requests face and eye regions. To opt in to the smile cascade,
+add the category explicitly:
+
+```bash
+python scripts/hatch.py decompose-analyze --run-dir output/person \
+  --analysis-backend opencv-haar --enable-analysis \
+  --analysis-taxonomy face/mouth-region
+```
+
+The mouth category can be requested alone or alongside the face and eye
+categories. Unsupported taxonomies and prompts fail. The request identity binds
+the exact smile XML bytes when mouth detection is requested, and execution and
+replay use that captured identity. Mouth rectangles are translated from each
+face crop back to original image pixels. The result is a coarse proposal with
+uncertain confidence; inspect and correct it manually in the review workflow
+before relying on it. This controller does not solve complex-background
+isolation or perform pixel segmentation.
 
 ```bash
 python scripts/hatch.py decompose-analysis-status --run-dir output/person --job JOB_SHA
@@ -191,7 +224,7 @@ with an explicit unsupported result. Run them separately from an ordinary 2D
 installation:
 
 ```bash
-python -m unittest discover -s tests -p 'test_decomposition_analysis.py' -v
+python -m unittest discover -s tests -p 'test_decomposition_analysis*.py' -v
 HATCH_ANALYSIS_BACKEND_TEST=1 python -m unittest discover -s tests/optional \
   -p 'test_decomposition_analysis_backend.py' -v
 ```
