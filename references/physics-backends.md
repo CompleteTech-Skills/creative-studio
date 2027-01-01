@@ -335,7 +335,7 @@ labels the interpolation and extrapolation is rejected. See the timing guide.
 Discrete Bullet steps can carry a small body across a thin slab, or return a
 bounce with more energy than the drop had, without reporting an error. After the
 bake, the Blender worker reads its own samples and fails the run with
-`PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
+`PHYSICS_NUMERICAL_INSTABILITY` in these three cases. The error report includes
 the last valid frame and the complete list of involved `body_ids`. The adapter
 publishes no samples or cache from a refused bake.
 
@@ -377,6 +377,15 @@ error of the positions and half extents as contact.
   body), since a support can hold the other body while it rises. Pair depths contribute
   once as contact groups merge; their pushes can accumulate up a stack, so the
   allowance includes each distinct pair without granting unrelated bodies energy.
+- **Zero-restitution rebound:** in a world with nonzero gravity, exactly two dynamic bodies,
+  and no forces, joints or kinematic bodies, both dynamic colliders have zero restitution.
+  The heavier body descends across the lighter body's contact plane, allowing 0.03 m
+  around that plane, with overlapping footprints and no competing contact with another
+  body. After that crossing, the worker
+  finds the lowest value among the next three samples separately for the heavy body's
+  height along the gravity-opposing direction and its height relative to the lighter body.
+  Each height must rise by more than 0.04 m at a later sample after its own minimum.
+  Static bodies are allowed, provided they do not compete for that contact.
 
 For a crossing, use a smaller solver step by raising `substeps`, or make the
 slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies
@@ -386,9 +395,9 @@ bounce entirely ([#1033](https://github.com/CompleteTech-Skills/creative-studio/
 
 The check sees output samples, not solver steps. It can miss a crossing close to a
 slab's edge or at a low frame rate, where going around was possible, and energy
-that only shows as spin or stays below the limit. Crossings of static spheres,
-kinematic bodies and other dynamic bodies are not checked, and the DIRECT adapter
-does not run it.
+that only shows as spin or stays below the limit. The static crossing check does
+not cover static spheres, kinematic bodies or other dynamic bodies. The DIRECT
+adapter does not run these checks.
 
 ## Reproduce inspectable outputs
 
