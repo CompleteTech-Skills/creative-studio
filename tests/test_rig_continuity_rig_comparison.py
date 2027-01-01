@@ -109,6 +109,38 @@ class ContinuityRigComparisonTests(unittest.TestCase):
         self.assertEqual(result['left']['inspection']['skins']['mesh-0']['weights']['shape'],
                          result['right']['inspection']['skins']['mesh-0']['weights']['shape'])
 
+    def test_changed_geometry_with_identical_binds_is_unverified(self):
+        left = fixture(self.root, name='mesh-left')
+        right = fixture(self.root, name='mesh-right')
+        right.geometry.meshes[0].positions[0, 0] += 0.25
+        save_rig(right, operation='fixture-move-vertex')
+
+        result, evidence = self.compared(left, right)
+        self.assertFalse(result['geometry_identity'])
+        self.assertEqual(result['left']['inspection']['skins'], result['right']['inspection']['skins'])
+        self.assertEqual(evidence['skeleton_status'], 'compatible')
+        self.assertEqual(evidence['bind_status'], 'unverified')
+        self.assertEqual(evidence['status'], 'unverified')
+        self.assertEqual([r['code'] for r in evidence['reasons'] if r['status'] != 'compatible'],
+                         ['skin_mesh_pairing_unverified'])
+
+    def test_extra_skinned_mesh_prevents_complete_pairing(self):
+        skeleton = dict(root='root', bones=[
+            dict(id='root', parent=None, evidence='root', role_sha256='root', rest={}),
+        ])
+        skin = dict(joints=['root'], inverse_bind_matrices=[[[1]]],
+                    inverse_bind_space='saved native rest space')
+        meshes = [dict(id='mesh-a', geometry_sha256='geometry-a'),
+                  dict(id='mesh-b', geometry_sha256='geometry-b')]
+        one = dict(skeleton=skeleton, meshes=meshes, skins={'mesh-a': skin})
+        both = dict(skeleton=skeleton, meshes=meshes, skins={'mesh-a': skin, 'mesh-b': skin})
+        for left, right in ((one, both), (both, one)):
+            with self.subTest(left_count=len(left['skins'])):
+                evidence = _rig_compatibility(left, right, 'left-hash', 'right-hash')
+                self.assertEqual(evidence['bind_status'], 'unverified')
+                self.assertEqual(evidence['status'], 'unverified')
+                self.assertIn('skin_mesh_pairing_unverified', [r['code'] for r in evidence['reasons']])
+
     def test_missing_skin_evidence_is_unverified_not_incompatible(self):
         left = fixture(self.root, name='skin-left')
         right = fixture(self.root, name='skin-absent')

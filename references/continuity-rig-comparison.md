@@ -22,8 +22,10 @@ keys. Equal indices, names, mesh fingerprints, or descriptive metadata alone
 never establish rig identity. The comparison uses structure and measured
 transforms, with role fingerprints as supporting evidence. Ordering is
 meaningful for skin joint lists and their corresponding inverse bind entries.
-When either inspection contains duplicate mesh geometry fingerprints, mesh
-identity is ambiguous and skin bind compatibility remains unverified.
+Geometry fingerprints pair skinned meshes across inspections. Bind compatibility
+remains unverified if the sets of skinned mesh fingerprints differ or either
+inspection contains duplicate mesh fingerprints. Moving a vertex can prevent
+pairing even when the joint order and inverse bind matrices are unchanged.
 
 The result distinguishes three cases:
 
@@ -43,8 +45,11 @@ visual approval stays false and visual review remains required.
 
 ## Scope
 
-This is conservative exact comparison of evidence available in the two
-inspections. It does not infer approved retarget mappings, convert between
+Only saved rig inspections provide the source evidence fingerprints used to
+pair bones. If either input is a direct GLB or glTF import, skeleton and bind
+compatibility remain `unverified` even for identical files.
+
+The comparison does not infer approved retarget mappings, convert between
 bind spaces, assess animation playback, judge deformation quality, perform
 visual review, or set capability policy. Those decisions require their own
 interfaces and evidence.

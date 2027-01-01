@@ -846,7 +846,7 @@ def _rig_compatibility(left, right, left_hash, right_hash):
             lm, rm = paired_maps
 
             def skin_records(skins, meshes, mapping):
-                records = []
+                records = {}
                 mesh_geometry = {mesh.get('id'): mesh.get('geometry_sha256')
                                  for mesh in meshes if isinstance(mesh, dict)}
                 for mesh_id, skin in skins.items():
@@ -860,16 +860,16 @@ def _rig_compatibility(left, right, left_hash, right_hash):
                     paired = [key_for_parent(mapping, joint) for joint in joints]
                     if any(key is None for key in paired) or len(paired) != len(matrices):
                         return None
-                    records.append((geometry, tuple(paired), matrices))
-                return sorted(records, key=lambda item: (item[0], repr(item[1])))
+                    records[geometry] = (paired, matrices)
+                return records
 
             left_records = skin_records(left_skins, left.get('meshes') or [], lm)
             right_records = skin_records(right_skins, right.get('meshes') or [], rm)
             if left_records is None or right_records is None:
                 add('joint_order_evidence_missing', 'Joint order or inverse bind matrix evidence cannot be paired.', 'unverified')
-            elif len(left_records) != len(right_records):
-                output['bind_status'] = 'incompatible'
-                add('skin_bind_inventory_differs', 'The number of evidence-paired skin bindings differs.', 'incompatible')
+            elif left_records.keys() != right_records.keys():
+                add('skin_mesh_pairing_unverified',
+                    'Geometry fingerprints cannot pair every skinned mesh across the two inspections.', 'unverified')
             elif left_records != right_records:
                 output['bind_status'] = 'incompatible'
                 add('joint_order_or_inverse_bind_differs',
