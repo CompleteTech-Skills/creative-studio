@@ -30,7 +30,7 @@
 
 Creative Studio turns an idea, a sketch or finished artwork into characters you can animate and use again. Codex paints the pictures. Scripts do the measuring, cutting, assembling and checking, and record where every picture came from.
 
-It began as a skill that hatches animated pets for Codex. Today it also stages short films with a reusable cast and rigs real 3D models.
+It began as a skill that hatches animated pets for Codex. Today it also stages short films with a reusable cast and rigs 3D models.
 
 ## What It Does
 
@@ -86,7 +86,7 @@ The pictures above are illustrations. Everything in this section came out of the
 <td width="50%" valign="top">
 <a href="examples/rig-3d/README.md"><img src="examples/rig-3d/quadruped/preview/pose-sheet.png" alt="Six poses of a rigged 3D dog: head turn, neutral, sit, tail wag, trot and walk." width="100%"></a>
 
-**A rigged 3D dog** in six poses. It is a simple test model, one of [three demonstration characters](references/3d-rigging-acceptance.md).
+**A rigged 3D dog** in six poses. It is a synthetic engineering fixture, one of [three demonstration characters](references/3d-rigging-acceptance.md). Its visual approval is still pending.
 
 </td>
 </tr>
@@ -100,7 +100,15 @@ Install the skill into Codex. Its name there is `hatch-pet`.
 git clone https://github.com/CompleteTech-Skills/creative-studio "${CODEX_HOME:-$HOME/.codex}/skills/hatch-pet"
 ```
 
-Then ask for what you want:
+From the repository root, these commands check the 2D pipeline. They call no model and install nothing into Codex. The demonstrations write synthetic, labelled artwork with a review desk and `acceptance.json`.
+
+```bash
+python -m pip install -r requirements-delivery.txt
+python scripts/doctor.py
+python scripts/demonstrate.py --all --output-dir output/capability-demos
+```
+
+Creating a package and installing it into Codex are separate steps. Then ask for what you want:
 
 ```text
 Use $hatch-pet to hatch a sleepy otter barista in a plush style.
@@ -109,7 +117,7 @@ Use $hatch-pet to split ./character.png into editable layers.
 Use $hatch-pet to rig ./robot.glb and make it walk.
 ```
 
-Commands you run yourself are tested with Python 3.12, and [ordinary 2D work](references/workflow.md) runs from Python 3.10 with Pillow 10.1. 3D work, films and Blender files need [optional tools](docs/setup.md#environments-and-optional-tools).
+Python 3.12 is the tested version. [Ordinary 2D work](references/workflow.md) needs Python 3.10 or later and Pillow 10.1 or later. 3D work, films and Blender files need [optional tools](docs/setup.md#environments-and-optional-tools).
 
 ## How It Works
 
@@ -122,7 +130,7 @@ flowchart LR
     D -->|Approve| E[Export<br/>or package]
 ```
 
-- **Models paint, scripts measure.** An image model never decides sizes, timing or layout.
+- **Models paint, scripts measure.** The image model only paints. Frame sizes, timing and atlas layout come from the profile and the scripts.
 - **Every picture keeps its origin.** Generated, imported and test artwork stay labelled as such.
 - **Repairs stay small.** One bad row or layer is redone, and the approved rest stays.
 - **Passing tests is not approval.** Packaging a pet waits for a visual review.
@@ -136,8 +144,10 @@ flowchart LR
 | Cast scenes and films | Working |
 | 3D rigging and animation | Working, with optional tools |
 | 3D models, scenes, materials and physics | Partly working, as separate tools |
-| Sewing patterns, lettering, music and vector puppets | File formats and checks only |
+| Sewing patterns, lettering, music and vector puppets | Partly working: checks, bindings, imports and file formats. No sewing, lettering output, audio synthesis or Lottie export |
 | Interactive 3D editor and finished 3D films | Planned |
+
+Passing tests and checks do not approve artwork. Image generation runs through the installed `imagegen` skill; the scripts do not call a model API.
 
 [What works today](docs/capabilities.md) lists every capability with its command and guide.
 

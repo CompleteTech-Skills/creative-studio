@@ -1,5 +1,5 @@
 {
- "config_sha256": "9372e1d3d308adcf6d38edd4a30699f9ff8e768ce924a3eee25d11e67a0385b2",
+ "config_sha256": "49c38d02734507c6293afc1c3f4fec704969d03c9bd1df4b1661dd924e1b857a",
  "evidence": {
   "config_sha256": "9372e1d3d308adcf6d38edd4a30699f9ff8e768ce924a3eee25d11e67a0385b2",
   "inputs": {
@@ -73,13 +73,13 @@
   "scope": "recorded-outputs",
   "version": 1
  },
- "fingerprint": "3e33e650c0cd14740cd1194c387cb4eaad5d757fa9ae1ad6a22ba7ab1db2b23a",
+ "fingerprint": "e4090dbf09917d1c39dc8bd65b99e319290aa04ac5047589aad938ab428d9bef",
  "inputs": {
   "description": "Create reusable 2D characters, sprite animations and optional 3D rigs with provenance and review workflows.",
   "icon_sha256": "4a3cf5c92a29030bcb777f6e194da5f10405f51102f116aa018bc19670f53976",
   "language": "Python",
   "license": "Apache-2.0",
-  "override_sha256": "b4f8af227b4d058d1efc0fa621e2e76afacc6bc31e836501b948c0279121a3e9",
+  "override_sha256": "7423f96ecf2178428f602e9363f6e787f191833be5394ea3df293f39881653a2",
   "owner": "CompleteTech-Skills",
   "repo": "creative-studio",
   "topics": [
@@ -101,43 +101,54 @@
  },
  "outputs": {
   "banner.png": {
-   "bytes": 126473,
+   "bytes": 131953,
    "chips": [
     {
      "box": [
       520,
       243.0,
-      90.3,
+      130.0,
       38
      ],
-     "kind": "attr",
-     "source": "topics",
-     "text": "Codex"
+     "kind": "key",
+     "source": "override",
+     "text": "Codex skill"
     },
     {
      "box": [
-      622.3,
+      662.0,
       243.0,
-      96.1,
+      123.8,
       38
      ],
      "kind": "attr",
-     "source": "meta",
-     "text": "Python"
+     "source": "override",
+     "text": "2D and 3D"
     },
     {
      "box": [
-      730.4,
+      797.8,
       243.0,
-      140.3,
+      132.7,
       38
      ],
      "kind": "attr",
-     "source": "license",
-     "text": "Apache-2.0"
+     "source": "override",
+     "text": "Python 3.12"
+    },
+    {
+     "box": [
+      942.4,
+      243.0,
+      134.1,
+      38
+     ],
+     "kind": "attr",
+     "source": "override",
+     "text": "Apache 2.0"
     }
    ],
-   "fingerprint": "3e33e650c0cd14740cd1194c387cb4eaad5d757fa9ae1ad6a22ba7ab1db2b23a",
+   "fingerprint": "e4090dbf09917d1c39dc8bd65b99e319290aa04ac5047589aad938ab428d9bef",
    "icon_source": "repo",
    "px": [
     2560,
@@ -145,7 +156,7 @@
    ],
    "repository_id": 1425032192,
    "scale": 2,
-   "sha256": "989e1ec02bd41fe137e301190ef6c10b6d2f84fadb49b1351b3392d3dc85a9f1"
+   "sha256": "3434ab148ffc57847d4e9c27b4f82cb3a421a280632595b5b6f06dcd8b4d5c99"
   },
   "card.svg": {
    "bytes": 28974,
