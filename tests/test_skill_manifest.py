@@ -134,6 +134,12 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertEqual(local_links(reference_map).count('references/storyboard-dopesheet.md'), 1)
 
+    def test_entry_point_keeps_bevel_and_timing_guides(self):
+        links = local_links(self.skill)
+        for guide in ('vector-svg-bevel.md', 'storyboard-dopesheet.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
+
     def test_reference_map_keeps_timing_and_silent_video_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         for guide in ('storyboard-dopesheet.md', 'silent-video.md', 'silent-video-composite.md'):
