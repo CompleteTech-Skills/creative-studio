@@ -27,7 +27,7 @@ def _read_rubric(path):
         raise RigError('STUDIO_QA_LIMIT', 'Rubric exceeds the byte limit.', stage='studio-qa')
     document = decode_json(data, max_bytes=MAX_BYTES, parse_float=decimal_number)
     validate_rubric(document)
-    return _json_numbers(document)
+    return document
 
 
 def _json_numbers(value):
@@ -40,6 +40,17 @@ def _json_numbers(value):
         return {key: _json_numbers(child) for key, child in value.items()}
     if isinstance(value, list):
         return [_json_numbers(child) for child in value]
+    return value
+
+
+def _json_exact_numbers(value):
+    """Keep unsupported decimal limits exact and valid in a JSON report."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_exact_numbers(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_json_exact_numbers(child) for child in value]
     return value
 
 
@@ -58,8 +69,10 @@ def _all_cells(measurements):
 def _evaluate_rule(rule, measurements):
     rule_id, name, threshold = rule['id'], rule['rule'], rule['threshold']
     if name not in SUPPORTED_RULES:
+        threshold = _json_exact_numbers(threshold)
         return {'id': rule_id, 'rule_id': rule_id, 'rule': name, 'status': 'unsupported',
                 'measurement': None, 'limit': threshold, 'cells': [], 'offending_cells': []}
+    threshold = _json_numbers(threshold)
 
     offenders = []
     if name == 'transparent_zero_rgb':
@@ -113,10 +126,25 @@ def evaluate_atlas(atlas_path, rubric_path, profile_path=None):
     from profile_spec import load_profile
 
     profile = load_profile(profile_path)
-    with Image.open(atlas_path) as source:
-        source.load()
-        measurements = measure_atlas(source, profile)
-        image = source.convert('RGBA')
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0)
+    descriptor = os.open(atlas_path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RigError('STUDIO_QA_FILE', 'Atlas input must be a regular file.', stage='studio-qa')
+        with os.fdopen(descriptor, 'rb') as stream:
+            descriptor = -1
+            with Image.open(stream) as source:
+                if getattr(source, 'n_frames', 1) != 1:
+                    raise ValueError('atlas must be a single image')
+                layout = profile['layout']
+                expected = (layout['width'], layout['height'])
+                if source.size != expected:
+                    raise ValueError('atlas dimensions do not match profile layout')
+                measurements = measure_atlas(source, profile)
+                image = source.convert('RGBA')
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
     layout = profile['layout']
     width, height = layout['cell_width'], layout['cell_height']

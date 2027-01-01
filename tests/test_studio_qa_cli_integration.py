@@ -1,10 +1,13 @@
 """End-to-end checks for rubric evaluation of finished sprite sheets."""
 import json
+import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 from PIL import Image, ImageDraw
 
@@ -170,6 +173,69 @@ class AtlasCliIntegration(unittest.TestCase):
         self.assertEqual(report['status'], 'unsupported')
         finding = next(item for item in report['findings'] if item['rule_id'] == 'motion-range')
         self.assertEqual(finding['status'], 'unsupported')
+
+    def test_apng_with_separate_cover_is_invalid(self):
+        cover = Image.new('RGBA', (16, 8))
+        ImageDraw.Draw(cover).rectangle((2, 2, 5, 5), fill=(255, 0, 0, 255))
+        frame = Image.new('RGBA', (16, 8))
+        ImageDraw.Draw(frame).rectangle((0, 2, 5, 5), fill=(255, 0, 0, 255))
+        atlas_path = self.directory / 'animated.png'
+        cover.save(atlas_path, save_all=True, append_images=[frame], default_image=True)
+        rubric_path = self.write_json('rubric.json', rubric([
+            rule('margin-two', 'cell_margin_bleed', {'min_margin_px': 2})]))
+        result = subprocess.run([sys.executable, str(CLI), 'atlas', '--atlas', str(atlas_path),
+                                 '--rubric', str(rubric_path), '--profile',
+                                 str(self.write_json('profile.json', profile()))],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)['status'], 'invalid')
+
+    @staticmethod
+    def png_header(width, height):
+        def chunk(kind, data):
+            body = kind + data
+            return struct.pack('>I', len(data)) + body + struct.pack('>I', zlib.crc32(body))
+        header = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+        return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', b'') + chunk(b'IEND', b'')
+
+    def test_oversized_headers_return_json_before_raster_decode(self):
+        rubric_path = self.write_json('rubric.json', rubric([
+            rule('margin-two', 'cell_margin_bleed', {'min_margin_px': 2})]))
+        profile_path = self.write_json('profile.json', profile())
+        for size, expected in (((9000, 9000), 'dimensions'), ((16384, 16384), 'Image size')):
+            with self.subTest(size=size):
+                atlas_path = self.directory / 'oversized.png'
+                atlas_path.write_bytes(self.png_header(*size))
+                result = subprocess.run([sys.executable, str(CLI), 'atlas', '--atlas', str(atlas_path),
+                                         '--rubric', str(rubric_path), '--profile', str(profile_path)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                report = json.loads(result.stdout)
+                self.assertEqual(report['status'], 'invalid')
+                self.assertIn(expected, report['error']['message'])
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'named pipes require POSIX')
+    def test_idle_fifo_returns_invalid_without_blocking(self):
+        rubric_path = self.write_json('rubric.json', rubric([
+            rule('margin-two', 'cell_margin_bleed', {'min_margin_px': 2})]))
+        atlas_path = self.directory / 'idle-atlas'
+        os.mkfifo(atlas_path)
+        result = subprocess.run([sys.executable, str(CLI), 'atlas', '--atlas', str(atlas_path),
+                                 '--rubric', str(rubric_path)], capture_output=True, text=True,
+                                timeout=3)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)['status'], 'invalid')
+
+    def test_unsupported_decimal_limits_keep_exact_endpoints(self):
+        image = Image.new('RGBA', (16, 8))
+        raw = (b'{"kind":"studio-qa-rubric","schema_version":1,"evidence_scope":"fixture_gate",'
+               b'"rules":[{"id":"motion","rule":"loop_diff_bounds","threshold":'
+               b'{"min":0.50000000000000001,"max":0.50000000000000002,"unit":"ratio"}}]}')
+        result, report = self.run_atlas_bytes(image, raw, profile())
+        finding = report['findings'][0]
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(finding['limit'], {'min': '0.50000000000000001',
+                                             'max': '0.50000000000000002', 'unit': 'ratio'})
 
 
 if __name__ == '__main__':

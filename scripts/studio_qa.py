@@ -29,6 +29,7 @@ def main():
         return 0
     if args.command == 'atlas':
         try:
+            from PIL import Image
             from studio_qa_atlas import evaluate_atlas
             result = evaluate_atlas(args.atlas, args.rubric, args.profile)
             print(json.dumps(result, sort_keys=True))
@@ -41,7 +42,7 @@ def main():
         except RigError as exc:
             print(json.dumps({'status': 'invalid', 'error': exc.report}, sort_keys=True))
             return 1
-        except (OSError, ValueError, RecursionError) as exc:
+        except (OSError, ValueError, RecursionError, Image.DecompressionBombError) as exc:
             print(json.dumps({'status': 'invalid', 'error': {
                 'code': 'STUDIO_QA_INPUT', 'message': str(exc), 'stage': 'studio-qa'}}, sort_keys=True))
             return 1
