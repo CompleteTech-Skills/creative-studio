@@ -46,6 +46,58 @@ All geometry in the spec record stays in meters with y-down sheet coordinates.
 packaging JSON schema file exists on `main` yet; pending schema files, other
 carton presets, and 3D folding remain untouched.
 
+## Panel artwork
+
+`scripts/packaging_artwork.py` takes the generated spec (including after a
+JSON round trip) and a mapping from panel IDs to Pillow images. Run this
+example with `scripts` on the Python import path and two supplied images.
+
+```python
+from math import pi
+from PIL import Image
+from packaging_artwork import compose_artwork, rotation_for_up
+from packaging_dieline import build_fefco_0201_spec
+
+spec = build_fefco_0201_spec(.200, .120, .100, .003, bleed_m=.003)
+lid = 'back_top_flap'
+angles = {'right': pi/2, 'back': pi/2, lid: pi/2}
+turn = rotation_for_up(spec, lid, angles, (0, 1, 0))
+with Image.open('front.png') as front, Image.open('lid.png') as top:
+    outside = compose_artwork(spec, {'front': front, lid: top},
+                              rotations={lid: turn}, pixels_per_m=4000)
+    inside = compose_artwork(spec, {'front': front}, side='inside',
+                             rotations={'front': 90}, pixels_per_m=4000)
+outside.save('outside.png')
+inside.save('inside.png')
+```
+
+Each call returns one RGBA sheet. Both sides use the outside view of the
+same blank, with x right and y down. Supply images as they should read from
+the printed side. Rotations are clockwise 0 (default), 90, 180 or 270 degrees
+as seen from that side. Inside artwork is mirrored horizontally within its
+own panel after rotation. The compositor fits the rotated image to the
+panel bounds with nearest-neighbor sampling and clips it to the panel,
+including the tapered tab. Omitted panels remain transparent.
+
+To choose a turn from a fold, pass `rotation_for_up` the same `side`, signed
+radians about the directed hinges and the desired world-space up vector.
+It uses `packaging_fold3d.evaluate_panels` to follow the parent chain and
+rejects directions that no quarter turn can reach. In the example the lid
+needs a 180° print rotation to point toward +Y after the three folds.
+
+The top-left sheet corner in meters is `(-bleed_m, -bleed_m)`. By default
+the margin comes from the spec. A `bleed_m` override changes both the margin
+and the bleed distance. Each padded dimension rounds up to whole pixels.
+Pixel centers on shared scores belong to the panel on the right or below.
+Outside the blank, centers within the specified distance of a cut take
+the nearest cut's boundary RGBA, with panel ID order breaking ties. Creases
+never supply bleed. Blank and transparent panels keep their space.
+
+Each input is limited to 2,000,000 pixels and each sheet to 32,000,000.
+The maximum side is 16,384 pixels for either. Choose a scale that samples
+every panel. Unknown panel IDs, invalid turns and oversized images raise
+`ValueError` before raster allocation.
+
 ## CLI
 
 ```bash
