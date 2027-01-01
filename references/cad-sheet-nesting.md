@@ -53,6 +53,12 @@ schema version `1`, `kind` `"sheet-nest-parts"`, and `units` `"mm"`:
     pairs in millimetres strictly contained inside `outer` and pairwise
     disjoint.
 
+Outer and hole coordinates must fit in finite double-precision floats.
+Integer coordinates must convert exactly. A decimal that rounds to a different
+integer, including a nonzero value that underflows to zero, is also rejected.
+Oversized integers and values rounded to a different integer produce
+`CAD_CAM_PARTS` at the affected vertex.
+
 ### Worked millimetre example (including a hole)
 
 ```json

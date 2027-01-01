@@ -127,11 +127,14 @@ def ring_area(ring):
 
 class CadSheetExportTests(unittest.TestCase):
     def _run_nest(self, parts_doc, spec_doc, destination):
+        return self._run_nest_json(json.dumps(parts_doc), json.dumps(spec_doc), destination)
+
+    def _run_nest_json(self, parts_json, spec_json, destination):
         with tempfile.TemporaryDirectory() as tmp:
             parts_path = Path(tmp) / 'parts.json'
             spec_path = Path(tmp) / 'spec.json'
-            parts_path.write_text(json.dumps(parts_doc), encoding='utf-8')
-            spec_path.write_text(json.dumps(spec_doc), encoding='utf-8')
+            parts_path.write_text(parts_json, encoding='utf-8')
+            spec_path.write_text(spec_json, encoding='utf-8')
             proc = subprocess.run(
                 [sys.executable, str(CLI), 'nest',
                  '--parts', str(parts_path),
@@ -316,20 +319,84 @@ class CadSheetExportTests(unittest.TestCase):
             'edge_margin_mm': 1,
             'rotation_step_deg': 45,
         }
-        bad_spec = dict(good_spec, rotation_step_deg=10)  # 36 angles > 32 limit
         with tempfile.TemporaryDirectory() as tmp:
             good_out = Path(tmp) / 'good'
-            bad_out = Path(tmp) / 'bad'
             proc = self._run_nest(parts, good_spec, good_out)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             report = json.loads((good_out / 'report.json').read_text(encoding='utf-8'))
             self.assertEqual(report['rotations_deg'], [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0])
 
-            bad_proc = self._run_nest(parts, bad_spec, bad_out)
-            self.assertEqual(bad_proc.returncode, 2)
-            self.assertFalse(bad_out.exists())
-            err = json.loads(bad_proc.stderr)
-            self.assertFalse(err['ok'])
+            limit_out = Path(tmp) / 'limit'
+            proc = self._run_nest(parts, dict(good_spec, rotation_step_deg=11.25), limit_out)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(json.loads(proc.stdout)['rotations_deg']), 32)
+
+            template = json.dumps(dict(good_spec, rotation_step_deg='STEP'))
+            for step in ('10', '11.24999999999999999', '1e-5000'):
+                with self.subTest(step=step):
+                    bad_out = Path(tmp) / step
+                    spec_json = template.replace('"STEP"', step)
+                    bad_proc = self._run_nest_json(json.dumps(parts), spec_json, bad_out)
+                    self.assertEqual(bad_proc.returncode, 2)
+                    self.assertFalse(bad_out.exists())
+                    err = json.loads(bad_proc.stderr)
+                    self.assertFalse(err['ok'])
+                    self.assertEqual(err['error']['code'], 'CAD_CAM_ROTATIONS')
+
+    def test_rejects_unrepresentable_coordinates_without_output(self):
+        spec = {
+            'schema_version': 1, 'kind': 'sheet-nest-spec',
+            'width_mm': 50, 'height_mm': 50, 'kerf_mm': 0,
+            'edge_margin_mm': 0, 'rotations_deg': [0],
+        }
+        part = {'id': 'plate', 'outer': rect(0, 0, 10, 10), 'holes': [rect(2, 2, 2, 2)]}
+        parts = {
+            'schema_version': 1, 'kind': 'sheet-nest-parts', 'units': 'mm',
+            'parts': [part],
+        }
+        template = json.dumps(parts)
+        huge = 10**399
+        cases = [
+            ('[0, 0]', f'[{huge}, 0]', '/parts/0/outer/0'),
+            ('[4, 4]', f'[4, -{huge}]', '/parts/0/holes/0/2'),
+            ('[0, 0]', '[0, 1e-999]', '/parts/0/outer/0'),
+            ('[10, 0]', '[10.0000000000000001, 0]', '/parts/0/outer/1'),
+            ('"schema_version": 1', '"schema_version": 1.00000000000000001', '/schema_version'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (old, new, asset) in enumerate(cases):
+                with self.subTest(case=index):
+                    out = Path(tmp) / str(index)
+                    proc = self._run_nest_json(template.replace(old, new), json.dumps(spec), out)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertEqual(proc.stdout, '')
+                    error = json.loads(proc.stderr)['error']
+                    self.assertEqual(error['code'], 'CAD_CAM_PARTS')
+                    self.assertEqual(error['asset'], asset)
+                    self.assertFalse(out.exists())
+
+    def test_large_integer_coordinates_must_preserve_dimensions(self):
+        spec = {
+            'schema_version': 1, 'kind': 'sheet-nest-spec',
+            'width_mm': 50, 'height_mm': 50, 'kerf_mm': 0,
+            'edge_margin_mm': 0, 'rotations_deg': [0],
+        }
+        parts = {
+            'schema_version': 1, 'kind': 'sheet-nest-parts', 'units': 'mm',
+            'parts': [{'id': 'plate', 'outer': rect(2**53 + 3, 0, 3, 1)}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            # Rounding the left edge to 2**53 + 4 would shrink this part by 1 mm.
+            out = Path(tmp) / 'lossy'
+            proc = self._run_nest(parts, spec, out)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(json.loads(proc.stderr)['error']['code'], 'CAD_CAM_PARTS')
+            self.assertFalse(out.exists())
+
+            parts['parts'][0]['outer'] = rect(2**53 + 4, 0, 2, 1)
+            proc = self._run_nest(parts, spec, Path(tmp) / 'exact')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)['nominal_solid_area_mm2'], 2)
 
     def test_rejects_malformed_parts_without_output(self):
         valid_spec = {

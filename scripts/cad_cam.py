@@ -36,7 +36,8 @@ def main(argv=None):
             spec = decode_json(spec_payload, max_bytes=MAX_JSON_BYTES, parse_float=Decimal)
             with open(args.parts, 'rb') as stream:
                 parts_payload = stream.read(MAX_PARTS_BYTES + 1)
-            parts_doc = decode_json(parts_payload, max_bytes=MAX_PARTS_BYTES)
+            parts_doc = decode_json(parts_payload, max_bytes=MAX_PARTS_BYTES,
+                                    mark_rounded_integers=True)
             result = export_nested_sheets(parts_doc, spec, args.destination)
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0

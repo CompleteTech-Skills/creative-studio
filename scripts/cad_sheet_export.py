@@ -30,8 +30,14 @@ def _fmt(value):
 
 
 def _is_real_number(value):
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    if not isinstance(value, (int, float)) or isinstance(value, (bool, RoundedJsonInteger)):
+        return False
+    try:
+        converted = float(value)
+    except OverflowError:
+        return False
+    # Preserve the nesting engine's exact integer check before normalizing the ring.
+    return math.isfinite(converted) and converted == value
 
 
 def _spec_float(value, field):
@@ -55,16 +61,18 @@ def expand_rotations(spec):
     if not step_dec.is_finite() or step_dec <= 0 or step_dec > 360:
         raise RigError('CAD_CAM_ROTATIONS', 'rotation_step_deg must be in (0, 360].',
                        asset='/rotation_step_deg')
-    step_frac = Fraction(step_dec)
-    count = math.ceil(Fraction(360) / step_frac)
-    if count > MAX_ROTATIONS:
+    # Check the limit before building a potentially enormous denominator.
+    minimum_step = Decimal(360) / MAX_ROTATIONS
+    if step_dec < minimum_step:
         raise RigError(
             'CAD_CAM_ROTATIONS',
-            f'rotation_step_deg produces {count} angles, exceeding limit {MAX_ROTATIONS}.',
+            f'rotation_step_deg produces more than {MAX_ROTATIONS} angles.',
             asset='/rotation_step_deg',
-            expected=f'<= {MAX_ROTATIONS} angles',
-            observed=count,
+            expected=f'>= {minimum_step} degrees',
+            observed=str(step_dec),
         )
+    step_frac = Fraction(step_dec)
+    count = math.ceil(Fraction(360) / step_frac)
     return [float(step_frac * index) for index in range(count)]
 
 
@@ -76,7 +84,8 @@ def _validate_ring(points, label):
     for idx, pair in enumerate(points):
         if (not isinstance(pair, list) or len(pair) != 2 or
                 not _is_real_number(pair[0]) or not _is_real_number(pair[1])):
-            raise RigError('CAD_CAM_PARTS', f'{label}[{idx}] must be a pair of finite numbers.',
+            raise RigError('CAD_CAM_PARTS', f'{label}[{idx}] must be a pair of finite numbers '
+                           'representable without integer rounding.',
                            asset=f'{label}/{idx}')
         ring.append((float(pair[0]), float(pair[1])))
     return ring
