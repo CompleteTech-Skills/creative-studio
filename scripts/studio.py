@@ -20,6 +20,13 @@ _COMMANDS = {
     'cad': ('opencad.py', ['cadquery or build123d (optional)']),
     'geonodes': ('geonodes.py', ['Blender (optional)']),
     'bridge': ('bridge_2d3d.py', ['requirements-rig-test.txt']),
+    'diff': ('studio_diff.py', ['requirements-rig.txt']),
+    'build': ('studio_build.py', ['requirements-rig.txt']),
+}
+
+_PROJECT_OPTIONS = {
+    'diff': ['--old OLD', '--new NEW', '[--json]'],
+    'build': ['--file PROJECT', '[--target NAME]', '[--jobs 1..64]', '--dry-run'],
 }
 
 
@@ -33,6 +40,10 @@ def _capabilities():
             'script': filename,
             'dependencies': dependencies,
         }
+        if name in _PROJECT_OPTIONS:
+            entry['supported_options'] = _PROJECT_OPTIONS[name]
+            entry['execution'] = ('dry-run planning only; execution is unavailable until a runner exists'
+                                  if name == 'build' else 'read-only comparison')
         if not available:
             entry['reason'] = 'entry point is not present in this installation'
         commands[name] = entry
@@ -40,7 +51,11 @@ def _capabilities():
 
 
 def _parser():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=('Project commands: diff --old OLD --new NEW [--json]; '
+                'build --file PROJECT [--target NAME] [--jobs N] --dry-run. '
+                'Build execution is unavailable until a runner exists; only planning is available.'))
     parser.add_argument('command', choices=(*_COMMANDS, 'capabilities'))
     return parser
 
@@ -54,6 +69,11 @@ def main(argv=None):
         if not script.is_file():
             print(f"studio: command '{command}' is unavailable: {filename} was not found", file=sys.stderr)
             return 127
+        if command == 'build' and '--dry-run' not in args[1:] and not any(
+                option in args[1:] for option in ('-h', '--help')):
+            print('studio build: execution is unavailable until a runner exists; only --dry-run planning is available',
+                  file=sys.stderr)
+            return 2
         completed = subprocess.run([sys.executable, str(script), *args[1:]], check=False)
         return completed.returncode
 
