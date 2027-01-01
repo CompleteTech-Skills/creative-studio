@@ -12,6 +12,7 @@ from rig_math import axis_angle,matrix_quaternion,qangle,qmatrix,qmul
 from rig_facial import apply_expressions
 from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
 from rig_demo import create_demo
+from rig_operations import solve_operation
 from rig_skinning import evaluate_deformation
 from rig_errors import RigError
 from rig_models import Geometry
@@ -682,6 +683,77 @@ class TravellingContactTests(unittest.TestCase):
             pose = solve_ik(skeleton, pose, chain, self.CHAINS[chain['id']][2]).pose
         expected = evaluate_fk(skeleton, pose)
         for name in expected:np.testing.assert_array_equal(actual[name], expected[name], err_msg=name)
+
+    def test_solve_operation_keeps_every_bend_on_a_moved_character(self):
+        def solved(name, placement=None, clip=False):
+            parameters = dict(chain=name, target=self.CHAINS[name][2])
+            if placement is not None:
+                parameters['target'] = (placement @ [*parameters['target'], 1.])[:3].tolist()
+                pose = neutral_pose(self.rig.skeleton);pose['bones']['root'] = self.root_values(placement)
+                if clip:
+                    self.rig.clips['moved'] = clip_from_poses(self.rig, 'moved', [0., 1.], [pose, pose])
+                    parameters.update(clip='moved', time=.5)
+                else:parameters['pose'] = pose
+            before = deepcopy(parameters)
+            result = solve_operation(self.rig, parameters)
+            self.assertEqual(parameters, before)
+            self.assertTrue(result['report']['converged'])
+            return evaluate_fk(self.rig.skeleton, result['pose'])
+
+        for solver in ('two-bone', 'fabrik'):
+            self.set_solver(solver)
+            for name in self.CHAINS:
+                near = solved(name)
+                for travel, turn, scale in (([0, 0, 3], 0., 1.), ([0, 0, 10], 0., 1.), ([0, 0, 0], math.pi/2, 1.),
+                                            ([-10, 2, 4], math.pi, 1.), ([3, 0, -10], -2., .5)):
+                    placement = np.eye(4)
+                    placement[:3, :3] = scale*qmatrix(axis_angle([0, 1, 0], turn));placement[:3, 3] = travel
+                    for clip in (False, True):
+                        with self.subTest(solver=solver, chain=name, travel=travel, turn=turn, scale=scale, clip=clip):
+                            far = solved(name, placement, clip)
+                            for bone in near:
+                                np.testing.assert_allclose(far[bone], placement @ near[bone], rtol=0,
+                                                           atol=1e-8 if solver == 'two-bone' else 1e-5, err_msg=bone)
+
+    def test_solve_operation_keeps_the_humanoid_elbow_under_constraints(self):
+        self.rig, _ = create_demo(self.temp.name+'/humanoid', 'humanoid', animate=False)
+        skeleton = self.rig.skeleton
+        chain = next(c for c in self.rig.manifest['controllers']['ik'] if c['id'] == 'arm.right')
+        rest = evaluate_fk(skeleton, neutral_pose(skeleton))
+        target = rest[chain['bones'][-1]][:3, 3]+[-.1, .2, .25]
+
+        def solved(placement, **extra):
+            pose = neutral_pose(skeleton)
+            if not np.array_equal(placement, np.eye(4)):pose['bones'][skeleton['root']] = self.root_values(placement)
+            result = solve_operation(self.rig, dict(pose=pose, chain='arm.right',
+                                                   target=(placement @ [*target, 1.])[:3].tolist(), **extra))
+            self.assertTrue(result['report']['converged'])
+            return evaluate_fk(skeleton, result['pose'])
+
+        hand = decompose(rest[chain['bones'][-1]])['rotation']
+        for oriented in (False, True):
+            near = solved(np.eye(4), **(dict(orientation=hand) if oriented else {}))
+            for travel, turn in (([0, 0, 3], 0.), ([0, 0, 10], 0.), ([0, 0, 10], math.pi/2)):
+                placement = np.eye(4)
+                turned = axis_angle([0, 1, 0], turn)
+                placement[:3, :3] = qmatrix(turned);placement[:3, 3] = travel
+                extra = dict(orientation=qmul(turned, hand).tolist()) if oriented else {}
+                with self.subTest(travel=travel, turn=turn, oriented=oriented):
+                    far = solved(placement, **extra)
+                    for bone in chain['bones']:
+                        np.testing.assert_allclose(far[bone], placement @ near[bone], rtol=0, atol=1e-6, err_msg=bone)
+
+    def test_solve_operation_is_unchanged_while_the_root_rests(self):
+        for solver in ('two-bone', 'fabrik'):
+            self.set_solver(solver)
+            for chain in self.rig.manifest['controllers']['ik']:
+                target = self.CHAINS[chain['id']][2]
+                pose = neutral_pose(self.rig.skeleton)
+                with self.subTest(solver=solver, chain=chain['id']):
+                    actual = solve_operation(self.rig, dict(pose=pose, chain=chain['id'], target=target))
+                    expected = solve_ik(self.rig.skeleton, pose, chain, target,
+                                        constraints=self.rig.manifest['controllers']['constraints'])
+                    self.assertEqual(actual, dict(pose=expected.pose, report=expected.report()))
 
     def test_long_travel_keeps_every_bend_live_looped_and_baked(self):
         skeleton = self.rig.skeleton;stride = .4
