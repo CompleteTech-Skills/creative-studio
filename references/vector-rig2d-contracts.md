@@ -3,7 +3,7 @@
 Three strict, versioned records describe vector artwork that stays vector: a puppet of cubic
 Bezier paths on a bone hierarchy, a Lottie export profile and a pack of 9-slice UI frames.
 The validator checks records only. Separate tools bind SVG artwork, evaluate bone transforms,
-bake rest poses and pack nine-slice frames. They do not morph paths or export Lottie.
+bake rest poses, interpolate shape keys and pack nine-slice frames. They do not export Lottie.
 
 ```sh
 python scripts/vector_rig2d.py capabilities
@@ -73,8 +73,10 @@ All three grow with the output resolution: at `@2x` every stroke is twice as man
 
 A shape key moves one or more paths toward a target outline. A target has absolute points too,
 and as many subpaths as its path, open and closed in the same order. Vertex counts may differ;
-`validate` then reports `shape_key_vertices_match: false`, and a morph has to split segments
-before it can blend.
+`validate` then reports `shape_key_vertices_match: false`. The morph interpolator aligns
+unequal outlines by merging normalized arc-length breakpoints and splitting cubic segments
+with De Casteljau. It keeps open endpoints and the closed seam, accounts for zero-length
+segments, and checks the existing vertex budget before expanding an outline.
 
 ### Omitted features
 
