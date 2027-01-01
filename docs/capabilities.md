@@ -153,6 +153,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Serialize type 0 and 1 MIDI and optionally quantize note starts. | Works | `midi_smf.write_smf`, `midi_smf.quantize_starts` | [MIDI export](../references/midi-contracts.md#from-and-to-a-midi-file) |
 | Check linked sequences, synth patches and score arrangements. No audio synthesis. | Contract only | `midi_seq.py validate --file FILE` | [Music](../references/midi-contracts.md) |
 | Validate 3D editor projects, sessions and runtime state. | Contract only | `editor3d_contracts.py`, `editor3d_adapters.py` | [3D conventions](../references/3d-foundations.md), [editor design](scene-editor/architecture.md) |
+| Navigate an Editor3D session viewport with orbit, pixel-aware pan, dolly, and front/top views; operations return validated session copies. | Works | `editor3d_navigation.py` | [Viewport navigation](../references/editor3d-navigation.md) |
 | Author CAD or USD assets with OpenSCAD, FreeCAD, CadQuery/OCP or OpenUSD (`usd-core`). No installation needed today. | Planned | None | [Format scope](../references/model3d/discovery.md) |
 
 ## Pipeline scripts
