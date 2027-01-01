@@ -22,6 +22,22 @@ def _exact_vector(values):
     return np.array([Fraction(float(value)) for value in values])
 
 
+def _exact_projection(matrix):
+    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+        raise ValueError('camera3d requires finite 4x4 matrix')
+    projection = np.array([_exact_vector(row) for row in matrix])
+    # Rescaling for a float determinant can erase an entire column.
+    # Expand along the last row, which has just one nonzero Camera3D entry.
+    determinant = 0
+    for column, value in enumerate(projection[3]):
+        if value:
+            a, b, c = np.delete(projection[:3], column, axis=1)
+            determinant += (-1)**(3 + column) * value * (a @ np.cross(b, c))
+    if not determinant:
+        raise ValueError('camera3d matrix is singular')
+    return projection
+
+
 def _decimal_offset(center, translation):
     # Preserve integers exactly. At large magnitudes a float can print
     # as a different integer that rounds back to the same float.
@@ -120,12 +136,9 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
 
     with np.errstate(over='ignore', invalid='ignore'):
         world = camera3d_math._matrix(world_matrix, rigid=True)
-        projection = np.asarray(projection_matrix, dtype=float)
-        # Normalize the determinant check by a common power of two. Keep
-        # the original coefficients for clipping.
-        exponent = math.frexp(np.max(np.abs(projection), initial=0.))[1]
-        camera3d_math._matrix(np.ldexp(projection, -exponent))
-        clips = None if clip_distances is None else _validate_clips(clip_distances, projection)
+        matrix = np.asarray(projection_matrix, dtype=float)
+        projection = _exact_projection(matrix)
+        clips = None if clip_distances is None else _validate_clips(clip_distances, matrix)
 
     # A long half-edge can nearly cancel the center or push a corner beyond
     # float range. Keep the transform exact from subtraction through clipping.
@@ -168,13 +181,13 @@ def _intersects(polygon, projection, clip_distances, position_rtol):
     """Return True for contact, False for a miss, or None for uncertain depth."""
     # Sutherland-Hodgman clipping works in homogeneous coordinates because each
     # of x+w, w-x, y+w, w-y, z+w and w-z is linear along an edge.
-    w = _exact_vector(projection[3])
+    w = projection[3]
     for axis in range(3):
-        row = _exact_vector(projection[axis])
-        # Keep tolerances as exact as the cuts. Even finite rows can
-        # overflow when added, and subnormal entries have fixed spacing.
+        row = projection[axis]
+        # Camera3D rounds each coefficient during construction. Scaling
+        # into the subnormal range can add another half-step in the same direction.
         coefficient_error = np.array([
-            max(_PROJECTION_RTOL * abs(value), _HALF_SUBNORMAL_STEP) if value else 0
+            _PROJECTION_RTOL * abs(value) + _HALF_SUBNORMAL_STEP if value else 0
             for value in row])
         for sign in (1, -1):
             if not polygon:

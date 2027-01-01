@@ -153,6 +153,40 @@ class BlockerPlacementTests(unittest.TestCase):
             self.assertEqual(blocker_intersects_frustum(
                 *args, clip_distances=(near, far)), gap == 0)
 
+    def test_subnormal_scaling_compounds_depth_roundoff(self):
+        # Rounding the depth coefficient and then scaling it can move
+        # the far plane in either direction.
+        for near, far, scale, depth, expected in (
+                (.001, 500000., 5e-310, 500000.005, False),
+                (.01, 100., 4e-309, 100., True)):
+            projection = self.projection.copy()
+            projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
+            args = ([0, 0, -depth], [1, 0, 0], [0, 1, 0], self.world, projection * scale)
+            with self.subTest(depth=depth):
+                self.assertEqual(blocker_intersects_frustum(
+                    *args, clip_distances=(near, far)), expected)
+                with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+                    blocker_intersects_frustum(*args)
+
+    def test_projection_rank_preserves_subnormal_depth_offset(self):
+        # Dividing by four to normalize the focal entries erases -2*near.
+        near = math.ulp(0.)
+        projection = np.array([[2., 0, 0, 0], [0, 2, 0, 0],
+                               [0, 0, -1, -2*near], [0, 0, -1, 0]])
+        self.assertTrue(blocker_intersects_frustum(
+            [0, 0, -.5], [.1, 0, 0], [0, .1, 0], self.world, projection,
+            clip_distances=(near, 1.)))
+
+    def test_projection_rank_preserves_small_orthographic_scale(self):
+        # A narrow depth range can erase the lateral coefficients
+        # of a wide orthographic projection.
+        far = math.nextafter(1., math.inf)
+        projection = np.diag([2e-308, 2e-308, -2/(far - 1), 1.])
+        projection[2, 3] = -(far + 1)/(far - 1)
+        self.assertTrue(blocker_intersects_frustum(
+            [0, 0, -1], [1, 0, 0], [0, 1, 0], self.world, projection,
+            clip_distances=(1., far)))
+
     def test_subnormal_orthographic_side_coefficient(self):
         # The stored 1/400 scale rounds up, moving both side planes inward.
         projection = np.diag([1/400, 1/400, -2/9, 1.])
