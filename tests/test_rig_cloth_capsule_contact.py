@@ -59,6 +59,16 @@ class ClothCapsuleContactTests(unittest.TestCase):
         self.assertGreaterEqual(signed_capsule_distance(point, capsule['start'], capsule['end'], 0.25), -1e-7)
         self.assertTrue(np.isfinite(point).all())
 
+    def test_sweep_stops_at_first_end_cap_contact(self):
+        capsule = {'start': (0, -1, 0), 'end': (0, 1, 0), 'radius': 0.5}
+        result = solve_cloth(point_mesh((-1, 1.2, 0)), material(), capsules=[capsule],
+                             masses=(1.0,), gravity=(2, 0, 0), dt=1.0,
+                             substeps=1, iterations=1)
+        point = np.asarray(result['positions'][0])
+        self.assertTrue(np.allclose(point, (-np.sqrt(0.21), 1.2, 0), atol=1e-7))
+        self.assertAlmostEqual(signed_capsule_distance(
+            point, capsule['start'], capsule['end'], capsule['radius']), 0.0, places=7)
+
     def test_moving_support_and_zero_friction_are_bounded(self):
         samples = {'start': [(0, -1, 0), (0.2, -1, 0)],
                    'end': [(0, 1, 0), (0.2, 1, 0)], 'radius': 0.5}

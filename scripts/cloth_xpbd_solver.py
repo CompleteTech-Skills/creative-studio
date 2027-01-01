@@ -322,17 +322,26 @@ def solve_cloth(mesh, material, *, pinned_vertices=(), gravity=(0.0, -9.81, 0.0)
                 delta = hit - axis_point
                 distance = float(np.linalg.norm(delta))
                 if distance < sweep_radius:
-                    if distance <= 1e-15:
-                        delta = previous[i] - _closest_axis(previous[i], a0, b0)
-                        distance = float(np.linalg.norm(delta))
-                    normal = delta / distance if distance > 1e-15 else np.array((1.0, 0.0, 0.0))
                     # Stop at the first contact point so a clear final endpoint
                     # on the far side cannot hide a crossing through the capsule.
                     relative_motion = relative_end - previous[i]
                     motion_sq = float(np.dot(relative_motion, relative_motion))
-                    contact_fraction = (0.0 if motion_sq <= 1e-24 else
+                    minimum_fraction = (0.0 if motion_sq <= 1e-24 else
                                         min(1.0, max(0.0, float(np.dot(hit - previous[i], relative_motion) / motion_sq))))
-                    x[i] = hit + shift * contact_fraction + normal * sweep_radius
+                    # The closest pair gives the minimum-distance fraction, not
+                    # the first surface crossing. Distance to a segment is
+                    # convex along the path, so bisect the descending interval.
+                    low, high = 0.0, minimum_fraction
+                    for _ in range(48):
+                        middle = (low + high) * 0.5
+                        point = previous[i] + relative_motion * middle
+                        axis_point = _closest_axis(point, a0, b0)
+                        if float(np.linalg.norm(point - axis_point)) <= sweep_radius:
+                            high = middle
+                        else:
+                            low = middle
+                    contact_fraction = high
+                    x[i] = previous[i] + relative_motion * contact_fraction + shift * contact_fraction
         normal_contact_budget = np.zeros(len(x), dtype=np.float64)
         stretch_lambda = np.zeros(len(structural), dtype=np.float64)
         bend_lambda = np.zeros(len(bending_hinges), dtype=np.float64)
