@@ -101,17 +101,19 @@ class AtlasCliIntegration(unittest.TestCase):
         image = Image.new('RGBA', (16, 8))
         ImageDraw.Draw(image).rectangle((2, 2, 5, 5), fill=(255, 0, 0, 255))
         cases = (
-            b'{"rule":"transparent_zero_rgb","threshold":{"max_pixels":1.0000000000000001}}',
-            b'{"rule":"core_component_count","threshold":{"min":1.0000000000000001,"max":2}}',
-            b'{"rule":"cell_margin_bleed","threshold":{"min_margin_px":1.0000000000000001}}',
+            b'{"id":"x","rule":"transparent_zero_rgb","threshold":{"max_pixels":1.0000000000000001}}',
+            b'{"id":"x","rule":"core_component_count","threshold":{"min":1.0000000000000001,"max":2}}',
+            b'{"id":"x","rule":"core_component_count","threshold":{"min":1,"max":1.0000000000000001}}',
+            b'{"id":"x","rule":"cell_margin_bleed","threshold":{"min_margin_px":1.0000000000000001}}',
         )
         for rule_json in cases:
             with self.subTest(rule=rule_json):
                 raw = (b'{"kind":"studio-qa-rubric","schema_version":1,"evidence_scope":"fixture_gate",'
-                       b'"rules":[{"id":"x",' + rule_json + b'}]}')
+                       b'"rules":[' + rule_json + b']}')
                 result, report = self.run_atlas_bytes(image, raw, profile())
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(report['status'], 'invalid')
+                self.assertEqual(report['error']['code'], 'STUDIO_QA_SCHEMA')
 
     def test_transparent_colored_pixel_in_unused_cell_fails_alpha_rule(self):
         image = Image.new('RGBA', (16, 8))
