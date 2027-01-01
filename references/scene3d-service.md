@@ -112,6 +112,8 @@ and then applies each component's scene edit delta. It does not fabricate skinni
 or discard animation to produce a static demonstration. Source instancing may be
 materialized by the normalized native geometry; that and unsupported optional
 extension/light-camera proxy losses are reported, with original bytes retained.
+To read one import back out of a loaded project, use the
+[import reader](scene3d-import-capture.md).
 
 The importer generates a real 256-pixel geometry preview. Skinned imports use the
 native CPU triangle z-buffer/rest evaluator; static imports use an explicitly
