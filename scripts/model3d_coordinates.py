@@ -5,6 +5,7 @@ not ImportedModel/RigAsset, and never implies their transforms were converted.
 """
 from __future__ import annotations
 import copy
+import math
 import numbers
 import numpy as np
 from rig_errors import require
@@ -23,7 +24,7 @@ def _numeric(value, shape):
     if len(shape) > 1:
         return np.asarray([_numeric(row, shape[1:]) for row in value])
     require(all(isinstance(v, numbers.Real) and not isinstance(v, (bool, np.bool_))
-                and -1e100 <= v <= 1e100 and np.isfinite(v) for v in value),
+                and -1e100 <= v <= 1e100 and math.isfinite(v) for v in value),
             'MODEL3D_TRANSFORM', 'Coordinates must be bounded finite numbers, not booleans or strings.')
     return np.asarray(value, dtype=float)
 
