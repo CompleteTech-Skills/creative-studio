@@ -92,9 +92,11 @@ The top-left sheet corner in meters is `(-bleed_m, -bleed_m)`. By default
 the margin comes from the spec. A `bleed_m` override changes both the margin
 and the bleed distance. Each padded dimension rounds up to whole pixels.
 Pixel centers on shared scores belong to the panel on the right or below.
-Outside the blank, centers within the specified distance of a cut take
-the nearest cut's boundary RGBA, with panel ID order breaking ties. Creases
-never supply bleed. Blank and transparent panels keep their space.
+For each pixel center outside the blank and within the bleed distance, the
+compositor finds the closest point on the nearest cut. Panel ID order breaks
+ties between panels. It copies RGBA from the pixel in that panel whose center
+is closest to the cut point. Creases never supply bleed. Blank and transparent
+panels keep their space.
 
 Each input is limited to 2,000,000 pixels and each sheet to 32,000,000.
 The maximum side is 16,384 pixels for either. Choose a scale that samples

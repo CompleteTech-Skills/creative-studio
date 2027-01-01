@@ -87,10 +87,26 @@ class _Panel:
     columns: list[tuple[int, int]]
 
     def boundary_pixel(self, x, y):
+        """Find the panel pixel whose center is nearest the cut projection."""
         left, _, right, _ = self.box
         i = min(max(int(x), left), right - 1)
         top, bottom = self.columns[i - left]
-        return i, min(max(int(y), top), bottom - 1)
+        row = int(y)
+        j = min(max(row, top), bottom - 1)
+        if j == row or i + 1 == right:
+            return i, j
+
+        # The tab widens to the right, so columns to the left cannot help.
+        # The next column spans y and has a center within one row of it.
+        # Any farther column costs more than that in horizontal distance.
+        low, high = self.columns[i + 1 - left]
+        k = min(max(row, low), high - 1)
+        if k != j:
+            here = math.hypot(i + .5 - x, j + .5 - y)
+            adjacent = math.hypot(i + 1.5 - x, k + .5 - y)
+            if adjacent + _PIXEL_EPSILON < here:
+                return i + 1, k
+        return i, j
 
 
 def _panel(points, size):

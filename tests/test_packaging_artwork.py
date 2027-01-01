@@ -178,6 +178,25 @@ class ArtworkBleedTests(unittest.TestCase):
         self.assertEqual(sheet.getpixel((2 + 3, 2 + 10)), RED)
         self.assertEqual(sheet.getpixel((2 + 3, 2 + 9)), CLEAR)
 
+    def test_tapered_bleed_samples_nearest_pixel_to_cut_projection(self):
+        # Before the 3 px margin, (0.5, 12.5) projects to (0.974, 13.567)
+        # on the default taper. Pixel (1, 13) is closer than (0, 14).
+        # On the steep tab (0.5, 14.5) projects to (0.853, 14.588).
+        steep = {'glue_tab_width_m': .002, 'glue_tab_taper_m': .008}
+        for options, width, sample_y, source_y in [({}, 9, 12, 13), (steep, 2, 14, 14)]:
+            with self.subTest(options=options):
+                spec = build_fefco_0201_spec(.030, .018, .016, .002, **options)
+                image = Image.new('RGBA', (width, 20), RED)
+                row = source_y - 10  # The tab bounds start 10 mm below the flap tips.
+                image.putpixel((1, row), BLUE)
+                image.putpixel((1, image.height - 1 - row), GOLD)
+                sheet = compose_artwork(spec, {'glue_tab': image}, pixels_per_m=1000)
+                y = 3 + sample_y
+                self.assertEqual(sheet.getpixel((3, y)), BLUE)
+                self.assertEqual(sheet.getpixel((3, sheet.height - 1 - y)), GOLD)
+                # One row lower on the default taper, (0, 14) wins again.
+                self.assertEqual(sheet.getpixel((3, y + 1)), RED)
+
     def test_nearest_slot_cut_wins_and_shared_folds_are_reserved(self):
         spec = blank(4)
         art = {'front_top_flap': Image.new('RGBA', (3, 5), RED),
