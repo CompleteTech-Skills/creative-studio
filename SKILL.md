@@ -86,33 +86,18 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 ## Reference map
 
 - [End-vision entry points](references/end-vision-index.md): offline interfaces, dependencies and limits.
-
-- [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
-- [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
-- [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
-- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset)
-- [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
-- [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
-- [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
-- [Character decomposition](references/character-decomposition.md) and [optional foreground proposals](references/decomposition-foreground.md).
-- [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
-- [Squash, stretch and bend sprites](references/vfx2d-squash.md) with `scripts/vfx2d_squash.py`.
-- [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
-- [2D vector puppet clips](references/vector-clip2d-contracts.md) (validation only) `python scripts/vector_clip2d.py validate --file CLIP.json`.
-- [Portability and operations](references/portability-and-operations.md): limits, stale work, delegation, cleanup, schema migration, archives and restore.
-- See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
-- [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
-- [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
-- [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.
-- [Ten uses](references/additional-uses.md): inputs, semantics, constraints, commands and external requirements.
-- [Profiles and exports](references/profiles-and-exports.md), [QA rubric](references/qa-rubric.md), [Codex contract](references/codex-pet-contract.md), [default animation table](references/animation-rows.md).
-- [Traceability](references/traceability.md): L01–L10 / I01–I10 / U01–U10 and validation evidence.
-- [3D rigging](references/3d-rigging.md) covers contracts, commands, API, limits and troubleshooting. See also [wardrobe items and loadouts](references/wardrobe-contracts.md) and [importing native 3D frames into 2D runs](references/rig-2d-bridge.md).
-- [LookDev 3D LUTs](references/lookdev-cube-lut.md) covers `.cube` files, color encodings and generated looks.
-- [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
-- [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
-- [Silent video export](references/silent-video.md) covers PNG color checks and movie verification.
-- [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
+- [Workflow](references/workflow.md); [style catalog](references/style-catalog.md); [sources and identity](references/sources-and-identity.md).
+- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset); [extraction and review](references/extraction-and-review.md).
+- [Comic bubbles](references/vfx2d-bubbles.md); [2D particles](references/vfx2d-particles.md); [character decomposition](references/character-decomposition.md); [foreground proposals](references/decomposition-foreground.md); [2D compositor](references/vfx2d-compositor.md); [sprite squash and stretch](references/vfx2d-squash.md).
+- [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie profiles and 9-slice packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
+- [2D vector clips](references/vector-clip2d-contracts.md) (validation only): `python scripts/vector_clip2d.py validate --file CLIP.json`.
+- [Portability and operations](references/portability-and-operations.md): delegation, cleanup, migration and archives; [local artifact cache](references/studio-artifact-cache.md); [playback and extensions](references/playback-and-extensions.md).
+- [Character states](references/character-states.md); [state validation](references/character-state-validation.md); [ten uses](references/additional-uses.md).
+- [Profiles and exports](references/profiles-and-exports.md); [QA rubric](references/qa-rubric.md); [Codex contract](references/codex-pet-contract.md); [default animation table](references/animation-rows.md); [traceability](references/traceability.md).
+- [3D rigging](references/3d-rigging.md); [wardrobe items and loadouts](references/wardrobe-contracts.md); [native 3D frames into 2D runs](references/rig-2d-bridge.md).
+- [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md).
+- [Production contracts](references/production-contracts.md); [operations](references/production-operations.md); [rendering and editor handoff](references/production-rendering.md); [pilot recipe and migration](references/production-pilot.md); [production traceability](references/production-traceability.md); [current validation](references/production-validation.md); [demonstration index](examples/production-pilot/README.md).
+- [Silent video export](references/silent-video.md); [opt-in transparent PNG preparation](references/silent-video-composite.md) documents the compositing path.
 
 ## 3D document foundations
 

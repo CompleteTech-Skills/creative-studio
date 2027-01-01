@@ -82,6 +82,7 @@ class WardrobeContractTests(unittest.TestCase):
         for filename in (
             Path(__file__).name,
             "test_rig_wardrobe_loadout.py",
+            "test_rig_editor3d_commands.py",
             "test_rig_vfx_volume_fields.py",
             "test_rig_vfx_volumetrics_acceptance.py",
             "test_rig_vrm_humanoid.py",
@@ -523,7 +524,7 @@ class WardrobeContractTests(unittest.TestCase):
     def test_skill_links_rigging_wardrobe_and_lookdev_guides_once(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
-        for guide in ('3d-rigging.md', 'rig-2d-bridge.md', 'wardrobe-contracts.md', 'lookdev-cube-lut.md'):
+        for guide in ('3d-rigging.md', 'rig-2d-bridge.md', 'wardrobe-contracts.md', 'lookdev-cube-lut.md', 'silent-video-composite.md'):
             self.assertEqual(reference_map.count(f'](references/{guide})'), 1, guide)
 
     def test_guide_requires_self_contained_meshes(self):
