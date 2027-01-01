@@ -363,6 +363,57 @@ class MidiSynthTest(unittest.TestCase):
         np.testing.assert_allclose(mix_c[:, 0], mix_c[:, 1], rtol=0, atol=1e-12)
         np.testing.assert_allclose(mix_c[:, 0] ** 2 + mix_c[:, 1] ** 2, mix_l[:, 0] ** 2, rtol=0, atol=1e-12)
 
+    def test_steal_selection_release_and_ties(self):
+        patch = _additive_patch('p', max_voices=2, release=0.5)
+        part = _part('t', 'p.json')
+        cases = [
+            # Released note wins over an older held note.
+            ([_note(0, 1440, 71), _note(240, 240, 60), _note(720, 120, 67)], 60),
+            # Earliest release wins, even when it started later.
+            ([_note(0, 480, 71), _note(120, 240, 60), _note(600, 120, 67)], 60),
+            # Equal releases use earliest start before pitch.
+            ([_note(0, 480, 71), _note(120, 360, 60), _note(600, 120, 67)], 71),
+            # Equal starts use pitch before channel.
+            ([_note(0, 960, 71, channel=0), _note(0, 960, 60, channel=1),
+              _note(240, 120, 67)], 60),
+            # Equal starts and pitches use lowest channel.
+            ([_note(0, 960, 60, channel=0), _note(0, 960, 60, channel=1),
+              _note(240, 120, 67)], 60),
+        ]
+        for notes, expected in cases:
+            with self.subTest(notes=notes):
+                seq = _sequence([_track('t', notes)], length_ticks=1440)
+                voices = midi_synth._schedule_part(part, patch, notes, mc.Clock(seq), 8000, 42)
+                victims = [v for v in voices if v.steal_sample is not None]
+                self.assertEqual(len(victims), 1)
+                self.assertEqual(victims[0].pitch, expected)
+                if notes[0]['pitch'] == notes[1]['pitch']:
+                    self.assertEqual(victims[0].channel, 0)
+
+    def test_steal_fade_uses_contract_fall(self):
+        fade = 40
+        samples = midi_synth._apply_steal_fade(np.ones(50), 90, 100, fade)
+        self.assertEqual(samples[9], 1.0)
+        self.assertAlmostEqual(samples[10 + fade // 2], mc.fall(0.5), places=12)
+        self.assertEqual(samples[-1], mc.fall(39 / fade))
+        self.assertEqual(midi_synth._apply_steal_fade(np.ones(1), 140, 100, fade)[0], 0.0)
+
+    def test_noise_seed_survives_unrelated_notes_and_parts(self):
+        patch = _drum_patch('p')
+        notes = [_note(240, 60, 38, channel=9), _note(480, 60, 42, channel=9)]
+        part = _part('t', 'p.json', channel=9, pan=-1.0)
+        arr = _arrangement([part], sample_format='float32', peak_dbfs=None)
+        seq = _sequence([_track('t', notes)], length_ticks=960)
+        baseline = midi_synth.render_arrangement(arr, seq, [patch])
+        more_seq = _sequence([_track('t', [_note(0, 60, 36, channel=9)] + notes),
+                              _track('other', [])], length_ticks=960)
+        more_arr = _arrangement([_part('other', 'other.json'), part],
+                                sample_format='float32', peak_dbfs=None)
+        actual = midi_synth.render_arrangement(more_arr, more_seq, [patch, patch])
+        start = mc.Clock(seq).sample(240, arr['sample_rate'])
+        np.testing.assert_array_equal(actual[start:], baseline[start:])
+        self.assertGreater(np.max(np.abs(baseline[start:])), 0)
+
     def test_polyphony_limit_steals_oldest_voice_with_fade(self):
         sample_rate = 8000
         fade_samples = mc.sample_count(mc.STOLEN_VOICE_FADE_S, sample_rate)

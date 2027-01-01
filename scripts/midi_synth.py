@@ -11,8 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import io
+import json
 from pathlib import Path
-import struct
 import wave
 
 import numpy as np
@@ -27,6 +27,7 @@ from midi_contracts import (
     STRING,
     SUBTRACTIVE,
     check_arrangement,
+    fall,
     pan_gains,
     sample_count,
     velocity_gain,
@@ -52,7 +53,6 @@ class _ScheduledVoice:
     note_off_sample: int | None
     end_sample: int
     seed: int
-    note_index: int
     left_scale: float
     right_scale: float
     steal_sample: int | None = None
@@ -63,8 +63,9 @@ class _ScheduledVoice:
         return min(self.end_sample, self.steal_sample + fade_samples)
 
 
-def _derive_seed(arrangement_seed: int, part_index: int, note_index: int, pitch: int, start_sample: int) -> int:
-    payload = struct.pack('<QQQII', arrangement_seed & 0xFFFFFFFFFFFFFFFF, part_index, note_index, pitch, start_sample)
+def _derive_seed(arrangement_seed: int, track: str, channel: int, tick: int, pitch: int) -> int:
+    payload = json.dumps([arrangement_seed, track, channel, tick, pitch],
+                         ensure_ascii=True, separators=(',', ':')).encode('ascii')
     digest = hashlib.blake2b(payload, digest_size=8).digest()
     return int.from_bytes(digest, 'little')
 
@@ -78,7 +79,6 @@ def _positive_int(value: int, name: str) -> int:
 def _schedule_part(
     part: dict,
     patch: dict,
-    part_index: int,
     notes: list[dict],
     clock: Clock,
     sample_rate: int,
@@ -108,7 +108,7 @@ def _schedule_part(
     scheduled: list[_ScheduledVoice] = []
     active: list[_ScheduledVoice] = []
 
-    for note_index, note in enumerate(selected):
+    for note in selected:
         pitch = note['pitch']
         start_sample = clock.sample(note['tick'], sample_rate)
         if engine == DRUMS:
@@ -121,10 +121,17 @@ def _schedule_part(
         # Remove voices that have already finished by this note's onset.
         active = [voice for voice in active if voice.effective_end(fade_samples) > start_sample]
 
-        # Enforce max_voices deterministically by stealing the oldest non-stolen voice.
+        # Released voices give way first, followed by the oldest held voice.
         live = [voice for voice in active if voice.steal_sample is None]
         while len(live) >= max_voices:
-            victim = live.pop(0)
+            def priority(voice: _ScheduledVoice) -> tuple:
+                released = voice.note_off_sample is not None and voice.note_off_sample <= start_sample
+                return (0 if released else 1,
+                        voice.note_off_sample if released else voice.start_sample,
+                        voice.start_sample, voice.pitch, voice.channel)
+
+            victim = min(live, key=priority)
+            live.remove(victim)
             victim.steal_sample = start_sample
 
         voice = _ScheduledVoice(
@@ -135,8 +142,7 @@ def _schedule_part(
             start_sample=start_sample,
             note_off_sample=note_off_sample,
             end_sample=end_sample,
-            seed=_derive_seed(arrangement_seed, part_index, note_index, pitch, start_sample),
-            note_index=note_index,
+            seed=_derive_seed(arrangement_seed, part['track'], note['channel'], note['tick'], pitch),
             left_scale=left_scale,
             right_scale=right_scale,
         )
@@ -185,7 +191,7 @@ def _apply_steal_fade(mono: np.ndarray, block_start: int, steal_sample: int | No
     if not np.any(mask):
         return mono
     out = mono.copy()
-    gains = np.clip((fade_samples - rel[mask]) / fade_samples, 0.0, 1.0)
+    gains = np.fromiter((fall(int(i) / fade_samples) for i in rel[mask]), dtype=np.float64)
     out[mask] *= gains
     return out
 
@@ -291,10 +297,10 @@ def render_arrangement(
     tracks = {track['id']: track['notes'] for track in sequence['tracks']}
 
     all_voices: list[_ScheduledVoice] = []
-    for part_index, (part, patch) in enumerate(zip(arrangement['parts'], patches, strict=True)):
+    for part, patch in zip(arrangement['parts'], patches, strict=True):
         notes = tracks[part['track']]
         all_voices.extend(
-            _schedule_part(part, patch, part_index, notes, clock, sample_rate, arrangement['seed'])
+            _schedule_part(part, patch, notes, clock, sample_rate, arrangement['seed'])
         )
 
     total_work = sum(max(0, voice.effective_end(fade_samples) - voice.start_sample) for voice in all_voices)
