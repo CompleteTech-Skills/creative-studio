@@ -18,9 +18,19 @@ class RigCICoverageTests(unittest.TestCase):
             ('interoperability', 'test_rig_quantized_cubic_interpolation.py'),
             ('interoperability', 'test_rig_material_extension_import_roundtrip.py'),
             ('schema-math', 'test_rig_camera3d_lens_forward_oracle.py'),
+            ('schema-math', 'test_rig_editor3d_commands.py'),
+            ('schema-math', 'test_rig_vfx_volumetrics_acceptance.py'),
+            ('interoperability', 'test_rig_continuity_landmark_distance_geometry.py'),
+            ('studio-pack', 'test_rig_studio_pack_measurements.py'),
         ):
             with self.subTest(group=group, filename=filename):
                 self.assertEqual(groups[group].count(filename), 1)
+
+    def test_studio_pack_gate_runs_in_its_own_rig_job(self):
+        workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
+        studio_pack = workflow.split('  studio-pack:', 1)[1].split('  artifact-integrity:', 1)[0]
+        self.assertIn('python -m pip install -r requirements-rig-test.txt', studio_pack)
+        self.assertIn('python scripts/test_rig_gate.py studio-pack', studio_pack)
 
     def test_animation_gate_runs_both_independent_eyelid_tests(self):
         workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
