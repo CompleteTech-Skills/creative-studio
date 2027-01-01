@@ -1,10 +1,12 @@
 """Sheet registration, folded reading direction and cut coverage on a real blank."""
 
+from contextlib import chdir
 import io
 import json
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -67,19 +69,35 @@ class ArtworkOrientationTests(unittest.TestCase):
                                 self.assertEqual(sheet.getpixel(p), art.getpixel((i, j)))
                     self.assertEqual(sheet.getpixel((41, 15)), CLEAR)
 
+    def test_reference_example_keeps_outside_print_outward(self):
+        path = Path(__file__).resolve().parents[1] / 'references' / 'packaging-slotted-box.md'
+        example = path.read_text(encoding='utf-8').split('```python\n', 1)[1].split('```', 1)[0]
+        scope = {}
+        with TemporaryDirectory() as directory, chdir(directory):
+            letter_f().save('front.png')
+            letter_f().save('lid.png')
+            exec(compile(example, str(path), 'exec'), scope)
+
+        folded = evaluate_panels(scope['spec']['panel_tree'], scope['angles'], unit_scale=1)
+        # The front faces +Y. The back must sit behind it and the lid fold toward it.
+        self.assertEqual(direction(folded['front'][1], folded['back'][0]), (0, -1, 0))
+        lid = folded['back_top_flap']
+        self.assertEqual(direction(lid[3], lid[0]), (0, 1, 0))
+        self.assertEqual(scope['turn'], 180)
+
     def test_folded_letter_reads_up_with_correct_handedness(self):
         spec = blank()
-        walls = {'right': QUARTER, 'back': QUARTER}
+        walls = {'right': -QUARTER, 'back': -QUARTER}
         # Independently locate the printed F's three landmarks on the folded corners.
         cases = [
             ('front', {}, 'outside', (0, 0, -1), (1, 0, 0)),
-            ('front_top_flap', {'front_top_flap': QUARTER}, 'outside', (0, 1, 0), (1, 0, 0)),
-            ('front_top_flap', {'front_top_flap': math.pi}, 'inside', (0, 0, 1), (-1, 0, 0)),
+            ('front_top_flap', {'front_top_flap': -QUARTER}, 'outside', (0, -1, 0), (1, 0, 0)),
+            ('front_top_flap', {'front_top_flap': -math.pi}, 'inside', (0, 0, 1), (-1, 0, 0)),
             ('back', walls, 'outside', (0, 0, -1), (-1, 0, 0)),
             ('back', walls, 'inside', (0, 0, -1), (1, 0, 0)),
-            ('back_top_flap', {**walls, 'back_top_flap': QUARTER}, 'outside', (0, 1, 0), (1, 0, 0)),
-            ('right_top_flap', {**walls, 'right_top_flap': QUARTER}, 'outside', (0, 1, 0), (1, 0, 0)),
-            ('right_top_flap', {**walls, 'right_top_flap': QUARTER}, 'inside', (0, 1, 0), (-1, 0, 0)),
+            ('back_top_flap', {**walls, 'back_top_flap': -QUARTER}, 'outside', (0, -1, 0), (1, 0, 0)),
+            ('right_top_flap', {**walls, 'right_top_flap': -QUARTER}, 'outside', (0, 1, 0), (-1, 0, 0)),
+            ('right_top_flap', {**walls, 'right_top_flap': -QUARTER}, 'inside', (0, 1, 0), (1, 0, 0)),
         ]
         for name, angles, side, up, right in cases:
             with self.subTest(name=name, angles=angles, side=side):

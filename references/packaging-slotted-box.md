@@ -60,8 +60,8 @@ from packaging_dieline import build_fefco_0201_spec
 
 spec = build_fefco_0201_spec(.200, .120, .100, .003, bleed_m=.003)
 lid = 'back_top_flap'
-angles = {'right': pi/2, 'back': pi/2, lid: pi/2}
-turn = rotation_for_up(spec, lid, angles, (0, 1, 0))
+angles = {'right': -pi/2, 'back': -pi/2, lid: -pi/2}
+turn = rotation_for_up(spec, lid, angles, (0, -1, 0))
 with Image.open('front.png') as front, Image.open('lid.png') as top:
     outside = compose_artwork(spec, {'front': front, lid: top},
                               rotations={lid: turn}, pixels_per_m=4000)
@@ -82,8 +82,11 @@ including the tapered tab. Omitted panels remain transparent.
 To choose a turn from a fold, pass `rotation_for_up` the same `side`, signed
 radians about the directed hinges and the desired world-space up vector.
 It uses `packaging_fold3d.evaluate_panels` to follow the parent chain and
-rejects directions that no quarter turn can reach. In the example the lid
-needs a 180° print rotation to point toward +Y after the three folds.
+rejects directions that no quarter turn can reach. The flat sheet's outside
+faces +Y. With this dieline's hinge directions, negative angles on the
+right wall, back wall and top flap keep the outside print facing outward.
+The unrotated lid artwork then points toward +Y, so the example turns it
+180° to point toward -Y.
 
 The top-left sheet corner in meters is `(-bleed_m, -bleed_m)`. By default
 the margin comes from the spec. A `bleed_m` override changes both the margin
