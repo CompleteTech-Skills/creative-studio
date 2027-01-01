@@ -23,7 +23,15 @@ _REVIEW_FIELDS = frozenset({
     'production_approved', 'visual_approved', 'production_artwork_approved',
     'approved_artwork', 'visual_approval', 'production_visual_approval',
     'artistic_approval', 'semantic_approval', 'review_approval', 'grants_approval',
-    'new_approval_recorded', 'production_art_acceptance', 'reviewed', 'base_reviewed',
+    'new_approval_recorded', 'production_approval', 'production_art_approval',
+    'artwork_approval', 'human_approval', 'licensing_approval',
+    'production_or_human_approval', 'review_or_production_approval',
+    'accepted', 'production_acceptance', 'production_art_acceptance',
+    'production_artwork_accepted', 'new_production_artwork_accepted',
+    'reviewed', 'base_reviewed', 'base_review', 'independent_review',
+    'artistic_review', 'semantic_review', 'semantic_status', 'content_review',
+    'production_review', 'production_visual_review', 'caption_review_performed',
+    'new_visual_review_performed',
     'human_review', 'visual_review', 'visually_reviewed', 'visual_review_performed',
     'review_state', 'approval_status', 'approval',
 })
@@ -97,6 +105,9 @@ def _claims_review(key, value):
         return isinstance(value, str) and value.strip().casefold() in ('approved', 'reviewed')
     if key not in _REVIEW_FIELDS:
         return False
+    # State catalogs use semantic_review for a checklist of instructions.
+    if key == 'semantic_review' and isinstance(value, list):
+        return any(_claims_review(key, item) for item in value)
     if isinstance(value, str):
         value = value.strip().casefold()
         if key == 'visual_review' and value in ('recorded-production-review', 'current-fixture-gate'):

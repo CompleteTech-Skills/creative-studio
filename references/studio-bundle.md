@@ -71,12 +71,19 @@ requires null ledger `review` metadata. It reserves the keys `fixture`,
 `fixture_mode`, `hatchFixture`, `review`, `review_status` and `approved` at
 every level of transforms, regardless of case or value.
 
-The exporter also rejects explicit review or approval claims, including
-`production_approved`, `visual_approved` or `production_artwork_approved` set
-to true, `review_state` set to `approved` and `visual_review` set to
-`recorded-production-review` or `current-fixture-gate`. False approval flags,
-a pending `review_state` and `visual_review` values of `pending` or
-`not-performed` leave the member `unreviewed`.
+The exporter also checks known Studio fields for explicit acceptance,
+approval or review claims at every level of transforms. For example, it
+rejects `accepted`, `production_artwork_accepted`, `production_approved`,
+`visual_approved` or `production_artwork_approved` set to true. The same
+applies to `artistic_review`, `semantic_review`, `content_review`,
+`independent_review`, `base_review` and `production_review`. It also rejects
+`review_state` set to `approved` and `visual_review` set to
+`recorded-production-review` or `current-fixture-gate`.
+
+False flags, pending reviews and `visual_review` set to `not-performed`
+leave the member `unreviewed`. A `semantic_review` checklist may contain
+instructions, but an explicit claim such as `approved` in the list stops
+the export.
 
 `reproducible_archive.pack` writes the ZIP from private copies, with its
 standard limits of 10,000 members and 1 GiB uncompressed including the

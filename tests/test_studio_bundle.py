@@ -160,11 +160,22 @@ class StudioBundleTests(unittest.TestCase):
             dict(transforms={'nested': [{'Visual_Review': ' CURRENT-FIXTURE-GATE '}]}),
             dict(transforms={'approval_status': 'reviewed'}),
             dict(transforms={'production_approved': 'true'}),
+            dict(transforms={'nested': [{'Production_Artwork_Accepted': ' ACCEPTED '}]}),
+            dict(transforms={'base_review': {'canonical_hash': 'a' * 64}}),
+            dict(transforms={'semantic_review': ['approved']}),
+            dict(transforms={'semantic_status': 'approved'}),
         ]
         for flag in ('production_approved', 'visual_approved', 'production_artwork_approved',
                      'approved_artwork', 'visual_approval', 'production_visual_approval',
                      'artistic_approval', 'semantic_approval', 'review_approval',
                      'grants_approval', 'new_approval_recorded', 'production_art_acceptance',
+                     'accepted', 'production_acceptance', 'production_artwork_accepted',
+                     'new_production_artwork_accepted', 'production_approval',
+                     'production_art_approval', 'artwork_approval', 'human_approval',
+                     'licensing_approval', 'production_or_human_approval', 'review_or_production_approval',
+                     'artistic_review', 'semantic_review', 'content_review', 'independent_review',
+                     'base_review', 'production_review', 'production_visual_review',
+                     'caption_review_performed', 'new_visual_review_performed',
                      'reviewed', 'base_reviewed', 'human_review', 'visual_review',
                      'visually_reviewed', 'visual_review_performed'):
             claims.append(dict(transforms={flag: True}))
@@ -180,6 +191,11 @@ class StudioBundleTests(unittest.TestCase):
     def test_non_approvals_in_transforms_preserve_unreviewed_status(self):
         (self.root / self.receipts['mesh']).unlink()
         self.record(self.mesh, transforms={'production_approved': False, 'visual_approved': False,
+                                           'production_artwork_accepted': False, 'accepted': False,
+                                           'artistic_review': 'not-performed', 'base_review': None,
+                                           'independent_review': 'pending', 'production_review': 'not-performed',
+                                           'content_review': 'Review content before use.',
+                                           'semantic_review': ['Check that the pose communicates rest.'],
                                            'review_state': 'pending', 'status': 'complete',
                                            'visual_review': 'pending',
                                            'nested': [{'visual_review': 'not-performed'}],
