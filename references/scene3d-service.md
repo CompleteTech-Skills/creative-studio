@@ -221,8 +221,9 @@ active native bindings. The evaluator checks exact native manifest and clip
 digests and captures each selected source once after project verification.
 The result reports the sampling status and which nodes have evaluated geometry.
 Camera matrices and exact material pins are available separately through
-`camera_matrices()` and `resolve_materials()`. Pose bindings, path bindings,
-physical-light extensions and automatic camera framing return a typed refusal.
+`camera_matrices()` and `resolve_materials()`. Pose bindings, path bindings and
+physical-light extensions return a typed refusal. Read-only automatic framing
+is documented in [Scene3D camera framing](camera3d-framing.md).
 
 The interoperability gate includes the [shot evaluator tests](../tests/test_rig_scene3d_evaluate.py).
 They cover a hash-locked project reopen, fractional native clip replay, imported
