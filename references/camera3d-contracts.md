@@ -35,7 +35,7 @@ scheduler. `camera3d_math` imports NumPy and rig mathematics lazily, so normal
 
 ## Versioned contract families
 
-Sixteen closed root documents have integer `schema_version: 1`, explicit
+Seventeen closed root documents have integer `schema_version: 1`, explicit
 `kind: camera3d-*`, stable camera-local ID and exact semantic version:
 
 | Kind | Responsibility |
@@ -56,6 +56,7 @@ Sixteen closed root documents have integer `schema_version: 1`, explicit
 | evaluated | Exact sample identity, world/view/projection matrices, resolved optical parameters and dependencies |
 | render | Raster resolution, pixel aspect, gate fit, overscan, encoding and pixel budget |
 | registry | Bounded list of exact resource-file references |
+| catalog | Exact camera versions, which are enabled, and which is active: [guide](camera3d-sequencing.md) |
 
 Definitions live in `camera3d_contracts.py`. Generated schemas contain only the
 transitively required definitions. Runtime semantic validation additionally checks
