@@ -10,9 +10,10 @@ from vfx_godrays_blender import blocker_intersects_frustum
 
 
 class SchemaMathGateTests(unittest.TestCase):
-    def test_schema_math_registers_gobo_volumetrics_and_robotics_once(self):
+    def test_schema_math_registers_merged_suites_once(self):
         from test_rig_gate import GROUPS
         for suite in ('test_rig_godray_placement.py',
+                      'test_rig_editor3d_commands.py',
                       'test_rig_vfx_volumetrics_acceptance.py',
                       'test_rig_robotics_mjcf_sdf.py'):
             with self.subTest(suite=suite):
