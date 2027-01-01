@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Unified sprite and rig review</title>
+  <style>
+    :root { color-scheme: light; font: 15px/1.45 system-ui, sans-serif; color: #202630; background: #edf0f4; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header, main { max-width: 1440px; margin: auto; padding: 1rem; }
+    header { display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
+    h1 { font-size: 1.35rem; margin: 0; }
+    #playback-state { color: #465263; }
+    main { display: grid; gap: 1rem; }
+    .controls, .panel, .provenance { background: white; border: 1px solid #ccd3dc; border-radius: .5rem; padding: 1rem; }
+    .controls { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+    label { font-weight: 600; }
+    button, select, input { font: inherit; }
+    button { padding: .4rem .8rem; }
+    #seek { flex: 1 1 12rem; }
+    .panels { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(300px, 1.4fr); gap: 1rem; }
+    .panel h2, .provenance h2 { margin: 0 0 .65rem; font-size: 1rem; }
+    #sprite-stage { min-height: 240px; display: grid; place-items: center; overflow: hidden; background: #f7f8fa; border: 1px solid #e0e4e9; }
+    #sprite-frame { overflow: hidden; background: #fff; }
+    #sprite { display: block; max-width: none; image-rendering: pixelated; }
+    #missing-clip { margin: .65rem 0 0; color: #8b2f20; font-weight: 600; }
+    #rig-frame { width: 100%; height: min(58vh, 560px); min-height: 300px; border: 1px solid #e0e4e9; background: #15191f; }
+    .provenance-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+    .provenance p { margin: .3rem 0; overflow-wrap: anywhere; }
+    code { font-size: .9em; }
+    @media (max-width: 760px) { .panels, .provenance-grid { grid-template-columns: 1fr; } #rig-frame { height: 50vh; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Sprite and rig review</h1>
+    <span id="playback-state" role="status" aria-live="polite">Loading review bundle…</span>
+  </header>
+  <main>
+    <section class="controls" aria-label="Playback controls">
+      <label for="state">State</label>
+      <select id="state" aria-label="Review state"></select>
+      <button id="play" type="button">Play</button>
+      <button id="pause" type="button">Pause</button>
+      <label for="seek">Seek</label>
+      <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Playback position">
+      <output id="position" for="seek">0 ms</output>
+    </section>
+    <section class="panels" aria-label="Synchronized review">
+      <article class="panel">
+        <h2>Sprite cell</h2>
+        <div id="sprite-stage"><div id="sprite-frame"><img id="sprite" alt="Current sprite cell"></div></div>
+        <p id="missing-clip" hidden role="alert">This state has no matching rig clip. Sprite playback is available; rig playback is unavailable.</p>
+      </article>
+      <article class="panel">
+        <h2>Rig viewer</h2>
+        <iframe id="rig-frame" title="Bundled rig viewer" src="review-ui/index.html" loading="eager"></iframe>
+      </article>
+    </section>
+    <section class="provenance-grid" aria-label="Asset provenance">
+      <article class="provenance">
+        <h2>2D provenance</h2>
+        <div id="sprite-provenance"><p>Loading atlas and profile provenance…</p></div>
+      </article>
+      <article class="provenance">
+        <h2>3D provenance</h2>
+        <div id="rig-provenance"><p>Loading rig provenance…</p></div>
+      </article>
+    </section>
+  </main>
+  <script type="module" src="sync.js"></script>
+</body>
+</html>
