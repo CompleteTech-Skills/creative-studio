@@ -75,6 +75,14 @@ class AtlasCliIntegration(unittest.TestCase):
         self.assertIn("the rubric's `evidence_scope` (`fixture_gate` or `production_visual_review`)", index)
         self.assertIn('never grants visual approval', index)
 
+    def test_end_vision_index_lists_dispatcher_and_atlas_commands(self):
+        index = (ROOT / 'references' / 'end-vision-index.md').read_text(encoding='utf-8')
+        section = index.split('## Studio and review', 1)[1].split('\n## ', 1)[0]
+        for command in ('studio.py capabilities', 'studio.py doctor --json',
+                        'studio_qa.py capabilities', 'studio_qa.py atlas --atlas sheet.png --rubric rubric.json'):
+            self.assertIn(f'python scripts/{command}', section.splitlines())
+        self.assertIn('--profile profile.json', section)
+
     def test_exact_thresholds_pass_and_keep_evidence_scope(self):
         image = Image.new('RGBA', (16, 8))
         ImageDraw.Draw(image).rectangle((2, 2, 5, 5), fill=(255, 0, 0, 255))
