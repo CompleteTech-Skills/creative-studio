@@ -1409,7 +1409,7 @@ class BlenderBackend:
         with ExitStack() as unprepared:
             with defer_termination():
                 workspace = reserve(prefix='hatch-physics-prepared-')
-                unprepared.callback(workspace.close)
+                unprepared.callback(workspace.rollback)
             root = workspace.path
             inputs = root / 'inputs'
             inputs.mkdir(mode=0o700)
@@ -1447,6 +1447,9 @@ class BlenderBackend:
         require(isinstance(value, (PreparedSimulation, SimulationResult)) and value.token in self._owned,
                 'PHYSICS_OWNERSHIP', 'Only this adapter instance may execute/clean its own prepared attempt.')
         owner = self._owned[value.token]
+        if 'workspace' in owner:
+            require(owner['workspace'].active, 'PHYSICS_OWNERSHIP',
+                    'Only the preparing process owns this workspace.')
         if isinstance(value, PreparedSimulation):
             require(value is owner['prepared'] and value == owner['prepared_snapshot'],
                     'PHYSICS_OWNERSHIP', 'Prepared record was substituted or modified.')
@@ -1642,7 +1645,7 @@ class BlenderBackend:
         with defer_termination():
             owner = self._owner(value)
             owner['workspace'].close()
-            self._owned.pop(value.token)
+            self._owned.pop(value.token, None)
             self._results.pop(value.token, None)
             self._attempted.discard(value.token)
 

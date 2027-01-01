@@ -218,14 +218,18 @@ Each prepared workspace also holds a private advisory lock from allocation
 through preparation, ownership transfer, idle time, simulation and cleanup. A
 later allocation scans only the same temporary parent and reclaims a directory
 when its lock can be acquired and its private marker confirms the current user
-and directory identity. Missing or ambiguous markers, links and substituted
+and directory identity. The collector reads one complete record of at most
+512 bytes, rejects duplicate fields and checks the locked marker against its
+name again before removal. Missing or ambiguous markers, links and substituted
 directories are left untouched. Collectors coordinate by locking the temporary
 parent directory itself, leaving no persistent collector file there. If that
-lock is unavailable, allocation continues without reclaiming on that call. The lock
-metadata is stored beside the workspace,
-outside solver inputs and outputs. This recovery applies only to prepared
-workspaces; destination-side publication staging and worker termination behavior
-are unchanged.
+lock is unavailable, allocation continues without reclaiming on that call.
+The lock metadata stays beside the workspace, outside solver inputs and outputs.
+Forked children drop the inherited locks and cannot use the parent's prepared
+handle. If explicit cleanup fails to remove the owned directory, it raises an
+error and retains the lease so the caller can retry with the same handle.
+Recovery covers only prepared workspaces. Destination-side publication staging
+and worker termination behavior are unchanged.
 
 On POSIX, `SIGTERM` and `SIGHUP` on the command line stop the worker and remove
 its workspace, like Ctrl+C. The exit status reflects the signal. After a hard
