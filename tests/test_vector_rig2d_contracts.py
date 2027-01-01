@@ -172,6 +172,17 @@ class ContractTests(ContractCase):
 
 
 class RigTests(ContractCase):
+    def test_capabilities_document_does_not_call_working_nine_slice_packing_contract_only(self):
+        rows = (ROOT / 'docs' / 'capabilities.md').read_text(encoding='utf-8').splitlines()
+        vector_row = next(row for row in rows if 'shape keys across unequal segment counts' in row)
+        self.assertIn('Lottie profiles remain contract-only.', vector_row)
+        self.assertNotIn('nine-slice packs remain contract-only', vector_row)
+
+    def test_capabilities_report_shape_key_interpolation_as_implemented(self):
+        report = vector_rig2d.capabilities()
+        self.assertIn('shape-key-interpolation', report['implemented'])
+        self.assertNotIn('path-morphing', report['not_implemented'])
+
     def test_bone_parents_form_a_forest_in_any_order(self):
         value = rig()
         value['bones'].reverse()
@@ -466,7 +477,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((0, value), self.run_cli('capabilities'))
         self.assertEqual(value['contracts'], list(KINDS))
         self.assertIn('svg-binding', value['implemented'])
-        self.assertIn('path-morphing', value['not_implemented'])
+        self.assertIn('shape-key-interpolation', value['implemented'])
+        self.assertNotIn('path-morphing', value['not_implemented'])
         self.assertIn('lottie-export', value['not_implemented'])
         self.assertIn('multi-dpi-baking', value['implemented'])
         self.assertIn('nine-slice-packing', value['implemented'])
