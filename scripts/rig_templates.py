@@ -151,14 +151,19 @@ def generate_skeleton(geometry: Geometry, template: dict | str, *, landmarks=Non
             if parts:
                 points = np.concatenate([m.positions for m in parts])
                 mean = points.mean(axis=0)
-                _, _, axes = np.linalg.svd(points-mean, full_matrices=False)
-                direction = axes[0]
-                if np.dot(direction, tail-head) < 0:direction = -direction
-                projection = (points-mean) @ direction
-                if projection.max()-projection.min() > 1e-6:
+                # Keep the optional quality module isolated from code paths
+                # that preserve existing rigs or use authored landmarks.
+                from rig_landmark_quality import reliable_oriented_axis
+                direction = reliable_oriented_axis(points, tail-head)
+                if direction is not None:
+                    projection = (points-mean) @ direction
+                    spread = float(projection.max()-projection.min())
+                else:
+                    spread = 0.
+                if direction is not None and np.isfinite(spread) and spread > 0:
                     head = mean+direction*np.quantile(projection, .08)
                     tail = mean+direction*np.quantile(projection, .92)
-                origin = dict(source='semantic-part', reference='Centerline of imported semantic region '+bone['id'], confidence=.7)
+                    origin = dict(source='semantic-part', reference='Centerline of imported semantic region '+bone['id'], confidence=.7)
         spec.update(head=head.tolist(), tail=tail.tolist())
         evidence[bone['id']] = origin;specs.append(spec)
     skeleton = skeleton_from_heads(specs, identifier=character_id+'-skeleton')
