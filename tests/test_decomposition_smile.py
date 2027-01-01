@@ -108,8 +108,7 @@ class SmileProposalTests(unittest.TestCase):
             return classifier(module, payload, name)
         with mock.patch.dict(sys.modules, {'cv2': fake_cv2, 'numpy': fake_numpy}), \
              mock.patch.object(analysis, '_capture_model', return_value=(self.model, self.captured)), \
-             mock.patch.object(analysis, '_classifier_from_xml', side_effect=recording_classifier), \
-             mock.patch.object(analysis, '_source_image', return_value=Image.new('RGB', (80, 60))):
+             mock.patch.object(analysis, '_classifier_from_xml', side_effect=recording_classifier):
             analysis._worker(self.root, job['job'])
         folder = self.root / 'analysis-jobs' / job['job']
         return json.loads((folder / 'worker-response.json').read_text()), loaded
