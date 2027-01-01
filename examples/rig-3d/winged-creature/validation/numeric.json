@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kind": "hatch-3d-rig-validation",
-  "rig_sha256": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f",
+  "rig_sha256": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2",
   "ok": true,
   "metrics": {
     "hierarchy_cycles": 0,
@@ -12,12 +12,18 @@
     "weight_sum_max_error": 2.220446049250313e-16,
     "bind_pose_max_error_m": 4.440892098500626e-16,
     "nonfinite_vertices": 0,
+    "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/clip_version": "1.0.0",
+    "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/max_error_rad": 6.750315488012631e-16,
+    "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/samples": 153,
+    "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/converged": true,
     "max_vertex_displacement_m": 0.8909119336911907,
     "distinct_sampled_poses": 27,
     "clips": 6,
     "contact_tolerance_m": 0.01,
-    "max_contact_error_m": 4.996003610813204e-16,
-    "max_planted_drift_m": 6.849500233248632e-16
+    "max_contact_error_m": 5.474255194514172e-16,
+    "max_planted_drift_m": 5.551115123125783e-16,
+    "max_contact_orientation_error_rad": 6.750315488012631e-16,
+    "orientation_samples": 153
   },
   "checks": [
     {
@@ -83,8 +89,8 @@
     {
       "name": "contacts",
       "status": "passed",
-      "message": "Measured IK endpoint error and planted world-space drift.",
-      "value": 6.849500233248632e-16
+      "message": "Measured IK endpoint error, planted world-space drift and required final orientation/convergence.",
+      "value": 5.551115123125783e-16
     },
     {
       "name": "animated-geometry",
@@ -100,5 +106,5 @@
     }
   ],
   "artifacts": [],
-  "created_at": "2026-10-20T10:57:01Z"
+  "created_at": "2026-12-30T22:16:34Z"
 }

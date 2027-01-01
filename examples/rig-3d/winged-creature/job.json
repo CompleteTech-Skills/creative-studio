@@ -2,8 +2,8 @@
   "schema_version": 1,
   "kind": "hatch-3d-rig-job",
   "id": "demo-winged-creature",
-  "status": "roundtrip-verified",
-  "rig_sha256": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f",
+  "status": "animation-ready",
+  "rig_sha256": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2",
   "steps": {},
   "limits": {
     "source_bytes": 268435456,
@@ -29,6 +29,11 @@
       "operation": "import",
       "at": "2026-10-20T10:49:52Z",
       "signature": "7a46570952eb8c2f29862d2197c6d73f6661f91e25485f31b9f0a4b80973993c"
+    },
+    {
+      "operation": "reauthor-walk-contact-poles",
+      "at": "2026-12-30T22:16:18Z",
+      "signature": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2"
     }
   ]
 }

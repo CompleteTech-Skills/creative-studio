@@ -31,10 +31,12 @@ The humanoid is retargeted to proportions `(0.82, 1.18, 1.0)` relative to the or
 | --- | ---: | ---: | ---: |
 | Humanoid | 0.000974066 m | 0.000523490 m | 8,928 |
 | Quadruped | 0.000480533 m | 0.000238187 m | 5,760 |
-| Winged creature | 0.000091438 m | 0.000088368 m | 8,064 |
+| Winged creature | 0.000091512 m | Pending for revision 1.0.4 | |
 | Robot | 0.000016416 m | 0.000000053 m | 1,584 |
 
 Blender 4.5.3 LTS imports the real GLB, preserves editable armatures, vertex groups, armature modifiers, actions and shape keys, saves the project, reopens it in a new process, evaluates representative times from every clip and exports another animated GLB. The largest measured difference is less than 1 mm; the declared acceptance threshold is 1 cm. Continuous native contact/constraint evaluation and sampled portable animation explain bounded differences. Reports retain the exact sample coordinates, file hashes and tool version.
+
+The winged creature's walk was written again as revision 1.0.4, so that its keys agree with its live foot contacts. Its other clips are unchanged. The browser comparison of that revision still has to run, so [acceptance.json](../examples/rig-3d/acceptance.json) has no Three.js result for it.
 
 Three.js 0.180.0 runs in Chromium 140.0.7339.16 and evaluates three nonuniform times per clip, sampling up to 16 vertices per mesh. Browser automation also operates play/pause, frame step, skeleton and weight overlays, IK editing, reduced motion, and available facial expressions including neutral release. These are actual WebGL asset loads and deformed-vertex comparisons.
 

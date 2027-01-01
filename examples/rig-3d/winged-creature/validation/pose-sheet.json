@@ -1,7 +1,7 @@
 {
   "path": "preview/pose-sheet.png",
-  "sha256": "a4c22c3dfb03f1cb55a397d087832f13dd499da34af7878675edfd2352b4c548",
-  "rig_sha256": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f",
+  "sha256": "3fca64ae81a82a121b394838b395dd8297e83fb8c20e0226bdd0cbd6c4053ac9",
+  "rig_sha256": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2",
   "samples": [
     {
       "clip": "combined",

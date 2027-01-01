@@ -3,7 +3,7 @@
   "uri": "character.glb",
   "mimeType": "model/gltf-binary",
   "validatorVersion": "2.0.0-dev.3.10",
-  "validatedAt": "2026-10-20T10:57:19.899Z",
+  "validatedAt": "2026-12-30T22:16:58.070Z",
   "issues": {
     "numErrors": 0,
     "numWarnings": 0,
@@ -36,6 +36,6 @@
     "maxInfluences": 4,
     "maxAttributes": 4
   },
-  "asset_sha256": "2370fb09870c33a157c6dabbeb8179fe74d00969cb80a149e54c0fac1b3b2e31",
+  "asset_sha256": "172e8285af83df60da5906c72fd39bbb4747c543189dbaaa3ed68a152854fca9",
   "ok": true
 }
