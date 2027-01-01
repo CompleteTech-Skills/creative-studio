@@ -543,6 +543,11 @@ def _native_enrollment(root, data, *, recovery=False):
     return dict(run_id=data['run_id'], run_location_sha256=object_hash(str(Path(root).resolve())),
                 request_sha256=request_hash)
 
+
+def _native_policy_digest(config):
+    """Hash the complete validated enrollment config, excluding its own seal."""
+    return object_hash({key: value for key, value in config.items() if key != 'policy_sha256'})
+
 def _read_native_owner(path):
     """Read a bounded owner association and its monotonic enrollment identities."""
     value = decode_json(_read(path, NATIVE_OWNER_FILE))
@@ -555,13 +560,17 @@ def _read_native_owner(path):
           'BINDING', 'Native enrollment inventory is missing or exceeds its bound.')
     identities, locations = set(), set()
     for entry in enrollments:
-        _need(isinstance(entry, dict) and set(entry) == {
-            'run_id', 'run_location_sha256', 'request_sha256'},
+        _need(isinstance(entry, dict) and set(entry) in ({
+            'run_id', 'run_location_sha256', 'request_sha256'}, {
+            'run_id', 'run_location_sha256', 'request_sha256', 'policy_sha256'}),
             'BINDING', 'Malformed native enrollment identity.')
         _id(entry['run_id'])
         _need(all(isinstance(entry[key], str) and re.fullmatch(r'[0-9a-f]{64}', entry[key])
                   for key in ('run_location_sha256', 'request_sha256')),
               'BINDING', 'Malformed native enrollment digest.')
+        _need('policy_sha256' not in entry or (isinstance(entry['policy_sha256'], str) and
+              re.fullmatch(r'[0-9a-f]{64}', entry['policy_sha256'])),
+              'BINDING', 'Malformed native policy digest.')
         _need(entry['run_id'] not in identities and entry['run_location_sha256'] not in locations,
               'BINDING', 'Native enrollment identities cannot be replaced or duplicated.')
         identities.add(entry['run_id']); locations.add(entry['run_location_sha256'])
@@ -569,7 +578,8 @@ def _read_native_owner(path):
 
 
 @_host_errors('Cannot use the native owner association')
-def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollment=None):
+def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollment=None,
+                          allow_legacy_enrollment=False):
     """One ledger association; enrollment append requires existing Hatch ownership."""
     import hatch
     expected = _native_owner_identity(owner, ledger_root, genesis)
@@ -586,7 +596,12 @@ def _native_owner_binding(owner, ledger_root, genesis, *, create=False, enrollme
         matches = [entry for entry in enrollments if entry['run_id'] == enrollment['run_id']
                    or entry['run_location_sha256'] == enrollment['run_location_sha256']]
         if matches:
-            _need(matches == [enrollment], 'BINDING', 'Native enrollment identity cannot be replaced.')
+            _need(len(matches) == 1, 'BINDING', 'Native enrollment identity cannot be replaced.')
+            stored_enrollment = matches[0]
+            legacy = set(stored_enrollment) == {'run_id', 'run_location_sha256', 'request_sha256'}
+            _need(stored_enrollment == enrollment or (allow_legacy_enrollment and legacy and
+                  all(stored_enrollment[key] == enrollment[key] for key in stored_enrollment)),
+                  'BINDING', 'Native enrollment identity or policy cannot be replaced.')
         else:
             _need(create, 'BINDING', 'Native accounting enrollment is missing from its owner.')
             _need(len(enrollments) < MAX_RESERVATIONS, 'BINDING', 'Native enrollment inventory is full.')
@@ -667,9 +682,13 @@ def bind_native_budget(root, ledger_root, *, owner_root=None, provider, estimate
         config.update(run_id=data['run_id'], fixture=data['fixture_mode'],
                       request_sha256=hatch.digest(root / 'pet_request.json'),
                       run_location_sha256=object_hash(str(root)))
+        config['policy_sha256'] = _native_policy_digest(config)
         existing = data.get('director_budget')
         if existing is not None:
-            _need(existing == config, 'BINDING', 'Native accounting policy cannot be replaced.')
+            legacy_config = 'policy_sha256' not in existing
+            _need(existing == config or (legacy_config and
+                  existing == {key: value for key, value in config.items() if key != 'policy_sha256'}),
+                  'BINDING', 'Native accounting policy cannot be replaced.')
         else:
             _need(not any(entry.get('event') == 'claim' for job in data['jobs'] for entry in job['history']),
                   'BINDING', 'Opt in before the first native claim; existing expenditure cannot be invented.')
@@ -692,8 +711,12 @@ def bind_native_budget(root, ledger_root, *, owner_root=None, provider, estimate
                 previous = NativeBudget(bound, bound_data)
                 _need(previous.owner == owner and previous.ledger.root == ledger_root,
                       'BINDING', 'Existing project acquisition uses a different ledger.')
+        enrollment = _native_enrollment(root, data)
+        if existing is None or 'policy_sha256' in existing:
+            enrollment['policy_sha256'] = config['policy_sha256']
         _native_owner_binding(owner, ledger_root, config['genesis'], create=True,
-                              enrollment=_native_enrollment(root, data))
+                              enrollment=enrollment,
+                              allow_legacy_enrollment=existing is not None and 'policy_sha256' not in existing)
         if project_state is not None and 'director_budget' not in project_state:
             project_state['director_budget'] = association
             workflow._save(owner, project_state)
@@ -728,14 +751,20 @@ class NativeBudget:
         _require_unrestored_budget(data)
         self.config = data['director_budget']
         config = self.config
-        _need(isinstance(config, dict) and set(config) == {
+        config_fields = {
             'schema_version', 'owner_depth', 'ledger_path', 'genesis', 'provider', 'estimate',
             'retry_allowance', 'evidence', 'unknown_price', 'unknown_price_cap',
-            'run_id', 'fixture', 'request_sha256', 'run_location_sha256'},
-            'BINDING', 'Malformed native accounting policy.')
+            'run_id', 'fixture', 'request_sha256', 'run_location_sha256'}
+        _need(isinstance(config, dict) and set(config) in (config_fields, config_fields | {'policy_sha256'}),
+              'BINDING', 'Malformed native accounting policy.')
         import hatch
         if not recovery:
             hatch._require_current_authority(data)
+        if 'policy_sha256' in config:
+            _need(isinstance(config['policy_sha256'], str) and
+                  re.fullmatch(r'[0-9a-f]{64}', config['policy_sha256']) and
+                  config['policy_sha256'] == _native_policy_digest(config),
+                  'BINDING', 'Native enrollment policy digest changed.')
         _need(config['run_location_sha256'] == object_hash(str(self.root)), 'BINDING',
               'Relocated opted-in runs cannot authorize work; preserve the original owner location.')
         _need(config['run_id'] == data['run_id'] and config['fixture'] is data['fixture_mode'] and
@@ -764,8 +793,11 @@ class NativeBudget:
         _, genesis = self.ledger._snapshot()
         _need(genesis == config['genesis'], 'BINDING', 'Native ledger identity changed.')
         _verify_evidence(ledger_root, config['evidence'])
-        _native_owner_binding(owner, ledger_root, config['genesis'],
-                              enrollment=_native_enrollment(self.root, data, recovery=recovery))
+        enrollment = _native_enrollment(self.root, data, recovery=recovery)
+        if 'policy_sha256' in config:
+            enrollment['policy_sha256'] = config['policy_sha256']
+        _native_owner_binding(owner, ledger_root, config['genesis'], enrollment=enrollment,
+                              allow_legacy_enrollment='policy_sha256' not in config)
         for job in data['jobs']:
             operation = job.get('budget_operation')
             if operation is None:

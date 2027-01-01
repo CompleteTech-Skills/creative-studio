@@ -5,7 +5,7 @@ image correctness, hardware availability, or production visual approval.
 """
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from contextlib import contextmanager
 from fractions import Fraction
 from functools import lru_cache
@@ -378,7 +378,17 @@ def make_frame_spec(request, index, snapshot_path, *, adapter=None):
         raise Render3DError('invalid-input',str(exc)) from exc
     require(snapshot_path.name == 'snapshot.json', 'invalid-input', 'Use the frozen snapshot.json entrypoint.')
     if adapter is None:
-        adapter = Scene3DAdapter() if snapshot['scope'] == 'scene3d' else NativeRigAdapter()
+        adapter = (Scene3DAdapter() if snapshot['scope'] == 'scene3d'
+                   else NativeRigAdapter(memory_bytes=request['settings']['resources']['memory_bytes']))
+    elif isinstance(adapter, NativeRigAdapter):
+        # Frame construction reopens native payloads. The request is an
+        # independent caller, so its cap can only tighten an adapter's cap;
+        # load_rig further intersects this with the frozen manifest limits.
+        request_limit = request['settings']['resources']['memory_bytes']
+        adapter_limit = getattr(adapter, 'memory_bytes', None)
+        adapter = copy(adapter)
+        adapter.memory_bytes = (request_limit if adapter_limit is None
+                                else min(request_limit, adapter_limit))
     verified = verify_snapshot(snapshot_path.parent, adapter)
     require(verified==snapshot,'stale-asset','Owner-verified snapshot differs from request-authorized bytes.')
     if isinstance(adapter, Scene3DAdapter):
