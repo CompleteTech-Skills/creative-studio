@@ -144,6 +144,38 @@ class ContinuityRigComparisonTests(unittest.TestCase):
         self.assertEqual(evidence['bind_status'], 'incompatible')
         self.assertEqual(evidence['status'], 'incompatible')
 
+    def test_duplicate_mesh_geometry_makes_bind_identity_ambiguous(self):
+        skeleton = dict(root='root', bones=[
+            dict(id='root', parent=None, evidence='root', role_sha256='root', rest={}),
+            dict(id='arm', parent='root', evidence='arm', role_sha256='arm', rest={}),
+        ])
+        def skin(joint):
+            return dict(joints=[joint], inverse_bind_matrices=[[[1]]],
+                        inverse_bind_space='saved native rest space')
+
+        meshes = [dict(id='mesh-0', geometry_sha256='cube'),
+                  dict(id='mesh-1', geometry_sha256='cube')]
+        left = dict(skeleton=skeleton, meshes=meshes,
+                    skins={'mesh-0': skin('root'), 'mesh-1': skin('arm')})
+        swapped = dict(skeleton=skeleton, meshes=meshes,
+                       skins={'mesh-0': skin('arm'), 'mesh-1': skin('root')})
+        unique = dict(skeleton=skeleton,
+                      meshes=[dict(id='mesh-0', geometry_sha256='cube')],
+                      skins={'mesh-0': skin('root')})
+        unskinned_copy = dict(skeleton=skeleton, meshes=meshes,
+                              skins={'mesh-0': skin('root')})
+        for a, b in ((left, swapped), (left, left), (unique, unskinned_copy),
+                     (unskinned_copy, unique)):
+            with self.subTest(a=a, b=b):
+                evidence = _rig_compatibility(a, b, 'left-hash', 'right-hash')
+                self.assertEqual(evidence['skeleton_status'], 'compatible')
+                self.assertEqual(evidence['bind_status'], 'unverified')
+                self.assertEqual(evidence['status'], 'unverified')
+                reason = next(r for r in evidence['reasons']
+                              if r['code'] == 'skin_mesh_identity_ambiguous')
+                self.assertEqual(reason['left_inspection_sha256'], 'left-hash')
+                self.assertEqual(reason['right_inspection_sha256'], 'right-hash')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -820,9 +820,22 @@ def _rig_compatibility(left, right, left_hash, right_hash):
                     add('skeleton_evidence_matches',
                         'Root, parent relationships, local rest transforms, and role evidence match.', 'compatible')
 
+    def duplicate_mesh_geometry(inspection):
+        seen = set()
+        for mesh in inspection.get('meshes') or []:
+            geometry = mesh.get('geometry_sha256') if isinstance(mesh, dict) else None
+            if isinstance(geometry, str):
+                if geometry in seen:
+                    return True
+                seen.add(geometry)
+        return False
+
     left_skins, right_skins = left.get('skins') or {}, right.get('skins') or {}
     if not left_skins or not right_skins:
         add('skin_bind_evidence_missing', 'One or both inspections have no skin bind evidence.', 'unverified')
+    elif duplicate_mesh_geometry(left) or duplicate_mesh_geometry(right):
+        add('skin_mesh_identity_ambiguous',
+            'Duplicate mesh geometry prevents reliable pairing of skin bindings.', 'unverified')
     elif paired_maps is not None:
         left_spaces = {skin.get('inverse_bind_space') for skin in left_skins.values()}
         right_spaces = {skin.get('inverse_bind_space') for skin in right_skins.values()}

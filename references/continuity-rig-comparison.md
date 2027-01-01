@@ -22,6 +22,8 @@ keys. Equal indices, names, mesh fingerprints, or descriptive metadata alone
 never establish rig identity. The comparison uses structure and measured
 transforms, with role fingerprints as supporting evidence. Ordering is
 meaningful for skin joint lists and their corresponding inverse bind entries.
+When either inspection contains duplicate mesh geometry fingerprints, mesh
+identity is ambiguous and skin bind compatibility remains unverified.
 
 The result distinguishes three cases:
 
