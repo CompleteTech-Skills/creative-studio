@@ -16,7 +16,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as physics
 from physics_backend_example import build_inputs
 from physics_contracts import validate_contract
-from physics_rigid import density_mass, sample_translation
+from physics_rigid import blender_collision_bodies, density_mass, sample_translation
 
 
 def force(kind='force',vector=None,*,point=None,start=0,end=12,application='center'):
@@ -44,6 +44,18 @@ def kinematic_floor(world,payloads):
 
 
 class RigidContractTests(unittest.TestCase):
+    def test_trajectory_reference_describes_inelastic_rebound(self):
+        guide = (Path(__file__).resolve().parents[1] / 'references/physics-backends.md').read_text(encoding='utf-8')
+        section = guide.split('## Trajectory check on a finished Blender bake', 1)[1].split('\n## ', 1)[0]
+        text = ' '.join(section.split())
+        for phrase in ('in these three cases', '**Zero-restitution rebound:**',
+                       'exactly two dynamic bodies', 'no forces, joints or kinematic bodies',
+                       'nonzero gravity', 'zero restitution', 'more than 0.04 m',
+                       'relative to the lighter body', 'height along the gravity-opposing direction',
+                       'next three samples', 'later sample'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
     def test_density_assignment_is_explicit_and_immutable(self):
         world,_=build_inputs();body=world['bodies'][0];before=deepcopy(body)
         derived=density_mass(body,1000)
@@ -139,9 +151,9 @@ def worker_trajectory_checks():
     """Load only the pure trajectory checks; importing the worker needs bpy."""
     import physics_rigid
     source=(Path(__file__).resolve().parents[1]/'scripts'/'physics_blender_worker.py').read_text(encoding='utf-8')
-    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','slab_faces','slab_detour','can_reach_slab_side',
+    names={'NativeFailure','LAST_VALID_FRAME','ENERGY_GAIN_LIMIT','INITIAL_SEPARATION_SPEED','INELASTIC_REBOUND_TOLERANCE','slab_faces','slab_detour','can_reach_slab_side',
            'trajectory_motion','first_possible_push','box_crossing_frame','static_box_crossing','initial_overlaps',
-           'energy_gain','check_trajectories'}
+           'energy_gain','zero_restitution_rebound','check_trajectories'}
     body=[node for node in ast.parse(source).body if getattr(node,'name',None) in names or
           isinstance(node,ast.Assign) and node.targets[0].id in names]
     namespace=vars(physics_rigid).copy()
@@ -186,14 +198,19 @@ class TrajectoryCheckTests(unittest.TestCase):
     def overlaps(self,bodies):
         return self.worker['initial_overlaps'](bodies)
 
+    def overlap_ids(self,bodies):
+        dynamic={body['id'] for body in bodies if body['mode']=='dynamic'}
+        return {identifier for pair in self.overlaps(bodies) for identifier in pair if identifier in dynamic}
+
     def trajectory_failure(self,bodies,paths,*,fps=24,gravity=(0,-9.81,0),forces=(),joints=(),step=240,substeps=1,
-                           half_extents=None):
+                           half_extents=None,materials=None):
         world=dict(bodies=bodies,gravity=list(gravity),forces=list(forces),joints=list(joints),fps=dict(numerator=fps,denominator=1),
             solver=dict(fixed_step=dict(numerator=1,denominator=step),substeps=substeps))
+        if materials is not None:world['materials']=materials
         count=len(next(iter(paths.values())))
         states=[dict(frame=k,bodies=[dict(id=b['id'],translation=list(paths[b['id']][k]) if b['id'] in paths else b['transform']['translation'],
             rotation=b['transform']['rotation']) for b in bodies]) for k in range(count)]
-        native=deepcopy(bodies)
+        native=self.native_bodies(world,states[0]['bodies'])
         for body,pose in zip(native,states[0]['bodies']):
             body['transform']=pose
             if half_extents and body['id'] in half_extents:
@@ -209,9 +226,42 @@ class TrajectoryCheckTests(unittest.TestCase):
             return failure
         self.assertEqual(self.worker['LAST_VALID_FRAME'],count-1)
 
+    def native_bodies(self,world,poses):
+        meshes={}
+        for body in world['bodies']:
+            shape=body['colliders'][0]['shape']
+            half=([shape['radius']]*3 if shape['type']=='sphere' else [size/2 for size in shape['size']])
+            meshes[body['id']]=dict(vertices=[[-v for v in half],half])
+        return blender_collision_bodies(world,poses,meshes)
+
     def drop(self,heights,*,shape=.25,slab=(10,.2,10),x=0,**options):
         bodies=[self.body('ball','dynamic',shape,(x,heights[0],0)),self.body('floor','static',slab,(0,-slab[1]/2,0))]
         return self.check(bodies,dict(ball=[(x,y,0) for y in heights]),**options)
+
+    def stack_rebound(self,minimum,peak,*,support_motion=0,support_only=False,support_offset=0,common_motion=0,driven=False,restitution=0):
+        """Sample a heavy box's approach, brief contact and post-impact rise."""
+        approach=[1.2,.95,.72,.55,.45,minimum]
+        rise=approach+[minimum+(peak-minimum)*i/6 for i in range(1,7)]
+        support=[support_motion*i/11 for i in range(len(rise))]
+        shared=[common_motion*i/11 for i in range(len(rise))]
+        heavy=[(shared[i],(minimum if support_only and i>=6 else rise[i])+ (0 if support_only else support[i]),0) for i in range(len(rise))]
+        light=[(support_offset+shared[i],.1+support[i]+(rise[i]-rise[0] if common_motion else 0),0) for i in range(len(rise))]
+        bodies=[self.body('heavy','dynamic',(.5,.5,.5),heavy[0],mass=10),
+                self.body('light','dynamic',(.2,.2,.2),light[0],mass=1),
+                self.body('floor','static',(2,1,2),(0,-.5,0))]
+        for body in bodies:body['colliders'][0]['material']='engineering'
+        bodies[0]['linear_velocity']=[0,-1,0]
+        world_material=dict(id='engineering',density=1000,static_friction=.5,dynamic_friction=.5,
+                            restitution=restitution,linear_damping=0,angular_damping=0,
+                            collision_margin=0,pbr_material=None,combination='bullet-product')
+        forces=[dict(id='drive-heavy',type='force',bodies=['heavy'],vector=[0,100,0],point=[0,0,0],
+                     frame_range=dict(start=6,end=12),strength=1,seed=0,categories=['rigid-body'],application='center')] if driven else []
+        world=dict(bodies=bodies,gravity=[0,-9.81,0],forces=forces,joints=[],materials=[world_material],
+                   fps=dict(numerator=24,denominator=1))
+        tracks=dict(heavy=heavy,light=light,floor=[(0,-.5,0)]*len(rise))
+        self.last_stack=(world,tracks,bodies)
+        native=self.native_bodies(world,[b['transform'] for b in bodies])
+        return self.worker['zero_restitution_rebound'](world,tracks,native)
 
     @staticmethod
     def elastic(height,floor,fps,count,gain=1.):
@@ -223,6 +273,73 @@ class TrajectoryCheckTests(unittest.TestCase):
             speed=9.81*fall*math.sqrt(gain);t=(t-fall)%(2*speed/9.81)
             path.append(floor+speed*t-9.81*t*t/2)
         return path
+
+    def test_supported_zero_restitution_box_rebounds_are_refused(self):
+        for minimum,peak in [(.449,.586),(.439,.530),(.424,.528)]:
+            with self.subTest(minimum=minimum,peak=peak):
+                failure=self.stack_rebound(minimum,peak)
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure[0],3)
+                self.assertEqual(failure[3],['heavy','light'])
+
+    def test_supported_box_small_settle_and_nonimpact_motion_are_allowed(self):
+        self.assertIsNone(self.stack_rebound(.445,.465))
+        # The same apparent rise with no support under the impact footprint.
+        self.assertIsNone(self.stack_rebound(.449,.586,support_offset=1.0))
+        # Relative opening caused by a descending support is not a rebound.
+        self.assertIsNone(self.stack_rebound(.449,.586,support_motion=-2.0,support_only=True))
+        # Shared motion of both boxes does not create relative rebound energy.
+        self.assertIsNone(self.stack_rebound(.449,.586,common_motion=1.0))
+        # Explicitly driven motion and a genuinely elastic material are outside
+        # the zero-restitution impact fault.
+        self.assertIsNone(self.stack_rebound(.449,.586,driven=True))
+        self.assertIsNone(self.stack_rebound(.449,.586,restitution=.2))
+
+    def test_rebound_requires_rises_after_each_minimum(self):
+        self.stack_rebound(.449,.586)
+        world,tracks,bodies=self.last_stack
+        native=self.native_bodies(world,[b['transform'] for b in bodies])
+        for heavy,light in [
+            ([.38,.35,.32,.29,.26,.23], [0,0,-.05,-.15,-.25,-.35]),
+            ([.38,.35,.36,.29,.35,.42], [0,0,0,0,.12,.25]),
+        ]:
+            with self.subTest(heavy=heavy,light=light):
+                tracks['heavy']=[(0,y,0) for y in heavy]
+                tracks['light']=[(0,y,0) for y in light]
+                tracks['floor']=[(0,-.5,0)]*len(heavy)
+                self.assertIsNone(self.worker['zero_restitution_rebound'](world,tracks,native))
+
+    def test_supported_rebound_is_a_typed_worker_failure_with_both_bodies(self):
+        self.stack_rebound(.449,.586)
+        world,tracks,bodies=self.last_stack
+        original=self.worker['energy_gain']
+        self.worker['energy_gain']=lambda *args:None
+        try:
+            failure=self.trajectory_failure(bodies,tracks,materials=world['materials'])
+            self.assertEqual(self.worker['LAST_VALID_FRAME'],3)
+            self.stack_rebound(.445,.465)
+            settled_world,settled_tracks,settled_bodies=self.last_stack
+            self.assertIsNone(self.trajectory_failure(settled_bodies,settled_tracks,materials=settled_world['materials']))
+        finally:
+            self.worker['energy_gain']=original
+        self.assertEqual(failure.code,'PHYSICS_NUMERICAL_INSTABILITY')
+        self.assertEqual(failure.body_ids,['heavy','light'])
+
+    def test_rebound_uses_each_body_specification_by_id(self):
+        self.stack_rebound(.449,.586)
+        world,tracks,bodies=self.last_stack
+        native=self.native_bodies(world,[b['transform'] for b in bodies])
+        native.reverse()
+        check=lambda: self.worker['zero_restitution_rebound'](world,tracks,native)
+        self.assertEqual(check()[3],['heavy','light'])
+        bodies[0]['mass']['kilograms']=1
+        self.assertIsNone(check())
+        bodies[0]['mass']['kilograms']=10
+        world['materials'].append(dict(id='elastic',restitution=.2))
+        for body in bodies[:2]:
+            body['colliders'][0]['material']='elastic'
+            self.assertIsNone(check())
+            body['colliders'][0]['material']='engineering'
 
     def test_recorded_tunneling_through_a_thin_slab_is_refused(self):
         for heights,step,last in [(self.TUNNEL_24,24,14),(self.TUNNEL_240,240,15)]:
@@ -290,11 +407,61 @@ class TrajectoryCheckTests(unittest.TestCase):
                 paths=dict(pushed=[(0,start,0),(0,end,0)])
                 self.assertIsNone(self.check([pushed,floor],paths,**options))
                 bodies=[pushed,touching,floor]
-                self.assertEqual(self.overlaps(bodies),{'pushed'})
+                pairs=self.overlaps(bodies)
+                self.assertEqual(self.overlap_ids(bodies),{'pushed'})
+                self.assertEqual(len(pairs),1)
+                self.assertEqual(next(iter(pairs)),frozenset({'pushed','floor'}))
+                self.assertGreater(next(iter(pairs.values())),0)
                 paths['touching']=[(1,radius,0),(1,end,0)]
                 failure=self.trajectory_failure(bodies,paths,**options)
                 self.assertIsNotNone(failure)
                 self.assertEqual(failure.body_ids,['touching'])
+
+    def test_synthetic_issue_rises_still_fail_with_admitted_floor_penetration(self):
+        # Synthetic trajectories model the two reported excess rises. The
+        # floor/body depths are measured by the worker's native float32 SAT.
+        for depth in (0., .0005, .001):
+            for rise in (.362, .278):
+                with self.subTest(depth=depth,rise=rise):
+                    floor=self.body('floor','static',(4,.2,4),(0,-.1,0))
+                    crate=self.body('crate','dynamic',(1,1,1),(0,.5-depth,0))
+                    start=crate['transform']['translation']
+                    path=[tuple(start), (0,start[1]+rise,0), (0,start[1]+rise,0)]
+                    failure=self.trajectory_failure([crate,floor],{'crate':path},fps=24,step=240)
+                    self.assertIsNotNone(failure)
+                    self.assertEqual(failure.body_ids,['crate'])
+                    self.assertEqual(self.worker['LAST_VALID_FRAME'],0)
+
+    def test_synthetic_heavy_box_separates_from_light_box_on_floor(self):
+        floor=self.body('floor','static',(4,.2,4),(0,-.1,0))
+        light=self.body('light','dynamic',(1,1,1),(0,.5,0),mass=1)
+        heavy=self.body('heavy','dynamic',(1,1,1),(0,1.499,0),mass=10)
+        paths={'heavy':[(0,1.499+.001*k/10,0) for k in range(11)]}
+        for bodies in ([floor,light,heavy],[heavy,light,floor]):
+            with self.subTest(order=[body['id'] for body in bodies]):
+                pairs=self.overlaps(bodies)
+                self.assertEqual(set(pairs),{frozenset({'light','heavy'})})
+                self.assertAlmostEqual(next(iter(pairs.values())),.001,places=6)
+                self.assertIsNone(self.trajectory_failure(bodies,paths,fps=240,step=240))
+
+    def test_synthetic_separation_of_admitted_stacks_passes_at_all_rates(self):
+        # Each adjacent pair, including the floor contact, starts at the
+        # admitted depth for 1 m boxes at this rate (0.25/fps). Separation speeds accumulate up the stack:
+        # layer n moves at n * 0.05 m/s to model pushes passed upward through it.
+        for count in range(2,9):
+            for fps in (24,60,120,240):
+                with self.subTest(boxes=count,fps=fps):
+                    depth=.25/fps
+                    floor=self.body('floor','static',(4,.2,4),(0,-.1,0))
+                    boxes=[self.body('box%d'%i,'dynamic',(1.,)*3,
+                                     (0,.5-depth+i*(1.-depth),0)) for i in range(count)]
+                    paths={}
+                    duration=3
+                    for i,box in enumerate(boxes):
+                        y=box['transform']['translation'][1]
+                        paths[box['id']]=[(0,y+.05*i*k/fps,0) for k in range(duration)]
+                    self.assertIsNone(self.trajectory_failure(boxes+[floor],paths,
+                        fps=fps,step=fps,gravity=(0,-9.81,0)))
 
     def test_float32_contact_tolerance_scales_with_position_and_size(self):
         # At -100 m the float32 spacing between these centers is just under .1 m.
@@ -305,7 +472,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                     fixed=self.body('fixed','static',f32(size),(x,0,0))
                     for depth,expected in [(0,set()),(.001,{'moving'})]:
                         moving=self.body('moving','dynamic',shape,(f32(x+size+.05-depth),0,0))
-                        self.assertEqual(self.overlaps([fixed,moving]),expected)
+                        self.assertEqual(self.overlap_ids([fixed,moving]),expected)
 
     def test_sideways_offset_preserves_shallow_initial_overlap(self):
         for x in (0,10000):
@@ -316,7 +483,7 @@ class TrajectoryCheckTests(unittest.TestCase):
                     floor=self.body('floor','static',(10,.2,10),(x,-.1,0))
                     sphere=self.body('fixed','static',.5,(x,-.5,0))
                     for fixed in (floor,sphere):
-                        self.assertEqual(self.overlaps([fixed,moving]),{'moving'})
+                        self.assertEqual(self.overlap_ids([fixed,moving]),{'moving'})
                     self.assertIsNone(self.check([moving,floor],dict(moving=path),gravity=(0,-.01,0)))
 
     def test_long_tangential_extent_does_not_hide_overlap(self):
@@ -324,7 +491,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         floor=self.body('floor','static',(.2,200,4),(0,-.1,0),rotation=(0,0,1,1))
         for shape in (.5,(1,1,1)):
             moving=self.body('moving','dynamic',shape,(0,f32(.49999),0))
-            self.assertEqual(self.overlaps([moving,floor]),{'moving'})
+            self.assertEqual(self.overlap_ids([moving,floor]),{'moving'})
 
     def test_samples_on_slab_faces_keep_the_crossing(self):
         for heights,last,gravity in [([.875,.375,0,-.125,-.3],3,0),
@@ -704,15 +871,15 @@ class TrajectoryCheckTests(unittest.TestCase):
                 with self.subTest(mode=mode,x=x):
                     other=self.body('other',mode,.25,(x,0,0))
                     expected=({'ball','other'} if mode=='dynamic' else {'ball'}) if x<.5 else set()
-                    self.assertEqual(self.overlaps([origin,other]),expected)
+                    self.assertEqual(self.overlap_ids([origin,other]),expected)
         quarter_turn=(0,0,math.sin(math.pi/8),math.cos(math.pi/8))
         beam=self.body('beam','dynamic',(4,.2,.2),(0,0,0),rotation=quarter_turn)
         for shape in (.25,(.5,.25,.25)):
             for point,expected in [((1,1,0),{'beam'}),((1,0,0),set())]:
                 with self.subTest(shape=shape,point=point):
                     other=self.body('other','static',shape,point)
-                    self.assertEqual(self.overlaps([beam,other]),expected)
-                    self.assertEqual(self.overlaps([other,beam]),expected)
+                    self.assertEqual(self.overlap_ids([beam,other]),expected)
+                    self.assertEqual(self.overlap_ids([other,beam]),expected)
 
     def test_skew_boxes_can_have_separation_only_on_an_edge_cross_product(self):
         # The long axes are X and (Y+Z), with separation along (Z-Y).
@@ -723,7 +890,7 @@ class TrajectoryCheckTests(unittest.TestCase):
         for gap,expected in [(.20,{'beam'}),(.35,set())]:
             with self.subTest(gap=gap):
                 skew=self.body('skew','static',(4,.2,.2),(0,-gap*half,gap*half),rotation=rotation)
-                self.assertEqual(self.overlaps([beam,skew]),expected)
+                self.assertEqual(self.overlap_ids([beam,skew]),expected)
 
     def test_energy_is_counted_per_group_of_bodies_that_can_touch(self):
         floor=self.body('floor','static',(40,.2,40),(0,-.1,0));count=len(self.BOUNCE_1)

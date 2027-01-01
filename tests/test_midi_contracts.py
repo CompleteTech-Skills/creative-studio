@@ -465,13 +465,10 @@ class ContractTests(unittest.TestCase):
 
     def test_key_signature_export_table(self):
         guide = GUIDE.read_text(encoding='utf-8').split('### From and to a MIDI file')[1]
-        rows = re.findall(r'^\| `(\w+)` \| ([01]) \| (.+?) \|$', guide, re.M)
+        rows = re.findall(r'^\| `(\w+)` \| (0|1|Refused) \|$', guide, re.M)
         self.assertEqual(len(rows), len(SCALES))
-        self.assertEqual({name for name, _, _ in rows}, set(SCALES))
-        for name, mode, loss in rows:
-            expected = '1' if name in ('minor', 'harmonic_minor', 'minor_pentatonic') else '0'
-            self.assertEqual(mode, expected, name)
-            self.assertEqual(loss == 'None', name in ('major', 'minor'), name)
+        self.assertEqual(dict(rows), {name: {'major': '0', 'minor': '1'}.get(name, 'Refused')
+                                      for name in SCALES})
         for tonic, scale in [('C', 'major'), ('A', 'minor'), ('D', 'dorian')]:
             self.assertEqual(key_sharps(tonic, scale), 0)
         self.assertIn('signed `key_sharps(tonic, scale)`', guide)

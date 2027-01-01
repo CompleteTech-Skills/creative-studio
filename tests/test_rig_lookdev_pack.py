@@ -538,5 +538,83 @@ class PackTests(unittest.TestCase):
                     lookdev_pack.execute(make_args(src, out2))
             self.assertFalse(out2.exists(), 'Close failure prevented cleanup of newly created output')
 
+    def test_orm_resize_mixed_sizes_receipt_and_determinism(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            small = root / 'small.png'
+            large = root / 'large.png'
+            first = root / 'first.png'
+            second = root / 'second.png'
+            # Asymmetric ramps make channel swaps, gamma conversion and
+            # incorrect resampling coordinates visible after reopening PNG.
+            png(small, [[0, 64], [192, 255]], mode='L')
+            png(large, [[9, 40, 80, 130], [20, 70, 120, 180],
+                        [35, 90, 150, 210], [55, 110, 190, 240]], mode='L')
+            args = ('pack-orm', '--occlusion', small, '--metallic', large,
+                    '--width', '4', '--height', '4')
+            a = run(*args, '--output', first)
+            b = run(*args, '--output', second)
+            self.assertEqual(a.returncode, 0, a.stderr)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            receipt = json.loads(a.stdout)
+            self.assertEqual(receipt['width'], 4)
+            self.assertEqual(receipt['height'], 4)
+            self.assertEqual(receipt['target_size'], [4, 4])
+            self.assertEqual(receipt['filter'], 'bilinear-data')
+            self.assertEqual(receipt['sources']['occlusion']['size'], [2, 2])
+            self.assertEqual(receipt['sources']['metallic']['size'], [4, 4])
+            self.assertEqual(receipt['sources']['occlusion']['sha256'], hashlib.sha256(small.read_bytes()).hexdigest())
+            self.assertEqual(receipt['sources']['metallic']['sha256'], hashlib.sha256(large.read_bytes()).hexdigest())
+            self.assertEqual(receipt['sources']['roughness']['default'], 1.0)
+            with Image.open(first) as image:
+                pixels = np.asarray(image).copy()
+            self.assertEqual(pixels.shape, (4, 4, 4))
+            np.testing.assert_array_equal(pixels[:, :, 1], np.full((4, 4), 255, dtype=np.uint8))
+            np.testing.assert_array_equal(pixels[:, :, 2], np.array(Image.open(large)) )
+            self.assertEqual(pixels[0, 0, 0], 0)
+            self.assertEqual(pixels[-1, -1, 0], 255)
+            self.assertEqual(pixels[1, 1, 0], 64)
+
+    def test_orm_resize_downscale_and_invalid_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); src = root / 'source.png'; out = root / 'out.png'
+            values = [[0, 20, 40, 60, 80, 100, 120, 140],
+                      [15, 35, 55, 75, 95, 115, 135, 155],
+                      [30, 50, 70, 90, 110, 130, 150, 170],
+                      [45, 65, 85, 105, 125, 145, 165, 185]]
+            png(src, values, mode='L')
+            result = run('pack-orm', '--roughness', src, '--width', '2', '--height', '2', '--output', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with Image.open(out) as image:
+                pixels = np.asarray(image).copy()
+            self.assertEqual(pixels.shape, (2, 2, 4))
+            self.assertEqual(pixels[0, 0, 1], 38)
+            self.assertEqual(pixels[0, 1, 1], 118)
+            self.assertEqual(pixels[1, 0, 1], 68)
+            self.assertEqual(pixels[1, 1, 1], 148)
+            for width, height in ((3, 2), (4, 0), (0, 4)):
+                with self.subTest(width=width, height=height):
+                    bad = root / f'bad-{width}-{height}.png'
+                    result = run('pack-orm', '--roughness', src, '--width', str(width),
+                                 '--height', str(height), '--output', bad)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(bad.exists())
+
+    def test_orm_resize_working_set_refusal_precedes_decode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); src = root / 'source.png'; out = root / 'out.png'
+            png(src, [[1, 2], [3, 4]], mode='L')
+            args = argparse.Namespace(command='pack-orm', occlusion=str(src), roughness=None,
+                metallic=None, width=8, height=8, output=str(out), max_resolution=16384,
+                max_pixels=Limits.pixels, max_encoded_bytes=Limits.encoded_bytes,
+                max_working_bytes=256, max_output_bytes=Limits.output_bytes)
+            with mock.patch.object(lookdev_pack, 'decode_texture') as decoder:
+                with self.assertRaises(RigError) as caught:
+                    lookdev_pack.execute(args)
+            self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+            decoder.assert_not_called()
+            self.assertFalse(out.exists())
+
 
 if __name__ == '__main__': unittest.main()

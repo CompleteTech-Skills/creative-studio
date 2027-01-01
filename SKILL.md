@@ -97,7 +97,7 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 - [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md).
 - [Production contracts](references/production-contracts.md); [operations](references/production-operations.md); [rendering and editor handoff](references/production-rendering.md); [pilot recipe and migration](references/production-pilot.md); [production traceability](references/production-traceability.md); [current validation](references/production-validation.md); [demonstration index](examples/production-pilot/README.md).
 - [Timing charts](references/storyboard-dopesheet.md).
-- [Silent video export](references/silent-video.md).
+- [Silent video export](references/silent-video.md); [opt-in transparent PNG preparation](references/silent-video-composite.md) documents the compositing path.
 
 ## 3D document foundations
 

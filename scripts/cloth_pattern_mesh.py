@@ -247,7 +247,9 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
                     linear_cross <= max(area_error, threshold * linear_scale * linear_scale) or
                     cross <= max(area_error, threshold * placed_scale * placed_scale)):
                 raise ValueError('collapsed placed triangle; refine the mesh or change placement')
-        result['panels'][name] = dict(offset=offset, count=len(pts), triangles=[tuple(offset+i for i in t) for t in triangles])
+        result['panels'][name] = dict(offset=offset, count=len(pts),
+                                      triangles=[tuple(offset+i for i in t) for t in triangles],
+                                      grain_angle_deg=p['grain_angle_deg'])
         cursor += width + gap
     for group in samples['stitches']:
         for (a, ia), (b, ib), rest in group['pairs']:
