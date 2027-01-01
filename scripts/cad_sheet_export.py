@@ -122,6 +122,9 @@ def validate_parts(doc):
             raise RigError('CAD_CAM_PARTS', 'Part id must be a nonempty string.', asset=f'{prefix}/id')
         if ident in seen_ids:
             raise RigError('CAD_CAM_PARTS', f'Duplicate part id: {ident}.', asset=f'{prefix}/id')
+        if len(_dxf_part_id_field(ident)) > 255:
+            raise RigError('CAD_CAM_PARTS', 'Part id exceeds the 255-byte DXF XDATA string limit.',
+                           asset=f'{prefix}/id')
         seen_ids.add(ident)
         outer = _validate_ring(part['outer'], f'{prefix}/outer')
         raw_holes = part.get('holes', [])

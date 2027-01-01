@@ -37,7 +37,10 @@ The spec is validated with `cad_cam_contracts.validate_spec` using the
 schema version `1`, `kind` `"sheet-nest-parts"`, and `units` `"mm"`:
 
 - `parts`: nonempty array of `1` to `256` part objects with no extra fields.
-  - `id`: unique nonempty string identifying the part.
+  - `id`: unique nonempty string identifying the part. Its DXF XDATA field must
+    fit in 255 ASCII bytes, including `part_id=` or `part_id_json=` and any
+    JSON quotes and escapes. Printable ASCII IDs can contain up to 247 bytes;
+    other IDs are measured after ASCII JSON encoding.
   - `outer`: array of `3` to `256` finite `[x, y]` coordinate pairs in
     millimetres forming a simple, non-degenerate outer contour. A duplicate
     closing vertex is allowed and normalized.

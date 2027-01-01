@@ -366,6 +366,42 @@ class CadSheetExportTests(unittest.TestCase):
                     self.assertFalse(out.exists())
                     self.assertFalse(json.loads(proc.stderr)['ok'])
 
+    def test_dxf_part_id_field_length_limit(self):
+        spec = {
+            'schema_version': 1, 'kind': 'sheet-nest-spec',
+            'width_mm': 50, 'height_mm': 50, 'kerf_mm': 0,
+            'edge_margin_mm': 1, 'rotations_deg': [0],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (ident, accepted) in enumerate([
+                ('a' * 247, True), ('a' * 248, False),
+                ('ü' * 40, True), ('ü' * 45, False),
+            ]):
+                with self.subTest(ident=ident):
+                    parts = {
+                        'schema_version': 1, 'kind': 'sheet-nest-parts', 'units': 'mm',
+                        'parts': [{'id': ident, 'outer': rect(0, 0, 10, 10),
+                                   'holes': [rect(2, 2, 2, 2)]}],
+                    }
+                    out = Path(tmp) / str(index)
+                    proc = self._run_nest(parts, spec, out)
+                    if not accepted:
+                        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                        self.assertEqual(json.loads(proc.stderr)['error']['code'], 'CAD_CAM_PARTS')
+                        self.assertFalse(out.exists())
+                        continue
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    lines = (out / 'sheet-01.dxf').read_bytes().splitlines()
+                    values = [lines[i + 1] for i in range(0, len(lines), 2)
+                              if lines[i].strip() == b'1000']
+                    self.assertTrue(values)
+                    self.assertTrue(all(len(value) <= 255 for value in values))
+                    self.assertEqual(max(map(len, values)), 255)
+                    for poly in parse_dxf_polylines(out / 'sheet-01.dxf')['polylines']:
+                        meta = xdata_meta(poly)
+                        self.assertEqual(meta.get('part_id') if ident.isascii()
+                                         else json.loads(meta['part_id_json']), ident)
+
     def test_rejects_impossible_margin_without_output(self):
         parts = {
             'schema_version': 1,
