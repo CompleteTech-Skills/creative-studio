@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import math
+import struct
 from pathlib import Path
 import sys
 import bpy
@@ -109,6 +110,50 @@ def export_glb(path,*,animations=True):
         export_force_sampling=True,export_all_influences=True)
 
 
+def source_fixture_mark():
+    """Read only an explicitly boolean fixture mark from the authoring manifest."""
+    try:
+        text=bpy.data.texts.get('HATCH_RIG_MANIFEST.json')
+        if text is None:return False
+        manifest=json.loads(text.as_string())
+        source=manifest.get('source') if isinstance(manifest,dict) else None
+        return isinstance(source,dict) and source.get('fixture') is True
+    except (AttributeError,TypeError,ValueError,RecursionError):
+        return False
+
+
+def scene_fixture_mark(objects=None):
+    """Combine the manifest mark with explicit true marks on scene objects."""
+    if objects is None:objects=bpy.data.objects
+    return source_fixture_mark() or any(obj.get('hatchFixture') is True for obj in objects)
+
+
+def mark_glb_fixture(path,fixture=True):
+    """Add the fixture mark to a GLB JSON chunk without touching binary chunks."""
+    if fixture is not True:return
+    path=Path(path);data=path.read_bytes()
+    if len(data)<20 or data[:4]!=b'glTF':raise ValueError('Exporter did not write a valid GLB')
+    magic,version,total=struct.unpack_from('<4sII',data)
+    if version!=2 or total!=len(data):raise ValueError('Exporter wrote an invalid GLB header')
+    chunk_length,chunk_type=struct.unpack_from('<I4s',data,12)
+    if chunk_type!=b'JSON' or 20+chunk_length>len(data):raise ValueError('Exporter wrote an invalid GLB JSON chunk')
+    document=json.loads(data[20:20+chunk_length].decode('utf-8'))
+    asset=document.setdefault('asset',{})
+    if not isinstance(asset,dict):raise ValueError('Exporter wrote an invalid GLB asset')
+    extras=asset.get('extras')
+    if not isinstance(extras,dict):extras={}
+    hatch_source=extras.get('hatchSource')
+    if not isinstance(hatch_source,dict):hatch_source={}
+    hatch_source['fixture']=True
+    extras['hatchSource']=hatch_source;asset['extras']=extras
+    encoded=json.dumps(document,separators=(',',':'),ensure_ascii=False).encode('utf-8')
+    encoded+=b' ' * (-len(encoded)%4)
+    suffix=data[20+chunk_length:]
+    updated=struct.pack('<4sII',magic,version,20+len(encoded)+len(suffix))
+    updated+=struct.pack('<I4s',len(encoded),b'JSON')+encoded+suffix
+    path.write_bytes(updated)
+
+
 def render_scene(job):
     scene=bpy.context.scene
     scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=16
@@ -182,10 +227,11 @@ def main():
                     owner.animation_data.action=None
                     for track in owner.animation_data.nla_tracks:track.mute=False;track.is_solo=False
         export_glb(job['export'])
+        if mode=='import':mark_glb_fixture(job['export'],scene_fixture_mark())
     report['ok']=report['armatures']>0 and report['armature_modifiers']>0 and report['vertex_groups']>0
     if mode=='import':
         report['ok']=report['meshes']>0
-        report['fixture']=any(obj.get('hatchFixture') is True for obj in bpy.data.objects)
+        report['fixture']=scene_fixture_mark()
     Path(job['report']).write_text(json.dumps(report,indent=2))
 
 
