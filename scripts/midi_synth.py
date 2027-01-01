@@ -234,7 +234,9 @@ def _render_voice_into_mix(mix: np.ndarray, voice: _ScheduledVoice, sample_rate:
         return
 
     if engine == STRING:
-        synth = PluckedString(patch, voice.pitch, sample_rate, seed=voice.seed, velocity=voice.velocity)
+        held_s = (voice.note_off_sample - voice.start_sample) / sample_rate
+        synth = PluckedString(patch, voice.pitch, sample_rate, seed=voice.seed,
+                              velocity=voice.velocity, held_s=held_s)
         pos = 0
         while pos < total_samples:
             count = min(CHUNK_SAMPLES, total_samples - pos)

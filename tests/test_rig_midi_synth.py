@@ -226,6 +226,26 @@ def _read_pcm16_wav(path: Path) -> tuple[dict, np.ndarray]:
 
 
 class MidiSynthTest(unittest.TestCase):
+    def test_pluck_envelope_follows_note_off_not_ring_time(self):
+        rate = 16000
+        arr = _arrangement([_part('t', 'p.json', pan=-1.0)],
+                           sample_rate=rate, sample_format='float32', peak_dbfs=None)
+        def render(duration, ring):
+            seq = _sequence([_track('t', [_note(0, duration, 60)])], length_ticks=2112)
+            return midi_synth.render_arrangement(arr, seq, [_pluck_patch('p', ring_s=ring)])[:, 0]
+
+        held = render(1920, 0.4)  # Held for two seconds, beyond the natural ring time.
+        self.assertGreater(float(np.max(np.abs(held[rate // 2:rate]))), 0.0)
+        self.assertTrue(np.all(held[int(2.05 * rate):] == 0.0))
+
+        short = render(48, 2.0)  # Note off at 0.05 s, release ends at 0.1 s.
+        reference = render(1920, 2.0)
+        start, end = int(.05 * rate), int(.1 * rate)
+        gains = np.array([mc.fall((i / rate - .05) / .05) for i in range(start, end)])
+        np.testing.assert_allclose(short[start:end], reference[start:end] * gains, atol=1e-12)
+        self.assertGreater(float(np.max(np.abs(short[start:end]))), 0.0)
+        self.assertTrue(np.all(short[end:] == 0.0))
+
     def test_all_five_engines_combine_deterministically(self):
         patches = [
             _additive_patch('p_add'),
