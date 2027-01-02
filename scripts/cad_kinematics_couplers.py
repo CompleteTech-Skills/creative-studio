@@ -6,6 +6,180 @@ import math
 import sys
 
 
+class CouplerError(ValueError):
+    """An angular coupler graph or sample is not evaluable."""
+
+    def __init__(self, code, joint_id=None, sample_index=None):
+        self.code = code
+        self.joint_id = joint_id
+        self.sample_index = sample_index
+        detail = f"angular coupler evaluation: {code}"
+        if joint_id is not None:
+            detail += f" (joint {joint_id}"
+            if sample_index is not None:
+                detail += f", sample {sample_index}"
+            detail += ")"
+        super().__init__(detail)
+
+
+def _finite_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        converted = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return converted if math.isfinite(converted) else None
+
+
+def evaluate_angular_couplers(assembly, driver_samples, *, phase_offsets=None,
+                              max_samples=10000):
+    """Propagate unwrapped angular samples through validated gear and belt records.
+
+    Driver samples and the returned mapping use joint IDs and angle lists.
+    Optional ``phase_offsets`` maps coupler IDs to radians without changing the
+    closed CAD Assembly v1 document. A relation evaluates as ratio * driver +
+    phase. At most ``max_samples`` samples may be supplied for one evaluation.
+    """
+    phase_offsets = {} if phase_offsets is None else phase_offsets
+    if not isinstance(assembly, dict) or not isinstance(driver_samples, dict) or not isinstance(phase_offsets, dict):
+        raise CouplerError('invalid_input')
+    try:
+        from cad_kinematics_contracts import validate_contract
+        validate_contract(assembly, 'cad-assembly')
+    except Exception as exc:
+        raise CouplerError('invalid_assembly') from exc
+    joints = {joint.get('id'): joint for joint in assembly.get('joints', [])
+              if isinstance(joint, dict)}
+    couplers = assembly.get('couplers', [])
+    if not isinstance(couplers, list) or not isinstance(assembly.get('joints', []), list):
+        raise CouplerError('invalid_input')
+    if len(joints) != len(assembly.get('joints', [])):
+        raise CouplerError('invalid_input')
+    if isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples < 0:
+        raise CouplerError('invalid_sample_limit')
+    sample_count = None
+    values = {}
+    for joint_id, samples in driver_samples.items():
+        if joint_id not in joints or not isinstance(samples, (list, tuple)):
+            raise CouplerError('missing_input', joint_id)
+        if sample_count is None:
+            sample_count = len(samples)
+        if len(samples) != sample_count:
+            raise CouplerError('sample_count', joint_id)
+        if len(samples) > max_samples:
+            raise CouplerError('sample_limit', joint_id)
+        clean = []
+        limits = joints[joint_id].get('limits', {}).get('angular_rad')
+        for i, angle in enumerate(samples):
+            converted = _finite_float(angle)
+            if converted is None:
+                raise CouplerError('invalid_sample', joint_id, i)
+            if limits is not None and not limits[0] <= converted <= limits[1]:
+                raise CouplerError('angular_limit', joint_id, i)
+            clean.append(converted)
+        values[joint_id] = clean
+    if sample_count is None:
+        raise CouplerError('missing_input')
+    if sample_count * len(couplers) > max_samples:
+        raise CouplerError('sample_limit')
+    known_coupler_ids = {c.get('id') for c in couplers if isinstance(c, dict)}
+    if set(phase_offsets) - known_coupler_ids:
+        raise CouplerError('unknown_phase_offset')
+    for coupler in couplers:
+        if not isinstance(coupler, dict):
+            raise CouplerError('invalid_coupler')
+        kind, driver, driven = coupler.get('type'), coupler.get('driver'), coupler.get('driven')
+        if kind not in ('gear', 'belt'):
+            raise CouplerError('unsupported_type', driven)
+        if driver not in joints or driven not in joints:
+            raise CouplerError('missing_joint', driven)
+        if driver == driven:
+            raise CouplerError('cycle', driven)
+        ratio = coupler.get('ratio')
+        phase = phase_offsets.get(coupler.get('id'), 0.0)
+        ratio_value, phase_value = _finite_float(ratio), _finite_float(phase)
+        if ratio_value is None or ratio_value == 0 or phase_value is None:
+            raise CouplerError('invalid_relation', driven)
+    # Reject every directed cycle up front, including cycles whose joints also
+    # have supplied samples. Otherwise propagation order could report a driver
+    # conflict before exposing the invalid dependency graph.
+    all_nodes = set()
+    all_edges = {}
+    for coupler in couplers:
+        driver, driven = coupler['driver'], coupler['driven']
+        all_nodes.update((driver, driven))
+        all_edges.setdefault(driver, []).append(driven)
+    indegree = {node: 0 for node in all_nodes}
+    for children in all_edges.values():
+        for child in children:
+            indegree[child] += 1
+    ready = [node for node, degree in indegree.items() if degree == 0]
+    removed = 0
+    while ready:
+        node = ready.pop()
+        removed += 1
+        for child in all_edges.get(node, ()):
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+    if removed != len(all_nodes):
+        raise CouplerError('cycle')
+    # A supplied value is an independent driver; never silently reconcile it
+    # with a value arriving through a coupler.
+    supplied = set(values)
+    pending = list(couplers)
+    while pending:
+        remain = []
+        progressed = False
+        for coupler in pending:
+            driver, driven = coupler['driver'], coupler['driven']
+            if driver not in values:
+                remain.append(coupler)
+                continue
+            if driven in supplied:
+                raise CouplerError('conflicting_driver', driven)
+            phase = _finite_float(phase_offsets.get(coupler['id'], 0.0))
+            ratio = _finite_float(coupler['ratio'])
+            output = [ratio * angle + phase for angle in values[driver]]
+            for i, angle in enumerate(output):
+                if not math.isfinite(angle):
+                    raise CouplerError('nonfinite_motion', driven, i)
+                limits = joints[driven].get('limits', {}).get('angular_rad')
+                if limits is not None and not limits[0] <= angle <= limits[1]:
+                    raise CouplerError('angular_limit', driven, i)
+            if driven in values:
+                raise CouplerError('conflicting_driver', driven)
+            values[driven] = output
+            progressed = True
+        if not remain:
+            break
+        if not progressed:
+            # Distinguish an unseeded graph from an actual directed cycle.
+            graph = {}
+            nodes = set()
+            for edge in remain:
+                graph.setdefault(edge['driver'], []).append(edge['driven'])
+                nodes.update((edge['driver'], edge['driven']))
+            indegree = {node: 0 for node in nodes}
+            for children in graph.values():
+                for child in children:
+                    indegree[child] += 1
+            ready = [node for node, degree in indegree.items() if degree == 0]
+            removed = 0
+            while ready:
+                node = ready.pop()
+                removed += 1
+                for child in graph.get(node, ()):
+                    indegree[child] -= 1
+                    if indegree[child] == 0:
+                        ready.append(child)
+            code = 'cycle' if removed != len(nodes) else 'missing_input'
+            raise CouplerError(code, remain[0]['driven'])
+        pending = remain
+    return {joint_id: list(samples) for joint_id, samples in values.items()}
+
+
 class FourBarError(ValueError):
     """A linkage configuration has no unique, regular intersection.
 

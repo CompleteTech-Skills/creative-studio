@@ -1,12 +1,14 @@
-# End-vision entry points on this checkout
+# End-vision entry points
 
 Run commands from the repository root. For the complete index, use the tested
 Python 3.12 environment. Python 3.10+ supports ordinary 2D work; Python 3.11+
 is required for `requirements-rig.txt` and the test environment that includes it.
-These are bounded offline entry points, not a single Studio application. The proposed
-`scripts/studio.py`, `scripts/studio_doctor.py`, `scripts/opencad.py`,
-`scripts/geonodes.py` and `scripts/bridge_2d3d.py` are absent. The actual
-interfaces below have separate inputs and ownership. [Setup](../docs/setup.md)
+These are bounded offline entry points, not a single Studio application. The
+`scripts/studio.py` dispatcher provides a shared command index for the existing
+2D, production, rig, Model3D, interchange and doctor entry points. Its
+capabilities output also identifies the CAD, Geometry Nodes and bridge commands
+as unavailable where their entry scripts are absent. The underlying interfaces
+below retain separate inputs and ownership. [Setup](../docs/setup.md)
 lists environments; `requirements-rig.txt` supplies NumPy, jsonschema and other
 rig dependencies, while Pillow is included in `requirements-rig-test.txt`.
 Blender, FreeCAD, OpenSCAD, USD tools, engine applications and browser tooling
@@ -14,21 +16,38 @@ are separate optional installations; discovery does not install or exercise them
 
 ## Studio and review
 
-[doctor.py](../scripts/doctor.py) probes local dependencies and filesystem
-behavior; [hatch.py](../scripts/hatch.py) owns the existing 2D workflow.
-[studio_qa.py](../scripts/studio_qa.py) validates a rubric, while
-[studio_qa_runner.py](../scripts/studio_qa_runner.py) measures an atlas.
-[review_ui.py](../scripts/review_ui.py) builds an offline review workspace for
-an existing run; it does not perform or grant review. The
-[dependency graph](3d-foundations.md#project-dependency-graphs) and
-[artifact cache](studio-artifact-cache.md) are independent utilities.
+[studio.py](../scripts/studio.py) provides `capabilities` discovery and forwards
+`doctor` arguments to [studio_doctor.py](../scripts/studio_doctor.py), which
+probes local dependencies only. Use `python scripts/studio.py doctor --help`
+for doctor options. [doctor.py](../scripts/doctor.py) also checks filesystem
+behavior. The dispatcher leaves the [hatch.py](../scripts/hatch.py) 2D
+workflow unchanged.
+
+Both `capabilities` commands list available operations. Use `doctor --json`
+to get the dependency inventory.
 
 ```sh
+python scripts/studio.py capabilities
+python scripts/studio.py doctor --json
 python scripts/studio_qa.py capabilities
 ```
 
-This is discovery only, not measurement or visual approval. See
-[extraction and review](extraction-and-review.md).
+[studio_qa.py](../scripts/studio_qa.py) validates rubrics and evaluates finished
+sprite sheets with `atlas`. It checks supported rules against read-only pixel
+measurements from [studio_qa_runner.py](../scripts/studio_qa_runner.py).
+Add `--profile profile.json` to use a custom layout.
+
+```sh
+python scripts/studio_qa.py atlas --atlas sheet.png --rubric rubric.json
+```
+
+Atlas evaluation reports
+the rubric's `evidence_scope` (`fixture_gate` or `production_visual_review`) and
+never grants visual approval. [review_ui.py](../scripts/review_ui.py) builds an
+offline review workspace for an existing run without performing or granting
+review. See [extraction and review](extraction-and-review.md). The
+[dependency graph](3d-foundations.md#project-dependency-graphs) and
+[artifact cache](studio-artifact-cache.md) are independent utilities.
 
 ## OpenCAD and CAD kinematics
 
