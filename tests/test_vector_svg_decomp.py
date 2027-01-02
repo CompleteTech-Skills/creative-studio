@@ -48,6 +48,105 @@ class SvgDecompositionTests(unittest.TestCase):
                               'decompose-validate', '--run-dir', str(target)], capture_output=True, text=True)
         self.assertEqual(cli.returncode, 0, cli.stderr)
 
+    def test_full_clip_preserves_half_alpha_rounding_and_layer_masks(self):
+        source = self.root / 'pixel.svg'
+
+        def render_mask(body, name, alpha):
+            source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+                              '<defs><clipPath id="c"><rect width="1" height="1"/></clipPath></defs>'
+                              f'{body}</svg>')
+            self.assertEqual(rasterize(load_svg(source)).getpixel((0, 0)), (255, 0, 0, alpha))
+            target = self.root / name
+            result = convert_svg(source, target)
+            with Image.open(target / result['components'][0]['mask']['path']) as mask:
+                self.assertEqual(mask.getbbox(), (0, 0, 1, 1))
+                return mask.tobytes()
+
+        for width, paint, alpha in (('.03125', 'fill="#ff000010"', 1),
+                                    ('1', 'fill="#ff00000a" fill-opacity="50%" opacity="70%"', 4),
+                                    ('1', 'fill="red" opacity=".3"', 77)):
+            with self.subTest(width=width, paint=paint):
+                rect = f'<rect width="{width}" height="1" {paint}'
+                plain = render_mask(rect + '/>', f'plain-{alpha}', alpha)
+                clipped = render_mask(rect + ' clip-path="url(#c)"/>', f'clipped-{alpha}', alpha)
+                self.assertEqual(plain, clipped)
+
+        # Both forms give (1 * .04 + 69 * .09) * .16 / 2 = .5.
+        for attribute in ('opacity', 'fill-opacity'):
+            with self.subTest(attribute=attribute):
+                body = (f'<g clip-path="url(#c)" {attribute}="16%">'
+                        '<rect width=".5" height="1" fill="#ff000001" opacity="4%"/>'
+                        '<rect x=".5" width=".5" height="1" fill="#ff000045" opacity="9%"/>'
+                        '</g>')
+                self.assertEqual(render_mask(body, attribute, 1), bytes([255]))
+
+    def test_faint_clip_survives_group_fade_with_or_without_a_sibling(self):
+        source = self.root / 'pixel.svg'
+        for name, sibling in (('alone', ''), ('sibling', '<g/>')):
+            with self.subTest(name=name):
+                source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+                                  '<defs><clipPath id="c"><rect width=".6875" height="1"/></clipPath></defs>'
+                                  '<g opacity="40%"><rect width="1" height="1" fill="#ff000002" '
+                                  f'clip-path="url(#c)"/>{sibling}</g></svg>')
+                # 2 * .6875 * .4 = .55, which rounds to one alpha unit.
+                self.assertEqual(rasterize(load_svg(source)).getpixel((0, 0)), (255, 0, 0, 1))
+                target = self.root / name
+                result = convert_svg(source, target)
+                with Image.open(target / result['components'][0]['mask']['path']) as mask:
+                    self.assertEqual(mask.getpixel((0, 0)), 255)
+
+    def test_faint_clipped_siblings_keep_layer_mask_at_full_root_opacity(self):
+        source = self.root / 'pixel.svg'
+        for opacity in ('.9', '1'):
+            with self.subTest(opacity=opacity):
+                source.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" opacity="{opacity}">'
+                                  '<defs><clipPath id="c"><rect width="1" height="1"/></clipPath></defs>'
+                                  '<g fill="#ff000001">'
+                                  '<rect width=".375" height="1" clip-path="url(#c)"/>'
+                                  '<rect x=".375" width=".375" height="1" clip-path="url(#c)"/>'
+                                  '</g></svg>')
+                # Each span alone rounds to zero. Together they cover .75 of one alpha unit.
+                self.assertEqual(rasterize(load_svg(source)).getpixel((0, 0)), (255, 0, 0, 1))
+                target = self.root / f'opacity-{opacity}'
+                result = convert_svg(source, target)
+                with Image.open(target / result['components'][0]['mask']['path']) as mask:
+                    self.assertEqual(mask.getpixel((0, 0)), 255)
+
+    def test_unclipped_layer_keeps_faint_pixel_in_mixed_document(self):
+        source = self.root / 'mixed.svg'
+        source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1">'
+                          '<defs><clipPath id="right"><rect x="1" width="1" height="1"/>'
+                          '</clipPath></defs>'
+                          '<g id="faint" fill="#ff000001"><rect width=".375" height="1"/>'
+                          '<rect x=".375" width=".375" height="1"/></g>'
+                          '<rect id="clipped" width="2" height="1" clip-path="url(#right)"/>'
+                          '</svg>')
+        flattened = rasterize(load_svg(source))
+        self.assertEqual(flattened.getpixel((0, 0)), (255, 0, 0, 1))
+        target = self.root / 'mixed'
+        result = convert_svg(source, target)
+        masks = {component['id']: component['mask']['path'] for component in result['components']}
+        for layer, bounds in [('faint', (0, 0, 1, 1)), ('clipped', (1, 0, 2, 1))]:
+            with Image.open(target / masks[layer]) as mask:
+                self.assertEqual(mask.getbbox(), bounds)
+        self.assertEqual(recompose(target).tobytes(), flattened.tobytes())
+
+    def test_clipped_layers_keep_explicit_origin_and_use_clipped_bounds_for_default(self):
+        source = self.write_svg('<defs><clipPath id="window"><rect x="2" y="1" width="4" height="4"/>'
+                                '</clipPath></defs>'
+                                '<g id="left" transform="translate(3 2)" transform-origin="0 0" '
+                                'clip-path="url(#window)"><rect width="10" height="10"/></g>'
+                                '<rect id="right" transform="translate(11 2)" width="10" height="10" '
+                                'clip-path="url(#window)"/>')
+        target = self.root / 'clipped'
+        result = convert_svg(source, target)
+        layers = {c['id']: c for c in result['components']}
+        self.assertEqual(layers['left']['pivot'], [3, 2])
+        self.assertEqual(layers['right']['pivot'], [15, 5])
+        for name, bounds in [('left', (5, 3, 9, 7)), ('right', (13, 3, 17, 7))]:
+            with Image.open(target / layers[name]['mask']['path']) as mask:
+                self.assertEqual(mask.getbbox(), bounds)
+
     def test_explicit_zero_origin_and_omitted_origin_give_different_pivots(self):
         cases = [
             ('transform-origin="0 0"', [3, 2]),
@@ -108,6 +207,36 @@ class SvgDecompositionTests(unittest.TestCase):
         with Image.open(target / by_id['back']['mask']['path']) as mask:
             self.assertEqual(mask.getpixel((5, 5)), 0)
         self.assertEqual(recompose(target).tobytes(), rasterize(load_svg(source)).tobytes())
+
+    def test_near_opaque_root_fades_flattened_pixels_only(self):
+        source = self.root / 'near-opaque.svg'
+        for opacity in ('0.99999999999999999', '99.999999999999995%'):
+            for extra_front_pixel in (False, True):
+                with self.subTest(opacity=opacity, extra_front_pixel=extra_front_pixel):
+                    extra = '<rect x="2" width="1" height="1"/>' if extra_front_pixel else ''
+                    source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="1" '
+                                      f'opacity="{opacity}">'
+                                      '<defs><clipPath id="c"><rect width="4" height="1"/></clipPath></defs>'
+                                      '<g id="back" clip-path="url(#c)">'
+                                      '<rect width="1" height="1" fill="#ff000001" opacity=".5"/>'
+                                      '<rect x="1" width="1" height="1"/>'
+                                      '<rect x="3" width="1" height="1" fill="#ff000001" opacity=".5"/>'
+                                      '</g><g id="front">'
+                                      '<rect width="1" height="1" fill="#0000ff01" opacity=".5"/>'
+                                      f'{extra}</g></svg>')
+                    # The fade erases the isolated half-alpha unit, but the two overlapping paints survive.
+                    flattened = rasterize(load_svg(source))
+                    extra_alpha = 255 if extra_front_pixel else 0
+                    self.assertEqual(flattened.getchannel('A').tobytes(), bytes([1, 255, extra_alpha, 0]))
+                    target = self.root / f'{opacity}-{extra_front_pixel}'
+                    result = convert_svg(source, target)
+                    masks = {c['id']: c['mask']['path'] for c in result['components']}
+                    self.assertEqual(set(masks), {'back', 'front'})
+                    with Image.open(target / masks['back']) as mask:
+                        self.assertEqual(mask.tobytes(), bytes([0, 255, 0, 0]))
+                    with Image.open(target / masks['front']) as mask:
+                        self.assertEqual(mask.tobytes(), bytes([255, 0, extra_alpha, 0]))
+                    self.assertEqual(recompose(target).tobytes(), flattened.tobytes())
 
     def test_identifier_collision_with_existing_hash_suffix(self):
         ids = ['a-b', 'a-b-648fa9b31bc7ff7e', 'a_b']

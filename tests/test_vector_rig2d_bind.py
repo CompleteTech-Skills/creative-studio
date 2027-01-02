@@ -47,6 +47,13 @@ class BindingTests(unittest.TestCase):
                                               cap='round', join='bevel', miter_limit=4))
         self.assertIsNone(rig['paths'][2]['stroke'])
 
+    def test_hidden_clipped_layer_does_not_block_visible_artwork(self):
+        data = artwork('<defs><clipPath id="clip"><rect width="4" height="4"/></clipPath></defs>'
+                       '<g id="hidden" display="none"><rect clip-path="url(#clip)" width="8" height="8"/></g>'
+                       '<rect id="visible" width="6" height="4"/>')
+        rig = bind_svg(data)
+        self.assertEqual([path['svg_id'] for path in rig['paths']], ['visible'])
+
     def test_child_rotation_and_scale_at_ten_times_zoom(self):
         data = artwork('<g id="base" transform="matrix(2 0 0 3 10 11)">'
                        '<g id="arm" transform="translate(5 7)" transform-origin="2 3">'
@@ -196,6 +203,18 @@ class BindingTests(unittest.TestCase):
                 bind_svg(data)
             read.assert_called_once_with(data)
             self.assertIs(error.exception, refusal)
+
+    def test_clipped_shapes_and_groups_are_refused(self):
+        cases = (
+            '<defs><clipPath id="frame"><rect width="4" height="8"/></clipPath></defs>'
+            '<path d="M0 0 H8 V8 H0 Z" clip-path="url(#frame)"/>',
+            '<defs><clipPath id="frame"><rect width="4" height="8"/></clipPath></defs>'
+            '<g clip-path="url(#frame)"><rect width="8" height="8"/></g>',
+        )
+        for content in cases:
+            with self.subTest(content=content), self.assertRaises(RigError) as error:
+                bind_svg(artwork(content))
+            self.assertEqual(error.exception.report['code'], 'SVG_UNSUPPORTED')
 
     def test_no_silent_omissions_or_compositing_changes(self):
         for attributes in ('opacity=".6"', 'stroke="red" stroke-dasharray="1 2"'):
