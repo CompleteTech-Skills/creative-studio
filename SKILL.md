@@ -92,12 +92,13 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie profiles and 9-slice packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [2D vector clips](references/vector-clip2d-contracts.md) (validation only): `python scripts/vector_clip2d.py validate --file CLIP.json`.
 - [Portability and operations](references/portability-and-operations.md): delegation, cleanup, migration and archives; [local artifact cache](references/studio-artifact-cache.md); [playback and extensions](references/playback-and-extensions.md).
+- [Bundle built Studio outputs](references/studio-bundle.md) with verified local receipts.
 - [Character states](references/character-states.md); [state validation](references/character-state-validation.md); [ten uses](references/additional-uses.md).
 - [Profiles and exports](references/profiles-and-exports.md); [QA rubric](references/qa-rubric.md); [Codex contract](references/codex-pet-contract.md); [default animation table](references/animation-rows.md); [traceability](references/traceability.md).
 - [3D rigging](references/3d-rigging.md); [native 3D frames into 2D runs](references/rig-2d-bridge.md).
 - [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md).
 - [Production contracts](references/production-contracts.md); [operations](references/production-operations.md); [rendering and editor handoff](references/production-rendering.md); [pilot recipe and migration](references/production-pilot.md); [production traceability](references/production-traceability.md); [current validation](references/production-validation.md); [demonstration index](examples/production-pilot/README.md).
-- [Silent video export](references/silent-video.md).
+- [Silent video export](references/silent-video.md); [opt-in transparent PNG preparation](references/silent-video-composite.md) documents the compositing path.
 
 ## 3D document foundations
 

@@ -15,6 +15,9 @@ from rig_models import load_rig, rig_signature
 from atomic_publish import _rename_no_replace
 
 
+_STUDIO_REVIEW_ASSETS = Path(__file__).resolve().parents[1] / 'assets' / 'studio-unified-review'
+
+
 def _digest(path: Path) -> str:
     value = hashlib.sha256()
     with path.open('rb') as stream:
@@ -73,10 +76,20 @@ def create_unified_review(profile_path, atlas_path, rig_root, state_to_clip, des
             require(x >= 0 and y >= 0 and x + w <= width and y + h <= height,
                     'UNIFIED_REVIEW_CROP', 'Profile cell crop extends beyond the atlas.')
             rects.append(dict(x=x, y=y, width=w, height=h))
+        playback = state.get('playback', {})
+        mode = playback.get('mode', 'loop')
         cells.append(dict(state=state['id'], clip=state_to_clip[state['id']], cells=rects,
-                          durations_ms=list(state['durations']), status='pending'))
+                          durations_ms=list(state['durations']), mode=mode,
+                          loop=(mode == 'loop'), hold_frame=playback.get('hold_frame', 0),
+                          status='pending'))
 
     require(not destination.exists(), 'UNIFIED_REVIEW_EXISTS', 'Use a new review destination.')
+    review_assets = {}
+    for name in ('index.html', 'sync.js'):
+        source = _STUDIO_REVIEW_ASSETS / name
+        require(source.is_file() and not source.is_symlink(), 'UNIFIED_REVIEW_ASSETS',
+                'The unified review page assets are missing or invalid.')
+        review_assets[name] = source
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.unified-review-', dir=destination.parent))
     atlas_name = 'atlas' + (atlas_path.suffix.lower() or '.png')
@@ -86,6 +99,8 @@ def create_unified_review(profile_path, atlas_path, rig_root, state_to_clip, des
         shutil.copytree(rig_root, stage / 'rig', symlinks=True)
         from rig_viewer import create_review_ui
         create_review_ui(rig, stage / 'review-ui', clip_aliases={state['id']: state_to_clip[state['id']] for state in states})
+        for name, source in review_assets.items():
+            shutil.copy2(source, stage / name)
         doc = dict(schema_version=1, assets=dict(atlas=atlas_name, profile='profile.json', rig='rig',
                       sha256=dict(atlas=_digest(stage / atlas_name), profile=_digest(stage / 'profile.json'),
                                   rig=_rig_digest(stage / 'rig'))), states=cells,
