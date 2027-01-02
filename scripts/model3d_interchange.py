@@ -134,6 +134,12 @@ def _export_mesh(geometry, destination, *, format, limits=None, editable=None, s
                 'MODEL3D_EXPORT_LIMIT', 'Limits must be finite positive whole numbers.', asset=key)
         limits[key] = int(value)
     source_geometry = geometry
+    # Fixture provenance belongs to the source meshes. Capture it before a
+    # crease split creates render-only mesh copies, and only opt into the
+    # glTF extras path when at least one original mesh carries the mark.
+    require(all(type(getattr(mesh, 'fixture', False)) is bool for mesh in source_geometry.meshes),
+            'MODEL3D_EXPORT_PROVENANCE', 'Mesh fixture provenance must be boolean.')
+    fixture = any(mesh.fixture for mesh in source_geometry.meshes)
     crease_limitations = []
     if crease_angle_deg is not None:
         require(editable is None or getattr(editable, 'normal_mode', None) == 'smooth', 'MODEL3D_PARAMETER',
@@ -177,14 +183,21 @@ def _export_mesh(geometry, destination, *, format, limits=None, editable=None, s
     try:
         if payloads is None:
             from rig_gltf import export_geometry
-            export_geometry(geometry, stage/('model.'+format))
+            if fixture:
+                export_geometry(geometry, stage/('model.'+format), provenance=dict(fixture=True))
+            else:
+                export_geometry(geometry, stage/('model.'+format))
             payloads = {p.name:p.read_bytes() for p in stage.iterdir()}
         else:
             for name, data in payloads.items():(stage/name).write_bytes(data)
         # Verify the encoded artifact, not merely its higher precision source.
         # Float32 GLB conversion can collapse otherwise finite small triangles.
         from rig_import import load_character_model
-        encoded = load_character_model(stage/('model.'+format), limits=limits).geometry
+        encoded_model = load_character_model(stage/('model.'+format), limits=limits)
+        encoded = encoded_model.geometry
+        if format in ('glb', 'gltf'):
+            require(bool(encoded_model.report.get('fixture', False)) == fixture,
+                    'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed fixture provenance.')
         require(encoded.triangle_count == geometry.triangle_count,
                 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed triangle topology.')
         require(len(encoded.meshes) == len(geometry.meshes), 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact changed mesh partitioning.')
