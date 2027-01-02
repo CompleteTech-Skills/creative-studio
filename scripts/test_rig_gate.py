@@ -20,6 +20,7 @@ GROUPS={
      'test_rig_math.py',
      'test_rig_vfx_volume_fields.py',
      'test_rig_vfx_volumetrics_acceptance.py',
+     'test_rig_godray_placement.py',
      'test_rig_contracts.py',
      'test_rig_compatibility.py',
      'test_rig_camera3d_contracts.py',
