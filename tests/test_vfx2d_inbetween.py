@@ -1,0 +1,66 @@
+import math
+import sys
+import unittest
+from pathlib import Path
+
+try:
+    import numpy as np
+    from PIL import Image, ImageDraw
+except ImportError:
+    np = None
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import vfx2d_inbetween
+
+
+@unittest.skipIf(np is None, 'NumPy and Pillow are optional')
+class InbetweenTests(unittest.TestCase):
+    def disc(self, x, color=(240, 20, 10, 255)):
+        image = Image.new('RGBA', (80, 48), (0, 255, 0, 0))
+        ImageDraw.Draw(image).ellipse((x-7, 17, x+7, 31), fill=color)
+        return image
+
+    def test_disjoint_translation_endpoints_and_reproducibility(self):
+        a, b = self.disc(12), self.disc(66)
+        self.assertEqual(vfx2d_inbetween.interpolate(a, b, 0).tobytes(), a.tobytes())
+        self.assertEqual(vfx2d_inbetween.interpolate(a, b, 1).tobytes(), b.tobytes())
+        result = vfx2d_inbetween.interpolate(a, b, .5)
+        mask = np.asarray(result)[:, :, 3] >= 128
+        ys, xs = np.nonzero(mask)
+        self.assertGreaterEqual(mask.sum(), .85 * (np.asarray(a)[:, :, 3] >= 128).sum())
+        self.assertAlmostEqual(xs.mean(), 39, delta=.6)
+        self.assertAlmostEqual(ys.mean(), 24, delta=.6)
+        self.assertEqual(result.tobytes(), vfx2d_inbetween.interpolate(a, b, .5).tobytes())
+        pixels = np.asarray(result)
+        self.assertTrue(np.all(pixels[mask, :3] == (240, 20, 10)))
+
+    def test_hole_and_empty_frames(self):
+        a = Image.new('RGBA', (32, 32))
+        draw = ImageDraw.Draw(a)
+        draw.ellipse((4, 4, 27, 27), fill=(100, 40, 200, 255))
+        draw.ellipse((12, 12, 19, 19), fill=(0, 0, 0, 0))
+        result = np.asarray(vfx2d_inbetween.interpolate(a, a, .5))
+        self.assertEqual(result[16, 16, 3], 0)
+        self.assertGreater(result[7, 16, 3], 127)
+        empty = Image.new('RGBA', a.size, (1, 2, 3, 0))
+        faded = np.asarray(vfx2d_inbetween.interpolate(a, empty, .5))
+        self.assertGreater(faded[7, 16, 3], 0)
+        self.assertLess(faded[7, 16, 3], 255)
+        self.assertFalse(np.asarray(vfx2d_inbetween.interpolate(empty, empty, .5))[:, :, 3].any())
+
+    def test_distance_transform_matches_euclidean_distances(self):
+        features = np.zeros((7, 9), dtype=bool)
+        features[1, 7] = features[5, 2] = True
+        distances, ys, xs = vfx2d_inbetween._edt(features, np)
+        for y in range(7):
+            for x in range(9):
+                self.assertAlmostEqual(distances[y, x], min(math.hypot(y-1, x-7), math.hypot(y-5, x-2)))
+                self.assertTrue(features[ys[y, x], xs[y, x]])
+
+    def test_invalid_inputs(self):
+        a = self.disc(12)
+        for t in (-.1, 1.1, math.nan, math.inf):
+            with self.subTest(t=t), self.assertRaises(ValueError):
+                vfx2d_inbetween.interpolate(a, a, t)
+        with self.assertRaises(ValueError):
+            vfx2d_inbetween.interpolate(a, Image.new('RGBA', (1, 1)), .5)
