@@ -132,6 +132,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("(matrix.os != 'ubuntu-latest' || github.event_name != 'pull_request') "
                       "&& '--tests --test-scope 2d' || ''", WORKFLOWS['public-delivery.yml'])
 
+    def test_inbetween_suite_has_its_own_rig_dependency_job(self):
+        from verify_public_delivery import regression_modules
+        name = 'test_vfx2d_inbetween.py'
+        self.assertNotIn(name, regression_modules('2d'))
+        self.assertTrue((ROOT / 'tests/optional' / name).is_file())
+        job = WORKFLOWS['rig-3d.yml'].split('  schema-math:', 1)[1].split('  rig-generation-skinning:', 1)[0]
+        self.assertIn('pip install -r requirements-rig-test.txt', job)
+        self.assertIn('-s tests/optional -p ' + name, job)
+
     def test_each_filesystem_test_file_runs(self):
         text = WORKFLOWS['filesystem-publication.yml']
         # The 2D delivery runs the portable files too, but not those in tests/optional.
