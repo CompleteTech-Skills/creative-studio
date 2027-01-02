@@ -18,16 +18,13 @@ are separate optional installations; discovery does not install or exercise them
 
 [studio.py](../scripts/studio.py) provides `capabilities` discovery and forwards
 `doctor` arguments to [studio_doctor.py](../scripts/studio_doctor.py), which
-probes local dependencies only. Filesystem behavior is checked by
-[doctor.py](../scripts/doctor.py). Use `python
-scripts/studio.py doctor --help` for doctor options; the dispatcher does not
-change the existing [hatch.py](../scripts/hatch.py) 2D workflow.
-[studio_qa.py](../scripts/studio_qa.py) validates a rubric, while
-[studio_qa_runner.py](../scripts/studio_qa_runner.py) measures an atlas.
-[review_ui.py](../scripts/review_ui.py) builds an offline review workspace for
-an existing run; it does not perform or grant review. The
-[dependency graph](3d-foundations.md#project-dependency-graphs) and
-[artifact cache](studio-artifact-cache.md) are independent utilities.
+probes local dependencies only. Use `python scripts/studio.py doctor --help`
+for doctor options. [doctor.py](../scripts/doctor.py) also checks filesystem
+behavior. The dispatcher leaves the [hatch.py](../scripts/hatch.py) 2D
+workflow unchanged.
+
+Both `capabilities` commands list available operations. Use `doctor --json`
+to get the dependency inventory.
 
 ```sh
 python scripts/studio.py capabilities
@@ -35,8 +32,22 @@ python scripts/studio.py doctor --json
 python scripts/studio_qa.py capabilities
 ```
 
-This is discovery only, not measurement or visual approval. See
-[extraction and review](extraction-and-review.md).
+[studio_qa.py](../scripts/studio_qa.py) validates rubrics and evaluates finished
+sprite sheets with `atlas`. It checks supported rules against read-only pixel
+measurements from [studio_qa_runner.py](../scripts/studio_qa_runner.py).
+Add `--profile profile.json` to use a custom layout.
+
+```sh
+python scripts/studio_qa.py atlas --atlas sheet.png --rubric rubric.json
+```
+
+Atlas evaluation reports
+the rubric's `evidence_scope` (`fixture_gate` or `production_visual_review`) and
+never grants visual approval. [review_ui.py](../scripts/review_ui.py) builds an
+offline review workspace for an existing run without performing or granting
+review. See [extraction and review](extraction-and-review.md). The
+[dependency graph](3d-foundations.md#project-dependency-graphs) and
+[artifact cache](studio-artifact-cache.md) are independent utilities.
 
 ## OpenCAD and CAD kinematics
 

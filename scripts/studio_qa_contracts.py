@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from decimal import InvalidOperation
 import math
 
 from jsonschema import Draft202012Validator, validators
 from rig_errors import RigError, finite_json
 
 MAX_BYTES = 1024 * 1024
+
+
+def decimal_number(token):
+    """Parse JSON decimals without losing threshold precision."""
+    try:
+        value = Decimal(token)
+    except InvalidOperation as exc:
+        raise RigError('RIG_NONFINITE', 'Number exceeds the supported range.') from exc
+    if not math.isfinite(float(value)):
+        raise RigError('RIG_NONFINITE', 'Numbers must be finite.')
+    return value
 
 
 def _object(properties):

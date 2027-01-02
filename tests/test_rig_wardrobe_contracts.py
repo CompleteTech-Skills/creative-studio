@@ -94,6 +94,7 @@ class WardrobeContractTests(unittest.TestCase):
             "test_rig_pbr_library_contracts.py",
             "test_rig_robotics_mjcf_sdf.py",
             "test_rig_camera3d_vr360_acceptance.py",
+            "test_rig_camera3d_shifted_orthographic_rays.py",
             "test_rig_camera3d_lens_forward_oracle.py",
         ):
             with self.subTest(filename=filename):
@@ -526,7 +527,7 @@ class WardrobeContractTests(unittest.TestCase):
     def test_skill_links_rigging_wardrobe_and_lookdev_guides_once(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
-        for guide in ('3d-rigging.md', 'rig-2d-bridge.md', 'wardrobe-contracts.md', 'lookdev-cube-lut.md', 'silent-video-composite.md', 'studio-bundle.md'):
+        for guide in ('3d-rigging.md', 'rig-2d-bridge.md', 'wardrobe-contracts.md', 'lookdev-cube-lut.md', 'continuity-rig-comparison.md', 'silent-video-composite.md', 'studio-bundle.md'):
             self.assertEqual(reference_map.count(f'](references/{guide})'), 1, guide)
 
     def test_guide_requires_self_contained_meshes(self):

@@ -96,7 +96,7 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 - [Character states](references/character-states.md); [state validation](references/character-state-validation.md); [ten uses](references/additional-uses.md).
 - [Profiles and exports](references/profiles-and-exports.md); [QA rubric](references/qa-rubric.md); [Codex contract](references/codex-pet-contract.md); [default animation table](references/animation-rows.md); [traceability](references/traceability.md).
 - [3D rigging](references/3d-rigging.md); [wardrobe items and loadouts](references/wardrobe-contracts.md); [native 3D frames into 2D runs](references/rig-2d-bridge.md).
-- [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md).
+- [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md); [rig/bind comparison](references/continuity-rig-comparison.md).
 - [Production contracts](references/production-contracts.md); [operations](references/production-operations.md); [rendering and editor handoff](references/production-rendering.md); [pilot recipe and migration](references/production-pilot.md); [production traceability](references/production-traceability.md); [current validation](references/production-validation.md); [demonstration index](examples/production-pilot/README.md).
 - [Silent video export](references/silent-video.md); [opt-in transparent PNG preparation](references/silent-video-composite.md) documents the compositing path.
 
