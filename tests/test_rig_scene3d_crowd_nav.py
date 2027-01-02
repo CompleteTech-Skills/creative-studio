@@ -7,7 +7,7 @@ from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from scene3d_crowd_nav import _clear, route
+from scene3d_crowd_nav import _clear, route, simulate
 
 
 def box(x0, z0, x1, z1):
@@ -54,7 +54,90 @@ def reference(blocked, size, start, goal):
     return math.inf
 
 
+def point_segment_distance(p, a, b):
+    dx, dz = b[0]-a[0], b[1]-a[1]
+    length2 = dx*dx + dz*dz
+    t = 0 if not length2 else max(0, min(1, ((p[0]-a[0])*dx + (p[1]-a[1])*dz) / length2))
+    return math.dist(p, (a[0]+t*dx, a[1]+t*dz))
+
+
+def segment_distance(a, b, c, d):
+    orient = lambda p, q, r: (q[0]-p[0])*(r[1]-p[1]) - (q[1]-p[1])*(r[0]-p[0])
+    crosses = (orient(a, b, c)*orient(a, b, d) <= 0
+               and orient(c, d, a)*orient(c, d, b) <= 0
+               and max(min(a[0], b[0]), min(c[0], d[0])) <= min(max(a[0], b[0]), max(c[0], d[0]))
+               and max(min(a[1], b[1]), min(c[1], d[1])) <= min(max(a[1], b[1]), max(c[1], d[1])))
+    if crosses:
+        return 0.0
+    return min(point_segment_distance(a, c, d), point_segment_distance(b, c, d),
+               point_segment_distance(c, a, b), point_segment_distance(d, a, b))
+
+
 class NavigationTests(unittest.TestCase):
+    def _assert_crowd_safe(self, result, actor_specs, walls, dt):
+        self.assertEqual(result.status, 'ok', result.reason)
+        by_id = {actor.actor_id: actor for actor in result.actors}
+        specs = {actor['id']: actor for actor in actor_specs}
+        self.assertEqual(set(by_id), set(specs))
+        for actor_id, trajectory in by_id.items():
+            spec = specs[actor_id]
+            self.assertEqual(trajectory.positions[0], tuple(spec['start']))
+            self.assertEqual(trajectory.positions[-1], tuple(spec['goal']))
+            self.assertEqual(len(trajectory.times), len(trajectory.positions))
+            self.assertTrue(all(b > a for a, b in zip(trajectory.times, trajectory.times[1:])))
+            for a, b, ta, tb in zip(trajectory.positions, trajectory.positions[1:],
+                                    trajectory.times, trajectory.times[1:]):
+                self.assertLessEqual(math.dist(a, b), spec['max_speed'] * (tb-ta) + 1e-9)
+                for wall in walls:
+                    lo, hi = wall['minimum'], wall['maximum']
+                    rect = (lo[0]-spec['radius'], lo[2]-spec['radius'],
+                            hi[0]+spec['radius'], hi[2]+spec['radius'])
+                    self.assertFalse(intersects(a, b, rect), (actor_id, a, b, rect))
+        ids = sorted(by_id)
+        for i, aid in enumerate(ids):
+            for bid in ids[i+1:]:
+                one, two = by_id[aid], by_id[bid]
+                self.assertEqual(one.times, two.times)
+                for a, b, c, d in zip(one.positions, one.positions[1:],
+                                      two.positions, two.positions[1:]):
+                    self.assertGreaterEqual(segment_distance(a, b, c, d),
+                                            specs[aid]['radius'] + specs[bid]['radius'] - 1e-8)
+
+    def test_simultaneous_corner_swap_avoids_central_box_and_each_other(self):
+        walls = [box(4, 4, 6, 6)]
+        actors = [
+            {'id': 'west', 'start': (1, 1), 'goal': (9, 9), 'radius': .25, 'max_speed': 1.5},
+            {'id': 'east', 'start': (9, 1), 'goal': (1, 9), 'radius': .25, 'max_speed': 1.5},
+        ]
+        args = (actors, (0, 0, 10, 10), walls)
+        result = simulate(*args, dt=.1, max_steps=300, cell_size=.5)
+        self._assert_crowd_safe(result, actors, walls, .1)
+        self.assertEqual(result, simulate(list(reversed(actors)), (0, 0, 10, 10), walls,
+                                          dt=.1, max_steps=300, cell_size=.5))
+
+    def test_different_speed_crossing_checks_between_sample_collisions(self):
+        actors = [
+            {'id': 'horizontal', 'start': (1, 5), 'goal': (9, 5), 'radius': .3, 'max_speed': 1.2},
+            {'id': 'vertical', 'start': (5, 1), 'goal': (5, 9), 'radius': .3, 'max_speed': .7},
+        ]
+        result = simulate(actors, (0, 0, 10, 10), [], dt=.1, max_steps=250, cell_size=.5)
+        self._assert_crowd_safe(result, actors, [], .1)
+        self.assertEqual(result, simulate(actors, (0, 0, 10, 10), [], dt=.1,
+                                          max_steps=250, cell_size=.5))
+
+    def test_simulation_reports_start_goal_and_budget_failures(self):
+        blocked_start = [{'id': 'a', 'start': (1, 1), 'goal': (8, 8), 'radius': .2,
+                          'max_speed': 1}]
+        self.assertEqual(simulate(blocked_start, (0, 0, 10, 10), [box(.5, .5, 1.5, 1.5)],
+                                  dt=.1, max_steps=20).status, 'infeasible-start')
+        wall = [box(4.9, 0, 5.1, 10)]
+        self.assertEqual(simulate(blocked_start, (0, 0, 10, 10), wall,
+                                  dt=.1, max_steps=200).status, 'no-route')
+        slow = [{'id': 'a', 'start': (1, 1), 'goal': (8, 8), 'radius': .2,
+                 'max_speed': .1}]
+        self.assertEqual(simulate(slow, (0, 0, 10, 10), [], dt=.1, max_steps=2).status,
+                         'step-budget')
+
     def test_off_grid_connectors_cannot_cross_blocked_corner(self):
         walls = [box(.9, -.1, 1.1, .1), box(-.1, .9, .1, 1.1)]
         for start, goal in (((.25, .25), (1, 1)), ((1, 1), (.25, .25))):
