@@ -14,6 +14,77 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_merge_preserves_glare_outliner_and_shifted_ray_gate_entries(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename, expected in (
+            ('test_rig_camera3d_shifted_orthographic_rays.py', 'schema-math'),
+            ('test_rig_editor3d_outliner.py', 'schema-math'),
+            ('test_rig_cinematics3d_glare.py', 'schema-math'),
+            ('test_rig_cinematics3d_masked_grade_composite.py', 'schema-math'),
+            ('test_rig_continuity_rig_comparison.py', 'interoperability'),
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(
+                    [gate for gate, files in groups.items() for name in files if name == filename],
+                    [expected],
+                )
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_camera3d_shifted_orthographic_rays.py',
+            'test_rig_editor3d_outliner.py',
+            'test_rig_cinematics3d_glare.py',
+        ):
+            with self.subTest(discovered=filename):
+                self.assertEqual(patterns.count(filename), 1)
+
+    def test_cinematics3d_glare_and_editor3d_outliner_run_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        pairs = (
+            ('test_rig_cinematics3d_glare.py', 'test_cinematics3d_glare.py'),
+            ('test_rig_editor3d_outliner.py', 'test_editor3d_outliner.py'),
+        )
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            modules_2d = regression_modules('2d')
+            modules_all = regression_modules('all')
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        compat_patterns = self._gate_patterns('compatibility')
+        schema_patterns = self._gate_patterns('schema-math')
+
+        for name, old_name in pairs:
+            with self.subTest(module=name):
+                self.assertTrue((ROOT / 'tests' / name).is_file())
+                self.assertFalse((ROOT / 'tests' / old_name).exists())
+                self.assertNotIn(name, modules_2d)
+                self.assertNotIn(old_name, modules_2d)
+                self.assertIn(name, modules_all)
+                self.assertEqual([gate for gate, files in groups.items() for file in files if file == name],
+                                 ['schema-math'])
+                self.assertEqual(schema_patterns.count(name), 1)
+                self.assertNotIn(name, compat_patterns)
+                self.assertNotIn(old_name, compat_patterns)
+
+    def test_lookdev_shot_evaluation_is_discovered_only_by_lookdev(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_lookdev_shot_evaluation.py'
+        old_name = 'test_lookdev_shot_evaluation.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            modules_2d = regression_modules('2d')
+            modules_all = regression_modules('all')
+        self.assertTrue((ROOT / 'tests' / name).is_file())
+        self.assertFalse((ROOT / 'tests' / old_name).exists())
+        self.assertIn(ROOT / 'tests' / name, (ROOT / 'tests').glob('*lookdev*py'))
+        self.assertIn(name, modules_all)
+        compat_patterns = self._gate_patterns('compatibility')
+        for filename in (name, old_name):
+            self.assertNotIn(filename, modules_2d)
+            self.assertNotIn(filename, compat_patterns)
+
     def test_merge_preserves_camera_editor_and_landmark_gate_entries(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename, expected in (
