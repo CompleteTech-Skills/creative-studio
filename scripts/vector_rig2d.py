@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
+import math
 import os
 import sys
 
@@ -62,11 +64,32 @@ def _list_arguments(argv):
     # so _integers reports the same error regardless of the negative item's position.
     args = []
     for arg in argv:
-        if args and args[-1] in ('--scales', '--margins') and arg.startswith('-') and arg[1:2].isdigit():
+        if args and args[-1] in ('--scales', '--margins', '--frames') and arg.startswith('-') and arg[1:2].isdigit():
             args[-1] += '=' + arg
         else:
             args.append(arg)
     return args
+
+
+def _frames(value):
+    fields = [part.strip() for part in value.split(',')]
+    result = []
+    for part in fields:
+        if not part or part.startswith('-'):
+            raise RigError('VECTOR_RIG2D_ARGUMENT', 'Give --frames comma-separated non-negative finite numbers.',
+                           stage='vector-rig2d')
+        try:
+            if part.isascii() and part.isdecimal():
+                number = int(part)
+            else:
+                number = float(part)
+                if not math.isfinite(number) or number < 0:
+                    raise ValueError('bad frame')
+        except ValueError:
+            raise RigError('VECTOR_RIG2D_ARGUMENT', 'Give --frames comma-separated non-negative finite numbers.',
+                           stage='vector-rig2d') from None
+        result.append(number)
+    return result
 
 
 def _integers(value, option):
@@ -79,20 +102,35 @@ def _integers(value, option):
     raise RigError('VECTOR_RIG2D_ARGUMENT', f'Give {option} comma-separated whole numbers.', stage='vector-rig2d')
 
 
-def _bake(args):
+def _read_json(path, option):
     import rig_errors
-    from vector_multidpi_bake import bake_multidpi
 
-    scales = _integers(args.scales, '--scales')
     try:
-        rig = rig_errors.decode_json(_read(args.rig))
+        raw = _read(path)
+        return rig_errors.decode_json(raw), hashlib.sha256(raw).hexdigest()
     except RigError as exc:
         if exc.report['code'] == 'RIG_JSON_DUPLICATE':
             raise RigError('RIG_JSON_DUPLICATE', 'A JSON object repeats a key.', stage='vector-rig2d') from exc
         if exc.report['code'] == 'VECTOR_RIG2D_FILE':
-            raise RigError('VECTOR_RIG2D_FILE', 'Give --rig a readable regular file.', stage='vector-rig2d') from exc
+            raise RigError('VECTOR_RIG2D_FILE', f'Give {option} a readable regular file.', stage='vector-rig2d') from exc
         raise
-    return dict(ok=True, manifest=bake_multidpi(rig, scales, args.destination))
+
+
+def _bake(args):
+    from vector_multidpi_bake import bake_multidpi
+
+    scales = _integers(args.scales, '--scales')
+    if args.clip is None and args.frames is not None:
+        raise RigError('VECTOR_RIG2D_ARGUMENT', 'Give --clip when specifying --frames.', stage='vector-rig2d')
+    if args.clip is not None and args.frames is None:
+        raise RigError('VECTOR_RIG2D_ARGUMENT', 'Give --frames when baking a clip.', stage='vector-rig2d')
+    frames = None if args.frames is None else _frames(args.frames)
+    rig, rig_sha256 = _read_json(args.rig, '--rig')
+    if args.clip is None:
+        return dict(ok=True, manifest=bake_multidpi(rig, scales, args.destination))
+    clip, clip_sha256 = _read_json(args.clip, '--clip')
+    return dict(ok=True, manifest=bake_multidpi(rig, scales, args.destination, clip=clip, frames=frames,
+                                                 rig_sha256=rig_sha256, clip_sha256=clip_sha256))
 
 
 def _pack(args):
@@ -131,8 +169,10 @@ def main(argv=None):
     commands.add_parser('capabilities', help='Report the contracts and what is not implemented yet.')
     validate = commands.add_parser('validate', help='Validate one puppet rig, Lottie export profile or 9-slice pack.')
     validate.add_argument('--file', required=True, help='2D vector rig JSON document.')
-    bake = commands.add_parser('bake-multidpi', help='Render a vector puppet rest pose at each requested scale.')
+    bake = commands.add_parser('bake-multidpi', help='Render a vector puppet rest pose or clip at each requested scale.')
     bake.add_argument('--rig', required=True, help='Vector puppet rig JSON document.')
+    bake.add_argument('--clip', help='Optional transform-only vector puppet clip JSON document.')
+    bake.add_argument('--frames', help='Comma-separated non-negative frame positions when baking a clip.')
     bake.add_argument('--scales', required=True, help='Distinct comma-separated integer scales, e.g. 1,2,4.')
     bake.add_argument('--destination', required=True, help='Existing directory with unused sheet and manifest names.')
     pack = commands.add_parser('pack-nineslice', help='Pack a PNG or SVG frame with fixed corners.')
