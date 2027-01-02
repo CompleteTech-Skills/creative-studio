@@ -8,6 +8,7 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 GROUPS={
  'schema-math': [
+     'test_rig_terrain_drainage_confluence_regression.py',
      'test_rig_robotics_mjcf_sdf.py',
      'test_rig_vrm_humanoid.py',
      'test_rig_audio_spatial_3d.py',
