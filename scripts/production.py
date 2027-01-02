@@ -181,7 +181,14 @@ def dispatch(args):
         bundle = load_project(root / 'project.json')
         if args.max_frames is not None and not args.shot:
             raise ValueError('--max-frames is supported only for an individual shot')
-        kwargs = {'track_layers': not args.no_layers, 'progress': _progress}
+        if not args.master_audio and (args.target_lufs is not None or args.ceiling_dbfs is not None):
+            raise ValueError('--target-lufs and --ceiling-dbfs require --master-audio')
+        kwargs = {'track_layers': not args.no_layers, 'progress': _progress,
+                  'mastering': args.master_audio}
+        if args.target_lufs is not None:
+            kwargs['target_lufs'] = args.target_lufs
+        if args.ceiling_dbfs is not None:
+            kwargs['ceiling_dbfs'] = args.ceiling_dbfs
         if args.shot:
             manifest = render_shot(bundle, args.shot, args.destination, max_frames=args.max_frames, **kwargs)
         else:
@@ -241,6 +248,12 @@ def build_parser():
     target.add_argument('--shot')
     render.add_argument('--max-frames', type=int)
     render.add_argument('--no-layers', action='store_true')
+    render.add_argument('--master-audio', action='store_true',
+                        help='opt in to whole-program loudness normalization and sample-domain limiting')
+    render.add_argument('--target-lufs', type=float,
+                        help='target approximate integrated loudness (requires --master-audio)')
+    render.add_argument('--ceiling-dbfs', type=float,
+                        help='sample peak ceiling (requires --master-audio)')
     render.add_argument('--video', action='store_true')
     storyboard = command('storyboard', False)
     storyboard.add_argument('--render-dir', required=True)
