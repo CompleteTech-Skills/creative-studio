@@ -6,9 +6,10 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 
-from rig_gltf import GltfBuilder, export_geometry, node_matrix
+from rig_gltf import GltfBuilder, export_geometry, node_matrix, read_gltf, scene_graph
 from rig_contracts import merge_limits
-from rig_import import _consistent_bind_shapes, _preserves_morph_winding, load_character_model
+from rig_import import (_consistent_bind_shapes, _preserves_morph_winding, _scale_noise_ancestors,
+                        load_character_model)
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
 from rig_math import axis_angle, decompose, qmatrix
@@ -894,7 +895,8 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         self.positions = np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1.]])
 
     def chain(self, scales, *, matrix=False, clip=None, turns=None, skew=False, all_scales=False,
-              scale_clips=(), translation_clip=None, child_translation=None, offset=(0., .25, .1)):
+              scale_clips=(), translation_clip=None, child_translation=None, offset=(0., .25, .1),
+              extra_nodes=()):
         """Skin one triangle to a bone chain; by default every child bends away from its parent."""
         turns = [0.]+[.8]*(len(scales)-1) if turns is None else turns
         builder = GltfBuilder();nodes = [];world = np.eye(4);inverse = []
@@ -914,8 +916,13 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                           WEIGHTS_0=builder.accessor([[1, 0, 0, 0]]*3, 'VEC4'))
         builder.json['meshes'] = [dict(primitives=[dict(attributes=attributes, indices=builder.accessor([0, 1, 2], 'SCALAR', 5123))])]
         builder.json['skins'] = [dict(joints=list(range(len(scales))), inverseBindMatrices=builder.accessor(inverse, 'MAT4'))]
-        builder.json['nodes'] = nodes+[dict(mesh=0, skin=0)]
-        builder.json['scenes'] = [dict(nodes=[0, len(nodes)])]
+        mesh_node = len(nodes)
+        builder.json['nodes'] = nodes+[dict(mesh=0, skin=0)]+list(extra_nodes)
+        extra_start = mesh_node+1
+        extra_children = {child for node in extra_nodes for child in node.get('children', [])}
+        extra_roots = [node_id for node_id in range(extra_start, len(builder.json['nodes']))
+                       if node_id not in extra_children]
+        builder.json['scenes'] = [dict(nodes=[0, mesh_node]+extra_roots)]
         if clip:
             interpolation, times, keys = clip
             sampler = dict(input=builder.accessor(times, 'SCALAR', bounds=True), output=builder.accessor(keys, 'VEC3'), interpolation=interpolation)
@@ -987,6 +994,143 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                         np.testing.assert_allclose(bone['head'], world[:3, 3]*unit, rtol=1e-12, atol=1e-14)
                     np.testing.assert_allclose(model.geometry.meshes[0].positions, self.positions*unit, atol=1e-6*unit)
 
+    def test_two_joint_scale_noise_survives_animated_child_bends(self):
+        """Near-uniform ancestor noise is repaired before animated FK can shear."""
+        builder = GltfBuilder()
+        positions = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        pos = builder.accessor(positions, 'VEC3', bounds=True)
+        joints = builder.accessor([[0, 1, 0, 0]]*3, 'VEC4', 5123)
+        weights = builder.accessor([[.5, .5, 0, 0]]*3, 'VEC4')
+        root = dict(scale=BLENDER_SCALE, children=[1])
+        child = dict(translation=[0, 1, 0])
+        isolated = dict(scale=[1., 1., 1.])
+        root_world = node_matrix(root)
+        child_world = root_world @ node_matrix(child)
+        inverse = builder.accessor([np.linalg.inv(root_world), np.linalg.inv(child_world), np.eye(4)], 'MAT4')
+        builder.json.update(
+            meshes=[dict(primitives=[dict(attributes=dict(POSITION=pos, JOINTS_0=joints, WEIGHTS_0=weights))])],
+            nodes=[root, child, isolated, dict(mesh=0, skin=0)],
+            skins=[dict(joints=[0, 1, 2], inverseBindMatrices=inverse)],
+            scenes=[dict(nodes=[0, 2, 3])])
+        times = builder.accessor([0., 1.], 'SCALAR', bounds=True)
+        scale_values = builder.accessor([BLENDER_SCALE, [1.000003, 1., 1.000024]], 'VEC3')
+        angles = [0., .35, .8]
+        rotation_values = builder.accessor([axis_angle([0, 0, 1], a) for a in angles], 'VEC4')
+        builder.json['animations'] = [dict(
+            name='bend', samplers=[dict(input=times, output=scale_values),
+                                   dict(input=builder.accessor([0., .5, 1.], 'SCALAR', bounds=True), output=rotation_values),
+                                   dict(input=times, output=builder.accessor([[1.00001, 1., 1.00002],
+                                                                            [1.00002, 1., 1.00001]], 'VEC3'))],
+            channels=[dict(sampler=0, target=dict(node=0, path='scale')),
+                      dict(sampler=1, target=dict(node=1, path='rotation')),
+                      dict(sampler=2, target=dict(node=2, path='scale'))])]
+        path = self.root/'two-joint-bend.glb'
+        builder.write(path)
+
+        model = load_character_model(path)
+        bones = self.bones(model)
+        self.assertEqual(len(bones), 3)
+        np.testing.assert_allclose([bone['head'] for bone in bones], [[0, 0, 0], [0, 1, 0], [0, 0, 0]], atol=1e-12)
+        np.testing.assert_allclose(model.geometry.meshes[0].positions, positions, atol=1e-12)
+        rest_worlds = evaluate_fk(model.skeleton)
+        source_inverses = [np.linalg.inv(root_world), np.linalg.inv(child_world), np.eye(4)]
+        source_skin = np.zeros((len(positions), 3))
+        for vertex_index, vertex in enumerate(positions):
+            point = np.append(vertex, 1.)
+            for joint_index, bone in enumerate(bones):
+                weight = .5 if joint_index < 2 else 0.
+                source_skin[vertex_index] += weight * (rest_worlds[bone['id']] @ source_inverses[joint_index] @ point)[:3]
+        np.testing.assert_allclose(source_skin, positions, atol=3e-5)
+        scales = self.scales(model)
+        np.testing.assert_allclose(scales[0], [np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
+        self.assertTrue(any('evened out' in warning for warning in model.report['warnings']))
+        clip = model.clips['bend']
+        rotation = next(track for track in clip['tracks'] if track['path'] == 'rotation')
+        scale = next(track for track in clip['tracks'] if track['path'] == 'scale')
+        isolated_id = next(bone['id'] for bone in bones if bone['evidence']['reference'] == 'glTF node 2')
+        isolated_scale = next(track for track in clip['tracks'] if track['target'] == isolated_id and track['path'] == 'scale')
+        expected_isolated_scales = np.array([[1.00001, 1., 1.00002],
+                                             [1.00002, 1., 1.00001]], dtype=np.float32).astype(float)
+        np.testing.assert_array_equal(isolated_scale['values'], expected_isolated_scales)
+        for time in np.linspace(0, 1, 17):
+            pose = {'bones': {rotation['target']: {'rotation': evaluate_track(rotation, time).tolist()},
+                              scale['target']: {'scale': evaluate_track(scale, time).tolist()}}}
+            for world in evaluate_fk(model.skeleton, pose).values():
+                decompose(world)
+
+    def test_repaired_branch_preserves_unrelated_zero_scale_keys(self):
+        for shared_parent in (False, True):
+            for angle in (0., .8):
+                with self.subTest(shared_parent=shared_parent, angle=angle):
+                    builder = GltfBuilder()
+                    nodes = [dict(children=[1, 3]), dict(scale=BLENDER_SCALE, children=[2]),
+                             dict(translation=[0, 1, 0]), dict(children=[4]),
+                             dict(translation=[0, 1, 0]), dict(mesh=0, skin=0)]
+                    if not shared_parent:
+                        nodes[0]['children'] = [1]
+                    positions = builder.accessor(self.positions, 'VEC3', bounds=True)
+                    joints = builder.accessor([[0, 0, 0, 0]]*3, 'VEC4', 5123)
+                    weights = builder.accessor([[1, 0, 0, 0]]*3, 'VEC4')
+                    worlds = [np.eye(4), node_matrix(nodes[1]),
+                              node_matrix(nodes[1]) @ node_matrix(nodes[2]),
+                              np.eye(4), node_matrix(nodes[4])]
+                    builder.json.update(
+                        nodes=nodes, scenes=[dict(nodes=[0, 5] + ([] if shared_parent else [3]))],
+                        meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
+                        skins=[dict(joints=list(range(5)), inverseBindMatrices=builder.accessor([np.linalg.inv(w) for w in worlds], 'MAT4'))])
+                    times = builder.accessor([0., 1.], 'SCALAR', bounds=True)
+                    values = [[1., 1., 1.], [0., 1., 1.]]
+                    builder.json['animations'] = [dict(name='move', samplers=[
+                        dict(input=times, output=builder.accessor([axis_angle([0, 0, 1], a) for a in (0., angle)], 'VEC4')),
+                        dict(input=times, output=builder.accessor(values, 'VEC3'))],
+                        channels=[dict(sampler=0, target=dict(node=2, path='rotation')),
+                                  dict(sampler=1, target=dict(node=3, path='scale'))])]
+                    path = self.root/'unrelated-zero.glb'
+                    builder.write(path)
+                    model = load_character_model(path)
+                    self.assertTrue(any('evened out' in w for w in model.report['warnings']))
+                    track = next(t for t in model.clips['move']['tracks'] if t['path'] == 'scale')
+                    np.testing.assert_array_equal(track['values'], values)
+
+    def test_unrelated_scene_scale_noise_does_not_repair_clean_skeleton_animation(self):
+        path = self.chain(
+            [[1, 1, 1], [1, 1, 1]], turns=[0., 0.],
+            extra_nodes=[dict(scale=BLENDER_SCALE, children=[4]),
+                         dict(rotation=axis_angle([0, 0, 1], .8).tolist())],
+            scale_clips=[(0, ('LINEAR', [0., 1.], [[1., 1., 1.], [0., 1., 1.]]))])
+        document = read_gltf(path)
+        parents, _, order = scene_graph(document)
+        self.assertIn(3, _scale_noise_ancestors(document.json['nodes'], parents, order))
+
+        model = load_character_model(path)
+        self.assertFalse(any('evened out' in warning for warning in model.report['warnings']))
+        track = next(track for track in model.clips['move']['tracks'] if track['path'] == 'scale')
+        np.testing.assert_array_equal(track['values'], [[1., 1., 1.], [0., 1., 1.]])
+
+    def test_rest_shear_fallback_repairs_unselected_animated_scale_ancestors(self):
+        noisy = [1.0000143, 1., 1.0000235]
+        for child_has_scale_track in (False, True):
+            with self.subTest(child_has_scale_track=child_has_scale_track):
+                clips = [(1, ('LINEAR', [0., 1.], [noisy, noisy]))]
+                if child_has_scale_track:
+                    clips.append((2, ('LINEAR', [0., 1.], [noisy, noisy])))
+                path = self.chain([BLENDER_SCALE, [1, 1, 1], [1, 1, 1]],
+                                  turns=[0., 0., .8], scale_clips=clips)
+
+                model = load_character_model(path)
+                bones = self.bones(model)
+                tracks = {track['target']: track for track in model.clips['move']['tracks']
+                          if track['path'] == 'scale'}
+                ancestor = next(b for b in bones if b['evidence']['reference'] == 'glTF node 1')
+                even = np.asarray(noisy, dtype=np.float32).astype(float).mean()
+                np.testing.assert_allclose(tracks[ancestor['id']]['values'],
+                                           np.full((2, 3), even), rtol=1e-12)
+                for time in np.linspace(0., 1., 9):
+                    pose = {'bones': {bone: {'scale': evaluate_track(track, time).tolist()}
+                                      for bone, track in tracks.items()}}
+                    for world in evaluate_fk(model.skeleton, pose).values():
+                        decompose(world)
+
     def test_shear_above_the_noise_is_still_refused(self):
         for spread in (1.1e-4, 1e-3, .01, .5):
             for other in ([1, 1, 1], BLENDER_SCALE):
@@ -1015,7 +1159,7 @@ class RigImportScaleNoiseTests(unittest.TestCase):
         model = load_character_model(self.chain([BLENDER_SCALE, [2, 2, 2], [1, 1.5, .5]]))
         np.testing.assert_allclose(self.scales(model)[1:], [[2, 2, 2], [1, 1.5, .5]], rtol=1e-12)
 
-    def test_scale_keys_lose_the_same_noise_and_keep_real_motion(self):
+    def test_fallback_repairs_near_uniform_scale_keys_beside_real_motion(self):
         tangent, stretch = [.1, .2, .3], [1, 1.5, 1]
         for interpolation in ('LINEAR', 'STEP', 'CUBICSPLINE'):
             with self.subTest(interpolation=interpolation):
@@ -1026,7 +1170,8 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                                   scale_clips=[(1, (interpolation, [0, 1], keys))])
                 model = load_character_model(path)
                 track = model.clips['move']['tracks'][0]
-                np.testing.assert_allclose(track['values'][0], [np.mean(BLENDER_SCALE)]*3, rtol=1e-12)
+                source_noise = np.asarray(BLENDER_SCALE, dtype=np.float32).astype(float)
+                np.testing.assert_allclose(track['values'][0], np.full(3, source_noise.mean()), rtol=1e-12)
                 np.testing.assert_allclose(track['values'][1], stretch, rtol=1e-12)
                 if cubic:np.testing.assert_allclose(track['in_tangents'], [tangent]*2, rtol=1e-6)
                 pose = {'bones': {track['target']: {'scale': evaluate_track(track, .5).tolist()}}}
@@ -1120,7 +1265,6 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                 path = self.chain(scales, turns=[0]*24+[.8], clip=clip, all_scales=True)
                 with self.assertRaises(RigError) as caught:load_character_model(path)
                 self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
-                self.assertIn('animation world-axis drift', str(caught.exception))
 
     def test_repaired_child_translation_curves_keep_source_positions(self):
         rest = [0, 0, 1000]

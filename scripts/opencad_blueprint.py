@@ -257,3 +257,113 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
     label = ET.SubElement(root, 'text', {'x': '0', 'y': str(max(height, 1)+10), 'font-size': '5', 'font-family': 'monospace', 'textLength': str(label_width), 'lengthAdjust': 'spacingAndGlyphs'})
     label.text = label_text
     return ET.tostring(root, encoding='unicode', short_empty_elements=True)
+
+
+def blueprint_sheet_svg(mesh, part_info=None, projection='third-angle', crease_angle_deg=30.0):
+    """Draw front, top, right, and isometric orthographic views in metric units.
+
+    ``part_info`` is an optional mapping with ``title``, ``part_number``,
+    ``revision`` and ``material`` fields. Each view is classified in its own
+    orthonormal basis. ``projection`` selects the conventional view placement.
+    """
+    if projection not in ('first-angle', 'third-angle'):
+        raise ValueError("projection must be 'first-angle' or 'third-angle'")
+    if isinstance(crease_angle_deg, bool) or not isinstance(crease_angle_deg, (int, float)) or not math.isfinite(crease_angle_deg) or not 0 <= crease_angle_deg <= 180:
+        raise ValueError('crease angle must be between 0 and 180 degrees')
+    info = {} if part_info is None else dict(part_info)
+    try:
+        positions, _ = _integer_positions(mesh.positions)
+        raw_faces = list(mesh.triangles)
+        faces = [tuple(int(i) for i in face) for face in raw_faces]
+    except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('invalid mesh') from exc
+    if not positions or not faces or any(len(p) != 3 for p in positions):
+        raise ValueError('mesh needs finite 3D positions and triangles')
+    adjacency = defaultdict(list)
+    for index, face in enumerate(faces):
+        if len(face) != 3 or any(i < 0 or i >= len(positions) or i != raw
+                                 for i, raw in zip(face, raw_faces[index])):
+            raise ValueError('invalid triangle indices')
+        _normal(*(positions[i] for i in face))
+        for a, b in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
+            adjacency[tuple(sorted((a, b)))].append(index)
+    def dot(a, b):
+        return sum(x*y for x, y in zip(a, b))
+    def cross(a, b):
+        return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+    def unit(a):
+        length = math.sqrt(dot(a, a))
+        return tuple(x/length for x in a)
+    eye = unit((1, 1, 1))
+    iso_right = unit(cross((0, 0, 1), eye))
+    iso_up = unit(cross(eye, iso_right))
+    bases = {
+        'front': ((1, 0, 0), (0, 0, 1), (0, -1, 0)),
+        'top': ((1, 0, 0), (0, 1, 0), (0, 0, 1)),
+        'right': ((0, 1, 0), (0, 0, 1), (1, 0, 0)),
+        'isometric': (iso_right, iso_up, eye),
+    }
+    # Apply the established selected-edge × triangle budget across views.
+    # Normal directions are transformed by the same view basis as the mesh.
+    normals = [_normal(*(positions[i] for i in face)) for face in faces]
+    selected_total = 0
+    for _, _, view_eye in bases.values():
+        selected = 0
+        for adjacent in adjacency.values():
+            if len(adjacent) != 2:
+                selected += 1
+                continue
+            n, m = (normals[i] for i in adjacent)
+            nd, md = dot(n, view_eye), dot(m, view_eye)
+            if ((nd <= 0 <= md or md <= 0 <= nd) and (nd != 0 or md != 0)) or _crease(n, m, crease_angle_deg):
+                selected += 1
+        selected_total += selected
+    if selected_total * len(faces) > _MAX_PAIRS:
+        raise ValueError('mesh exceeds drawing work limit')
+    used_indices = sorted({i for face in faces for i in face})
+    used_positions = [mesh.positions[i] for i in used_indices]
+    remap = {old: new for new, old in enumerate(used_indices)}
+    view_faces = [tuple(remap[i] for i in face) for face in faces]
+    rendered = {}
+    projected_sizes = {}
+    for name, basis in bases.items():
+        transformed = [tuple(dot(p, axis) for axis in basis) for p in used_positions]
+        proxy = type('MeshView', (), {'positions': transformed, 'triangles': view_faces})()
+        rendered[name] = ET.fromstring(blueprint_svg(proxy, crease_angle_deg))
+        projected_sizes[name] = tuple((max(p[j] for p in transformed)-min(p[j] for p in transformed))*1000 for j in (0,1))
+
+    extents = [float((max(p[i] for p in used_positions)-min(p[i] for p in used_positions))*1000) for i in range(3)]
+    cell = max(1.0, *(max(size) for size in projected_sizes.values())) + 22
+    margin, header = 12.0, 30.0
+    title_text = ' | '.join(f'{k}: {v}' for k, v in
+                            [('Title', str(info.get('title', 'Part drawing')))] +
+                            [(key.replace('_', ' ').title(), str(info[key]))
+                             for key in ('part_number', 'revision', 'material') if key in info])
+    sheet_w = max(2*cell + 2*margin, len(title_text)*3 + 2*margin)
+    sheet_h = 2*cell + 2*margin + header
+    sheet = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', width=f'{sheet_w:g}mm', height=f'{sheet_h:g}mm', viewBox=f'0 0 {sheet_w:g} {sheet_h:g}', attrib={'data-projection': projection})
+    if projection == 'third-angle':
+        slots = {'front':(0,1), 'top':(0,0), 'right':(1,1), 'isometric':(1,0)}
+    else:
+        slots = {'front':(1,0), 'top':(1,1), 'right':(0,0), 'isometric':(0,1)}
+    for name, (col, row) in slots.items():
+        view = rendered[name]
+        x = margin + col*cell
+        y = header + margin + row*cell
+        group = ET.SubElement(sheet, 'g', {'data-view':name, 'transform':f'translate({x:.12g} {y:.12g})'})
+        for child in list(view):
+            if child.tag.endswith('text'):
+                continue
+            group.append(child)
+        ET.SubElement(group, 'text', {'class':'view-label','x':'0','y':'-4','font-size':'5'}).text = name.upper()
+        # Horizontal and vertical dimensions are in the same millimetre scale.
+        dims = projected_sizes[name]
+        for index, (axis, value) in enumerate(zip(('width','height'), dims)):
+            y_dim = dims[1] + 8 + index*5
+            ET.SubElement(group, 'text', {'class':'dimension','data-axis':axis,'x':'0','y':f'{y_dim:.12g}','font-size':'4'}).text = f'{value:.12g} mm'
+    ET.SubElement(sheet, 'text', {'class':'title-block','x':str(margin),'y':'18',
+                                  'font-size':'5','font-family':'monospace',
+                                  'textLength':str(len(title_text)*3),
+                                  'lengthAdjust':'spacingAndGlyphs'}).text = title_text
+    ET.SubElement(sheet, 'text', {'class':'overall-dimensions','x':str(margin),'y':'25','font-size':'4'}).text = 'Overall X × Y × Z: ' + ' × '.join(f'{v:.12g} mm' for v in extents)
+    return ET.tostring(sheet, encoding='unicode', short_empty_elements=True)
