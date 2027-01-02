@@ -1,9 +1,11 @@
 """Offline recovery of one exact file from explicitly supplied libraries."""
 from contextlib import closing
 from copy import deepcopy
+import os
 import sqlite3
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,7 @@ class AssetLibraryRepairTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         fixture = foundation_fixture.AssetLibraryTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -175,3 +177,30 @@ class AssetLibraryRepairTests(unittest.TestCase):
         self.assertEqual(self.destination.list_references(), before_history)
         self.assertEqual(versions.state('triangle')['promoted'], self.reference)
         self.assertIn(second, self.destination.list_references())
+
+    # Public delivery treats unexpected skips as failures, and Windows accounts
+    # may not create symlinks, so define this test only on POSIX.
+    if os.name == 'posix':
+        def test_repair_fixture_accepts_a_symlinked_temp_directory(self):
+            temporary_directory = tempfile.TemporaryDirectory
+            with tempfile.TemporaryDirectory() as outer:
+                outer = Path(outer).resolve()
+                link = outer / 'temp-link'
+                link.symlink_to(outer, target_is_directory=True)
+
+                class LinkedTemporaryDirectory:
+                    def __init__(self):
+                        self._actual = temporary_directory(dir=outer)
+                        self.name = str(link / Path(self._actual.name).name)
+
+                    def cleanup(self):
+                        self._actual.cleanup()
+
+                case = AssetLibraryRepairTests('test_repair_reports_unrelated_dependency_failure')
+                with patch(__name__ + '.tempfile',
+                           SimpleNamespace(TemporaryDirectory=LinkedTemporaryDirectory)):
+                    case.setUp()
+                    try:
+                        case.test_repair_reports_unrelated_dependency_failure()
+                    finally:
+                        case.doCleanups()
