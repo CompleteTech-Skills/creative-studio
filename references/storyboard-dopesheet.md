@@ -86,8 +86,10 @@ scenes.
 
 Animation3D clips without tracks have a dedicated bar showing the clip name
 and full duration. Overlapping contacts use separate rows within their lane.
-Point markers also use separate rows when their plotted widths overlap,
-even at distinct frame times. The lane toggle controls all its rows.
+Identical keys on the same lane and exact frame (such as multiple component or
+property tracks keyed together) are merged into one key mark. Distinct point
+markers still use separate rows when their plotted widths overlap, even at
+distinct frame times. The lane toggle controls all its rows.
 Tracks named `Events` or `Contacts` have separate toggles from the corresponding
 event and contact lanes.
 Rig event tooltips include the target and any supplied value.

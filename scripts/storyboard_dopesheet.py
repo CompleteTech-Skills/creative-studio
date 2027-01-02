@@ -59,6 +59,10 @@ class Lane:
     label: str
     marks: list = field(default_factory=list)
     budget: list = field(default_factory=lambda: [0])
+    _seen_keys: set = field(default_factory=set, init=False, repr=False)
+
+    def __post_init__(self):
+        self._seen_keys = {(m.start, m.label) for m in self.marks if m.kind == 'key' and m.end is None}
 
 
 @dataclass
@@ -89,10 +93,16 @@ def add(lane, kind, start, end=None, label=''):
     end = number(end) if end is not None else None
     if start < 0 or (end is not None and end < start):
         raise ValueError('Invalid chart interval')
+    label = str(label)
+    key_token = (start, label) if kind == 'key' and end is None else None
+    if key_token is not None and key_token in lane._seen_keys:
+        return
     if lane.budget[0] >= MAX_MARKS:
         raise ValueError('Too many chart marks')
+    if key_token is not None:
+        lane._seen_keys.add(key_token)
     lane.budget[0] += 1
-    lane.marks.append(Mark(kind, start, end, str(label)))
+    lane.marks.append(Mark(kind, start, end, label))
 
 
 def keys(node):
@@ -104,6 +114,10 @@ def keys(node):
         else:
             for child in node.values():
                 yield from keys(child)
+
+
+def key_frames(*nodes):
+    return sorted({number(frame) for node in nodes for frame in keys(node)})
 
 
 def retained_frame(clip, elapsed):
@@ -179,7 +193,7 @@ def from_production(scenes, clips=()):
         for instance in shot.get('instances', []):
             lane = chart.lane(instance['id'], 'Instance')
             tracks = instance.get('tracks', {})
-            for frame in keys(tracks):
+            for frame in key_frames(tracks):
                 add(lane, 'key', origin + frame, label='instance key')
             visibility = [(origin + key['frame'], key['value'])
                           for key in tracks.get('root', {}).get('visible', {}).get('keys', [])]
@@ -200,7 +214,7 @@ def from_production(scenes, clips=()):
                 duration = clip['duration_frames']
                 if duration <= 0:
                     raise ValueError('Clip duration must be positive')
-                clip_keys = list(keys(clip.get('tracks', {}))) + list(keys(clip.get('root', {})))
+                clip_keys = key_frames(clip.get('tracks', {}), clip.get('root', {}))
                 events = clip.get('events', [])
                 if not (clip_keys or clip.get('contacts') or clip.get('full_frames') or events):
                     continue
@@ -228,10 +242,10 @@ def from_production(scenes, clips=()):
                 if end < gap_end:
                     add_pose_spans(lane, clip, origin + end, origin + gap_end, drawing_visibility,
                                    frozen_frame=retained_frame(clip, end - start))
-        for frame in keys(shot.get('camera', {})):
+        for frame in key_frames(shot.get('camera', {})):
             add(chart.lane('Camera'), 'key', origin + frame, label='camera key')
         for prop in shot.get('props', []):
-            for frame in keys(prop.get('tracks', {})):
+            for frame in key_frames(prop.get('tracks', {})):
                 add(chart.lane(prop['id'], 'Prop'), 'key', origin + frame, label='prop key')
             for change in prop.get('ownership', []):
                 add(chart.lane(prop['id'], 'Prop'), 'handoff', origin + change['frame'], label=change.get('event', ''))
@@ -373,8 +387,14 @@ def layout_lane(lane, point_x):
     """Keep subrows in one toggle group. Points can overlay their clip bar."""
     spans = []
     footprints = []
+    seen_keys = set()
     for mark in lane.marks:
         if mark.end is None:
+            if mark.kind == 'key':
+                token = (mark.start, mark.label)
+                if token in seen_keys:
+                    continue
+                seen_keys.add(token)
             radius = CUT_WIDTH / 2 if mark.kind == 'cut' else DIAMOND_RADIUS
             center = point_x(mark.start)
             footprints.append((center - radius, center + radius, mark))

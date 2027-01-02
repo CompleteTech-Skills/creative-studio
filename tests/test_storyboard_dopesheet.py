@@ -799,6 +799,131 @@ class DopesheetTests(unittest.TestCase):
             self.assertEqual(tick.findtext('{*}title'), exact_end)
             self.assertIsNotNone(root.find(f'.//*[@data-kind="key"][@data-frame="{exact_end}"]'))
 
+    def test_production_coincident_keys_merge_across_tracks_and_boundaries(self):
+        frame_keys = [{'frame': f} for f in range(13)]
+        body = {f'part-{i}': {'offset': {'keys': frame_keys}, 'rotation': {'keys': frame_keys}}
+                for i in range(16)}
+        clip = {'id': 'walk', 'version': '1', 'duration_frames': 12, 'mode': 'loop',
+                'root': {'offset': {'keys': [{'frame': 0}, {'frame': 12}]}},
+                'tracks': {'body': body}}
+        instance_tracks = {
+            'body': {'head': {'rotation': {'keys': [{'frame': 0}, {'frame': 36}]}}},
+            'face': {'eyes': {'drawing': {'keys': [{'frame': 0}, {'frame': 36}]}}},
+            'mouth': {'mouth': {'drawing': {'keys': [{'frame': 0}]}}},
+        }
+        camera = {'position': {'keys': [{'frame': 0}, {'frame': 36}]},
+                  'zoom': {'keys': [{'frame': 0}, {'frame': 36}]}}
+        prop = {'id': 'cup', 'tracks': {
+            'position': {'keys': [{'frame': 0}, {'frame': 36}]},
+            'rotation': {'keys': [{'frame': 0}, {'frame': 36}]}}}
+        placements = [{'clip': 'walk@1', 'start_frame': 0, 'end_frame': 24},
+                      {'clip': 'walk@1', 'start_frame': 24, 'end_frame': 36}]
+        shot = {'id': 'a', 'duration_frames': 36, 'camera': camera, 'props': [prop],
+                'instances': [{'id': 'actor', 'tracks': instance_tracks, 'clips': placements}]}
+        second_tracks = {
+            'body': {'head': {'rotation': {'keys': [{'frame': 0}, {'frame': 12}]}}},
+            'face': {'eyes': {'drawing': {'keys': [{'frame': 0}, {'frame': 12}]}}},
+        }
+        second = {'id': 'b', 'duration_frames': 12, 'camera': {'position': {'keys': [{'frame': 0}]},
+                                                               'zoom': {'keys': [{'frame': 0}]}},
+                  'props': [{'id': 'cup', 'tracks': {'position': {'keys': [{'frame': 0}]},
+                                                     'rotation': {'keys': [{'frame': 0}]}}}],
+                  'instances': [{'id': 'actor', 'tracks': second_tracks,
+                                 'clips': [{'clip': 'walk@1', 'start_frame': 0, 'end_frame': 12}]}]}
+        chart = ds.from_production([{'shots': [shot, second]}], [clip])
+        svg = ds.to_svg(chart)
+        self.assertIn(svg, ds.to_html(chart))
+        lanes = {g.findtext('{*}text'): g for g in ET.fromstring(svg).findall('{*}g')}
+
+        actor_keys = [(p.get('data-frame'), p.findtext('{*}title'))
+                      for p in lanes['actor'].findall('{*}polygon[@data-kind="key"]')]
+        self.assertEqual(len(actor_keys), len(set(actor_keys)))
+        self.assertEqual([f for f, t in actor_keys if t.startswith('key: clip key ')],
+                         [str(f) for f in range(49)])
+        self.assertEqual([f for f, t in actor_keys if t.startswith('key: instance key ')],
+                         ['0', '36', '48'])
+
+        for lane_name, label in [('Camera', 'camera key'), ('cup', 'prop key')]:
+            lane = lanes[lane_name]
+            self.assertEqual(len(lane.findall('{*}line')), 1)
+            keys = [(p.get('data-frame'), p.findtext('{*}title'))
+                    for p in lane.findall('{*}polygon[@data-kind="key"]')]
+            self.assertEqual(keys, [('0', f'key: {label} (0)'), ('36', f'key: {label} (36)')])
+
+        manual = ds.Chart(lanes=[ds.Lane('manual', [
+            ds.Mark('key', Fraction(2), None, 'clip key'),
+            ds.Mark('key', Fraction(2), None, 'clip key'),
+        ])], end=Fraction(10))
+        manual_root = ET.fromstring(ds.to_svg(manual))
+        self.assertEqual(len(manual_root.findall('.//{*}polygon[@data-kind="key"]')), 1)
+
+    def test_production_pilot_repeated_six_times_and_many_tracks_fit_limits(self):
+        pilot = Path(ds.__file__).resolve().parents[1] / 'examples' / 'production-pilot'
+        project = ds.read_ref(pilot, {'path': 'project.json'})
+        scenes = [ds.read_ref(pilot, ref) for ref in project['scenes']]
+        clips = [ds.read_ref(pilot, ref) for ref in project['clips']]
+
+        with self.subTest(case='pilot'):
+            single = ds.from_production(scenes, clips)
+            single_svg = ds.to_svg(single)
+            self.assertIn(single_svg, ds.to_html(single))
+            single_lanes = {g.findtext('{*}text'): g for g in ET.fromstring(single_svg).findall('{*}g')}
+            self.assertEqual(len(single_lanes['Camera'].findall('{*}line')), 1)
+            for name in ('milo', 'luma'):
+                keys = [(p.get('data-frame'), p.findtext('{*}title'))
+                        for p in single_lanes[name].findall('{*}polygon[@data-kind="key"]')]
+                self.assertEqual(len(keys), len(set(keys)))
+
+        with self.subTest(case='pilot-x6'):
+            repeated = ds.from_production(scenes * 6, clips)
+            repeated_svg = ds.to_svg(repeated)
+            self.assertIn(repeated_svg, ds.to_html(repeated))
+            repeated_root = ET.fromstring(repeated_svg)
+            self.assertEqual(repeated_root.findall('{*}text')[-1].text, '4176')
+
+        with self.subTest(case='many-component-tracks'):
+            # 40 components x 2 properties x 25 frames looped across 600 frames per actor
+            # would exceed MAX_MARKS (50,000) if identical keys were counted per track.
+            dense_keys = [{'frame': f} for f in range(25)]
+            dense_clip = {'id': 'dense', 'version': '1', 'duration_frames': 24, 'mode': 'loop',
+                          'tracks': {'body': {
+                              f'comp-{i}': {'offset': {'keys': dense_keys}, 'rotation': {'keys': dense_keys}}
+                              for i in range(40)}}}
+            dense_scene = {'shots': [{'id': 'long', 'duration_frames': 600, 'instances': [
+                {'id': actor, 'clips': [{'clip': 'dense@1', 'start_frame': 0, 'end_frame': 600}]}
+                for actor in ('a', 'b')]}]}
+            dense_chart = ds.from_production([dense_scene], [dense_clip])
+            dense_svg = ds.to_svg(dense_chart)
+            self.assertIn(dense_svg, ds.to_html(dense_chart))
+            self.assertEqual(len(ET.fromstring(dense_svg).findall('.//{*}polygon[@data-kind="key"]')), 1202)
+
+    def test_sequence_boundary_keys_merge_without_merging_subframes(self):
+        override_a = {'id': 'turn', 'keys': [{'time': {'frame': 12}}]}
+        override_b = {'id': 'turn', 'keys': [{'time': {'frame': 0}},
+                                             {'time': {'frame': 0, 'subframe_ticks': 1}}]}
+        weight_a = {'id': 'fade', 'keys': [{'time': {'frame': 12}}]}
+        weight_b = {'id': 'fade', 'keys': [{'time': {'frame': 0}}]}
+        seq = {'total_frames': 24, 'shots': [
+            {'id': 'a', 'start_frame': 0, 'duration_frames': 12,
+             'actor_overrides': {'Milo': [override_a]},
+             'clip_placements': [{'id': 'p1', 'actor_id': 'Milo', 'layer_id': 'base',
+                                  'start_frame': 0, 'duration_frames': 12,
+                                  'clip': {'id': 'walk'}, 'weight_track': weight_a}]},
+            {'id': 'b', 'start_frame': 12, 'duration_frames': 12,
+             'actor_overrides': {'Milo': [override_b]},
+             'clip_placements': [{'id': 'p2', 'actor_id': 'Milo', 'layer_id': 'base',
+                                  'start_frame': 12, 'duration_frames': 12,
+                                  'clip': {'id': 'walk'}, 'weight_track': weight_b}]},
+        ]}
+        svg = ds.to_svg(ds.from_animation3d_sequence(seq))
+        lanes = {g.findtext('{*}text'): g for g in ET.fromstring(svg).findall('{*}g')}
+        override_frames = [p.get('data-frame')
+                           for p in lanes['Milo / Override: turn'].findall('{*}polygon[@data-kind="key"]')]
+        self.assertEqual(override_frames, ['12', '12000001/1000000'])
+        weight_frames = [p.get('data-frame')
+                         for p in lanes['Milo / Layer: base'].findall('{*}polygon[@data-kind="key"]')]
+        self.assertEqual(weight_frames, ['12'])
+
     def test_cli_writes_parseable_offline_files(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
