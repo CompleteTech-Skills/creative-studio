@@ -130,14 +130,16 @@ class ShardedRegressionTests(unittest.TestCase):
         links = {'test': ids['test_project_rejects_internal_file_and_directory_symlinks'],
                  'reason': 'Creating symlinks requires Windows privileges'}
         clip_links = {'test': gate.WINDOWS_NO_SYMLINK_PRIVILEGE, 'reason': 'no symlink privilege'}
+        fifo_tests = [{'test': name, 'reason': 'named pipes require POSIX'}
+                      for name in gate.WINDOWS_NO_FIFO_TESTS]
         other = dict(links, test=ids['test_production_manifest_size_limit'])
         wrong = [dict(fifo, reason='unrelated'), dict(links, reason='unrelated'), other]
         for system, skipped, unexpected in (
                 (SimpleNamespace(name='nt'), [fifo, links], []),
-                (SimpleNamespace(name='nt'), [fifo, links, clip_links], []),
-                (SimpleNamespace(name='nt', mkfifo=object()), [fifo, links], [fifo]),
+                (SimpleNamespace(name='nt'), [fifo, links, clip_links, *fifo_tests], []),
+                (SimpleNamespace(name='nt', mkfifo=object()), [fifo, links, *fifo_tests], [fifo, *fifo_tests]),
                 (SimpleNamespace(name='nt'), [fifo, links] + wrong, wrong),
-                (SimpleNamespace(name='posix'), [fifo, links], [fifo, links])):
+                (SimpleNamespace(name='posix'), [fifo, links, *fifo_tests], [fifo, links, *fifo_tests])):
             system.environ = {}
             summary = gate._merge_results([], {}, {}, {})
             summary['skipped'] = skipped
@@ -165,6 +167,42 @@ class ShardedRegressionTests(unittest.TestCase):
             summary['skipped'] = skipped
             with self.subTest(system=system, skipped=skipped), \
                     patch.object(gate, 'os', SimpleNamespace(name=system, environ={})), \
+                    patch.object(gate, '_merge_results', return_value=summary):
+                report, _ = self.run_gate({}, workers=1)
+                self.assertEqual(report['unexpected_skips'], unexpected)
+                self.assertEqual(report['ok'], not unexpected)
+
+    def test_only_windows_without_mkfifo_allows_fifo_skips(self):
+        atlas_cases = list(gate._cases(gate.load_module('test_studio_qa_cli_integration.py')))
+        style_cases = list(gate._cases(gate.load_module('test_style_catalog.py')))
+        skips = [
+            {'test': case.id(), 'reason': 'named pipes require POSIX'}
+            for case in style_cases + atlas_cases
+            if case.id().split('.')[-1] in {
+                'test_loader_rejects_named_pipes_without_blocking',
+                'test_idle_fifo_returns_invalid_without_blocking',
+            }
+        ]
+        self.assertEqual(len(skips), 2)
+        other = {
+            'test': 'test_studio_qa_cli_integration.AtlasCliIntegration.test_exact_thresholds_pass_and_keep_evidence_scope',
+            'reason': 'unexpected',
+        }
+        cases = (
+            ('nt', False, skips, []),
+            ('nt', False, skips + [other], [other]),
+            ('nt', True, skips, skips),
+            ('posix', False, skips, skips),
+            ('posix', True, skips, skips),
+        )
+        for system, has_mkfifo, skipped, unexpected in cases:
+            summary = gate._merge_results([], {}, {}, {})
+            summary['skipped'] = skipped
+            fake_os = SimpleNamespace(name=system, environ={})
+            if has_mkfifo:
+                fake_os.mkfifo = object()
+            with self.subTest(system=system, has_mkfifo=has_mkfifo, skipped=skipped), \
+                    patch.object(gate, 'os', fake_os), \
                     patch.object(gate, '_merge_results', return_value=summary):
                 report, _ = self.run_gate({}, workers=1)
                 self.assertEqual(report['unexpected_skips'], unexpected)
