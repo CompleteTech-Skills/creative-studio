@@ -44,6 +44,8 @@ GROUPS={
      'test_rig_cinematics3d_glare.py',
      'test_rig_cinematics3d_masked_grade_composite.py',
      'test_rig_pbr_library_contracts.py',
+     'test_rig_wardrobe_contracts.py',
+     'test_rig_wardrobe_loadout.py',
  ],
  'skinning':['test_rig_skinning.py', 'test_rig_weight_input_boundaries.py', 'test_rig_load_limits.py', 'test_rig_jpeg_work.py'],
  'animation-ik':['test_rig_constraint_circle.py', 'test_rig_controls.py', 'test_rig_ik_scale.py', 'test_rig_fold_matching_boundaries.py', 'test_rig_near_closed_matching.py', 'test_rig_tiny_chain_matching.py', 'test_rig_nested_fold.py', 'test_rig_fold_pole_precision.py', 'test_rig_fold_match_precision.py', 'test_rig_fold_world_precision.py', 'test_rig_fold_parent_frames.py', 'test_rig_fold_parent_translation.py', 'test_rig_fold_review_boundaries.py', 'test_rig_fold_asymmetric_rounding.py', 'test_rig_fold_finite_pole_range.py', 'test_rig_contact_orientation_validation.py', 'test_rig_animation.py', 'test_rig_loop_trim.py', 'test_rig_nla_evaluator.py', 'test_rig_facial_idle.py', 'test_rig_specializations.py', 'test_rig_eyelid_final_pose.py', 'test_rig_eyelid_local_pitch.py', 'test_rig_morph_authoring.py', 'test_rig_psd.py'],
