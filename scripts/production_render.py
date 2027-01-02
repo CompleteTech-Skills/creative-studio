@@ -38,6 +38,9 @@ MAX_AUDIO_TRACKS = 32
 MAX_AUDIO_SAMPLES = 192000 * 60 * 30
 MAX_AUDIO_BYTES = 512 * 1024 * 1024
 MAX_AUDIO_BLOCK = 4096
+# The DSP implementation measures a whole program in memory. Keep its opt-in
+# input bounded independently of the larger streaming PCM render allowance.
+MAX_MASTERING_SAMPLES = 48000 * 10
 MAX_RENDER_FRAMES = 18000
 MAX_LAYERS = 256
 MAX_RENDER_OUTPUT_BYTES = 4 * 1024 * 1024 * 1024
@@ -271,7 +274,8 @@ def atomic_json(path, value):
 def renderer_identity():
     folder = Path(__file__).resolve().parent
     implementation = {name: file_hash(folder/name) for name in
-                      ("production_render.py", "production_performance.py", "production_contracts.py")}
+                      ("production_render.py", "production_performance.py", "production_contracts.py",
+                       "production_audio_dsp.py")}
     return {"id": "hatch-reference-rgba", "version": RENDERER_VERSION,
             "code_sha256": object_hash(implementation), "implementation": implementation,
             "pillow": PILLOW_VERSION, "python": sys.version.split()[0],
@@ -634,7 +638,8 @@ def _lock_output(path):
 
 
 def render_shot(bundle, shot_id, output_dir, *, resume=True, max_frames=None,
-                track_layers=True, progress=None):
+                track_layers=True, progress=None, mastering=False,
+                target_lufs=-16.0, ceiling_dbfs=-1.0):
     """Render incrementally; all reused frames/layers are hash verified.
 
     The returned operation counters are ephemeral. Persisted manifests depend
@@ -666,7 +671,8 @@ def render_shot(bundle, shot_id, output_dir, *, resume=True, max_frames=None,
     with _lock_output(safe_path(output_dir, ".render.lock")):
         check_owner()
         return _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, estimate,
-                                   resume, max_frames, track_layers, progress)
+                                   resume, max_frames, track_layers, progress, mastering,
+                                   target_lufs, ceiling_dbfs)
 
 
 def _frame_manifest_estimate(bundle, shot):
@@ -677,7 +683,8 @@ def _frame_manifest_estimate(bundle, shot):
 
 
 def _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, estimate,
-                        resume, max_frames, track_layers, progress):
+                        resume, max_frames, track_layers, progress, mastering=False,
+                        target_lufs=-16.0, ceiling_dbfs=-1.0):
     shot = bundle["shots"][shot_id]
     duration = shot["duration_frames"]
     metadata_estimate = _frame_manifest_estimate(bundle, shot)
@@ -694,10 +701,13 @@ def _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, esti
     from production_workflow import shot_dependencies
     scene_id = _scene_id(bundle, shot_id)
     dependencies = shot_dependencies(bundle["root"], scene_id, shot_id, project=bundle)
+    audio_settings = {"enabled": mastering, "target_lufs": target_lufs,
+                      "ceiling_dbfs": ceiling_dbfs}
     manifest = {"schema_version": 1, "kind": "shot-render", "renderer": identity,
                 "project_id": bundle["project"]["id"], "scene_id": scene_id, "shot_id": shot_id,
                 "fixture": bundle["project"]["fixture"], "status": "partial", "settings": settings,
                 "fps": settings["fps"], "resolution": [settings["width"], settings["height"]],
+                "audio_settings": audio_settings,
                 "frame_count": duration, "dependencies": dependencies, "frames": [], "audio": None,
                 "resource_estimate": {"raster_work_bytes": estimate, "cache_bytes": cache_bytes,
                                       "frame_manifest_work_bytes": metadata_estimate,
@@ -798,7 +808,9 @@ def _render_shot_locked(bundle, shot_id, output_dir, settings, cache_bytes, esti
             audio = shot.get("audio", [])
             rate = _wave_info(bundle["root"], audio[0]["file"])[2]["sample_rate"] if audio else 48000
             manifest["audio"] = mix_audio(bundle["root"], audio, output_dir/"audio.wav", duration,
-                                           settings["fps"], sample_rate=rate)
+                                           settings["fps"], sample_rate=rate,
+                                           mastering=mastering, target_lufs=target_lufs,
+                                           ceiling_dbfs=ceiling_dbfs)
             manifest["status"] = "complete"
             atomic_json(manifest_path, manifest)
             write_preview(output_dir, manifest)
@@ -923,7 +935,8 @@ def _check_scene_destination(output_dir, project_id, scene_id):
     return manifest_path.is_file()
 
 
-def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True, progress=None):
+def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True, progress=None,
+                 mastering=False, target_lufs=-16.0, ceiling_dbfs=-1.0):
     """Render shot caches and assemble exact cuts with bounded immutable links."""
     bundle = _bundle(bundle)
     scene = next((x for x in bundle["scenes"] if x["id"] == scene_id), None)
@@ -956,15 +969,18 @@ def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True
     with _lock_output(safe_path(output_dir, ".scene.lock")):
         has_checkpoint = _check_scene_destination(output_dir, bundle["project"]["id"], scene_id)
         return _render_scene_locked(bundle, scene, output_dir, settings, count, resources, has_checkpoint,
-                                    resume, track_layers, progress)
+                                    resume, track_layers, progress, mastering, target_lufs, ceiling_dbfs)
 
 
 def _render_scene_locked(bundle, scene, output_dir, settings, count, resources, has_checkpoint,
-                         resume, track_layers, progress):
+                         resume, track_layers, progress, mastering=False,
+                         target_lufs=-16.0, ceiling_dbfs=-1.0):
     manifest = {"schema_version": 1, "kind": "scene-render", "renderer": renderer_identity(),
                 "project_id": bundle["project"]["id"], "scene_id": scene["id"],
                 "fixture": bundle["project"]["fixture"], "status": "partial",
                 "settings": settings, "fps": settings["fps"],
+                "audio_settings": {"enabled": mastering, "target_lufs": target_lufs,
+                                   "ceiling_dbfs": ceiling_dbfs},
                 "resolution": [settings["width"], settings["height"]], "frame_count": count,
                 "dependencies": {}, "frames": [], "shots": [], "dialogue": [], "audio": None,
                 "resource_estimate": resources,
@@ -1008,7 +1024,8 @@ def _render_scene_locked(bundle, scene, output_dir, settings, count, resources, 
         del rendered
     rate = _wave_info(bundle["root"], mixed_tracks[0]["file"])[2]["sample_rate"] if mixed_tracks else 48000
     manifest["audio"] = mix_audio(bundle["root"], mixed_tracks, output_dir/"audio.wav", count,
-                                   settings["fps"], sample_rate=rate)
+                                   settings["fps"], sample_rate=rate, mastering=mastering,
+                                   target_lufs=target_lufs, ceiling_dbfs=ceiling_dbfs)
     manifest["status"] = "complete"
     atomic_json(output_dir/"render-manifest.json", manifest)
     write_preview(output_dir, manifest)
@@ -1121,7 +1138,8 @@ def contact_sheet(output_dir, destination=None, *, frame_indices=None, columns=4
             "fixture": manifest["fixture"], "visual_review": "not-performed"}
 
 
-def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channels=2):
+def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channels=2,
+              mastering=False, target_lufs=-16.0, ceiling_dbfs=-1.0):
     """Mix signed 16-bit WAV in 4096-sample blocks with integer frame offsets.
 
     Every input already has the requested sample rate. No hidden resampling or
@@ -1132,11 +1150,18 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
         raise ValueError("audio frame count exceeds positive render bounds")
     if type(sample_rate) is not int or not 8000 <= sample_rate <= 192000 or channels not in (1, 2):
         raise ValueError("output PCM requires 8–192 kHz and one or two channels")
+    if type(mastering) is not bool:
+        raise ValueError("mastering must be a boolean")
+    for name, value in (("target_lufs", target_lufs), ("ceiling_dbfs", ceiling_dbfs)):
+        if type(value) not in (int, float) or not math.isfinite(value) or not -120 <= value <= 0:
+            raise ValueError(name + " must be finite and between -120 and 0 dB")
     if not isinstance(tracks, list) or len(tracks) > MAX_AUDIO_TRACKS:
         raise ValueError("at most 32 audio tracks may be mixed")
     count = sample_at_frame(frame_count, sample_rate, fps)
     if count > MAX_AUDIO_SAMPLES:
         raise ValueError("mixed audio duration exceeds resource limit")
+    if mastering and count > MAX_MASTERING_SAMPLES:
+        raise ValueError("opt-in whole-program mastering is limited to 10 seconds; render a shorter shot/scene")
     if 44+count*channels*2 > MAX_AUDIO_BYTES:
         raise ValueError("mixed PCM WAV would exceed the 512 MiB offline-reader bound; split the scene or use an explicit lower sample rate")
     prepared = []
@@ -1165,14 +1190,17 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.name + ".partial")
     clipped = 0
+    master_frames = []
     with ExitStack() as stack:
         for entry in prepared:
             entry["stream"] = stack.enter_context(wave.open(str(entry["path"]), "rb"))
-        destination = stack.enter_context(wave.open(str(temporary), "wb"))
-        destination.setnchannels(channels)
-        destination.setsampwidth(2)
-        destination.setframerate(sample_rate)
-        destination.setnframes(count)
+        destination = None
+        if not mastering:
+            destination = stack.enter_context(wave.open(str(temporary), "wb"))
+            destination.setnchannels(channels)
+            destination.setsampwidth(2)
+            destination.setframerate(sample_rate)
+            destination.setnframes(count)
         for begin in range(0, count, MAX_AUDIO_BLOCK):
             length = min(MAX_AUDIO_BLOCK, count-begin)
             accum = [0] * (length*channels)
@@ -1197,7 +1225,12 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
                             value = Fraction(values[index*2]+values[index*2+1], 2)
                         else:
                             value = values[index*source_channels+(channel if source_channels > 1 else 0)]
-                        accum[(first-begin+index)*channels+channel] += round(value*gain)
+                        position = (first-begin+index)*channels+channel
+                        accum[position] += (float(value*gain) if mastering else round(value*gain))
+            if mastering:
+                master_frames.extend(tuple(value / 32768.0 for value in accum[i:i+channels])
+                                     for i in range(0, len(accum), channels))
+                continue
             result = array.array("h")
             for value in accum:
                 if value < -32768 or value > 32767:
@@ -1206,6 +1239,25 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
             if sys.byteorder != "little":
                 result.byteswap()
             destination.writeframesraw(result.tobytes())
+    mastering_report = None
+    if mastering:
+        from production_audio_dsp import process
+        mastered, mastering_report = process(master_frames, sample_rate, enabled=True,
+                                              target_lufs=target_lufs, ceiling_dbfs=ceiling_dbfs)
+        with wave.open(str(temporary), "wb") as destination:
+            destination.setnchannels(channels)
+            destination.setsampwidth(2)
+            destination.setframerate(sample_rate)
+            result = array.array("h")
+            for frame in mastered:
+                for value in frame:
+                    sample = round(value * 32768)
+                    if sample < -32768 or sample > 32767:
+                        clipped += 1
+                    result.append(max(-32768, min(32767, sample)))
+            if sys.byteorder != "little":
+                result.byteswap()
+            destination.writeframes(result.tobytes())
     temporary.replace(output)
     sources = [{"id": e["id"], "path": e["relative_path"], "sha256": e["sha256"],
                 "start_sample": e["start_sample"], "end_sample": e["end_sample"],
@@ -1216,9 +1268,12 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
             "channels": channels, "sample_width": 2, "sample_count": count,
             "fps": fps, "frame_count": frame_count, "sources": sources,
             "clipped_samples": clipped,
+            "mastering": mastering_report,
             "timing": "sample at frame = nearest integer(frame × rate × fps denominator / fps numerator)",
             "mix_sha256": object_hash({"sources": sources, "frame_count": frame_count,
-                                        "fps": fps, "sample_rate": sample_rate, "channels": channels})}
+                                        "fps": fps, "sample_rate": sample_rate, "channels": channels,
+                                        "mastering": {"enabled": mastering, "target_lufs": target_lufs,
+                                                      "ceiling_dbfs": ceiling_dbfs}})}
 
 
 def audio_fixture(output, duration_frames=24, fps=None, sample_rate=48000, frequency=440):
