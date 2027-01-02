@@ -27,7 +27,7 @@ MAX_VERTEX_SAMPLES=2_000_000
 
 RENDERER = {
     'name': 'native-cpu-triangle-z-buffer',
-    'materials': 'baseColorFactor with optional baseColorTexture (OPAQUE, MASK or BLEND), shaded in linear light and converted to sRGB',
+    'materials': 'baseColorFactor with optional baseColorTexture (OPAQUE, MASK or BLEND), sampled on TEXCOORD_0 or a selected TEXCOORD_n with nearest or bilinear filtering, shaded in linear light and converted to sRGB',
     'lighting': 'fixed ambient 0.30 plus diffuse 0.70 from normalized [-1,2,3]',
     'transparent': True,
     'review_status': 'pending',
@@ -36,7 +36,8 @@ RENDERER = {
 
 def _renderer():
     return dict(RENDERER, implementation_sha256=hash_object({name:sha256(Path(__file__).with_name(name))
-        for name in ('rig_render.py','rig_animation.py','rig_skinning.py')}))
+        for name in ('rig_render.py','rig_animation.py','rig_skinning.py','lookdev_textures.py',
+                     'rig_import.py','rig_load_limits.py')}))
 
 
 def _capture(root, name, limit):
@@ -149,12 +150,14 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                         files=[frame['path'] for frame in frames],fixture=rig.manifest['source']['fixture'],
                         origin='Derived native 3D frames; source rig '+signature+'; visual review required.')
         atomic_json(stage/'source.json',descriptor)
+        renderer=_renderer()
+        check_deadline()
         result=dict(schema_version=1,kind='hatch-rig-2d-bridge',job=job,clip=clip,
                     rig_sha256=signature,source_sha256=rig.manifest['source']['sha256'],
                     clip_sha256=sha256(stage/'clip.json'),rig_file_sha256=sha256(stage/'rig.json'),
                     profile_sha256=profile_hash,profile_file_sha256=sha256(stage/'profile.json'),
                     descriptor_sha256=sha256(stage/'source.json'),fixture=rig.manifest['source']['fixture'],
-                    camera=camera,width=width,height=height,bounds=bounds,frames=frames,renderer=_renderer(),
+                    camera=camera,width=width,height=height,bounds=bounds,frames=frames,renderer=renderer,
                     coordinate_system=rig.manifest['coordinate_system'],time_unit='second-rational/duration-millisecond',
                     visual_review='pending')
         atomic_json(stage/'bridge.json',result)

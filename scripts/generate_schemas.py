@@ -76,6 +76,7 @@ def build():
     from vector_rig2d_contracts import schemas as vector_rig2d_schemas
     from vector_clip2d_contracts import schemas as vector_clip2d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
+    from wardrobe_contracts import schemas as wardrobe_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
             **{ROOT / 'profiles' / name: value for name, value in botany_schemas().items()},
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
@@ -103,6 +104,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in render3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in animation3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in vector_rig2d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in wardrobe_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in vector_clip2d_schemas().items()},
             **{ROOT / 'profiles' / f'continuity-capability-{name}.schema.json': value
                for name, value in continuity_capability_schemas().items()}}

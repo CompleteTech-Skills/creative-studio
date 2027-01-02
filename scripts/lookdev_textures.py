@@ -281,39 +281,84 @@ def _exr(data, limits):
 
 def _png16(data, limits):
     """Precision-preserving noninterlaced 16-bit grayscale/RGB(+alpha) PNG."""
-    import struct,zlib
+    import struct
     np=_np()
     width,height,depth,color,compression,filtering,interlace=struct.unpack_from('>IIBBBBB',data,16)
     require(depth==16 and color in (0,2,4,6) and compression==filtering==interlace==0,
             'TEXTURE_FORMAT','16-bit PNG requires noninterlaced grayscale/RGB with optional alpha.')
-    channels={0:1,2:3,4:2,6:4}[color];bpp=channels*2;stride=width*bpp
     _size(width,height,limits,160)
-    offset=8;pieces=[];transparent=None
+    pixels,channels=png16_samples(data)
+    return pixels.astype(np.float32)/65535,channels
+
+
+def png16_samples(data, check_deadline=None):
+    """Return integer RGBA after the caller has admitted PNG dimensions and workspace."""
+    import struct,zlib
+    np=_np()
+    width,height,depth,color,compression,filtering,interlace=struct.unpack_from('>IIBBBBB',data,16)
+    channels={0:1,2:3,4:2,6:4}[color]
+    bpp=channels*2
+    passes=((0,0,1,1),) if not interlace else (
+        (0,0,8,8),(4,0,8,8),(0,4,4,8),(2,0,4,4),(0,2,2,4),(1,0,2,2),(0,1,1,2))
+    layouts=[]
+    expected=0
+    for x,y,dx,dy in passes:
+        if x>=width or y>=height:continue
+        columns=(width-x+dx-1)//dx
+        rows=(height-y+dy-1)//dy
+        size=rows*(1+columns*bpp)
+        layouts.append((x,y,dx,dy,columns,rows,size))
+        expected+=size
+    offset=8
+    compressed=bytearray()
+    transparent=None
     while offset<len(data):
-        length=struct.unpack_from('>I',data,offset)[0];kind=data[offset+4:offset+8]
-        if kind==b'IDAT':pieces.append(data[offset+8:offset+8+length])
+        require(offset+12<=len(data),'TEXTURE_DECODE','Truncated PNG chunk.')
+        length=struct.unpack_from('>I',data,offset)[0]
+        require(offset+12+length<=len(data),'TEXTURE_DECODE','Truncated PNG chunk data.')
+        kind=data[offset+4:offset+8]
+        if kind==b'IDAT':compressed.extend(memoryview(data)[offset+8:offset+8+length])
         if kind==b'tRNS':
             require(transparent is None and color in (0,2) and length==(2 if color==0 else 6),
                     'TEXTURE_DECODE','Invalid or repeated 16-bit PNG transparency key.')
             transparent=data[offset+8:offset+8+length]
         offset+=length+12
-    expected=(stride+1)*height
     inflater=zlib.decompressobj()
-    try:raw=inflater.decompress(b''.join(pieces),expected+1)
+    try:raw=inflater.decompress(compressed,expected+1)
     except zlib.error as exc:raise RigError('TEXTURE_DECODE','Invalid 16-bit PNG raster.') from exc
     require(len(raw)==expected and inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail,
             'TEXTURE_DECODE','Invalid 16-bit PNG decoded length.')
+    pixels=np.full((height,width,4),65535,np.uint16)
+    offset=0
+    for x,y,dx,dy,columns,rows,size in layouts:
+        raster=memoryview(raw)[offset:offset+size]
+        integers=_png16_pass(raster,columns,rows,bpp,check_deadline)
+        offset+=size
+        target=pixels[y::dy,x::dx]
+        target[:,:,:3]=integers[:,:,:1] if color in (0,4) else integers[:,:,:3]
+        if color in (4,6):target[:,:,3]=integers[:,:,-1]
+        elif transparent is not None:
+            key=np.frombuffer(transparent,dtype='>u2')
+            target[:,:,3][np.all(integers==key,axis=-1)]=0
+    return pixels,channels
+
+
+def _png16_pass(raw,width,height,bpp,check_deadline):
+    np=_np()
+    stride=width*bpp
     encoded=np.frombuffer(raw,np.uint8).reshape(height,stride+1)
     reconstructed=np.empty((height,stride),np.uint8)
     for y in range(height):
+        if check_deadline:check_deadline()
         mode=int(encoded[y,0]);current=encoded[y,1:].astype(np.int32)
         previous=reconstructed[y-1].astype(np.int32) if y else np.zeros(stride,np.int32)
         require(0<=mode<=4,'TEXTURE_DECODE','Invalid PNG row filter.')
         if mode==1:
-            current=np.cumsum(current.reshape(width,bpp),axis=0,dtype=np.int64).reshape(-1)%256
+            current=np.cumsum(current.reshape(width,bpp),axis=0,dtype=np.uint8).reshape(-1)
         elif mode==2:current=(current+previous)%256
         elif mode in (3,4):
             for x in range(0,stride,bpp):
+                if check_deadline and x%(1024*bpp)==0:check_deadline()
                 left=current[x-bpp:x] if x else np.zeros(bpp,np.int32)
                 above=previous[x:x+bpp]
                 if mode==3:predict=(left+above)//2
@@ -324,16 +369,15 @@ def _png16(data, limits):
                     predict=np.where((a<=b)&(a<=c),left,np.where(b<=c,above,upperleft))
                 current[x:x+bpp]=(current[x:x+bpp]+predict)%256
         reconstructed[y]=current
-    integers=reconstructed.reshape(-1).view('>u2').reshape(height,width,channels)
-    samples=integers.astype(np.float32)/65535
-    pixels=np.ones((height,width,4),np.float32)
-    if color in (0,4):pixels[:,:,:3]=samples[:,:,:1]
-    else:pixels[:,:,:3]=samples[:,:,:3]
-    if color in (4,6):pixels[:,:,3]=samples[:,:,-1]
-    elif transparent is not None:
-        key=np.frombuffer(transparent,dtype='>u2')
-        pixels[:,:,3]=(~np.all(integers==key,axis=-1)).astype(np.float32)
-    return pixels,channels
+    return reconstructed.reshape(-1).view('>u2').reshape(height,width,bpp//2)
+
+
+def texture_rgba8(image, data):
+    """Convert an opened texture to RGBA8, preserving grayscale PNG cutouts."""
+    # Pillow expands packed grayscale samples to L but leaves tRNS in IHDR units.
+    if image.format == 'PNG' and data[25] == 0 and data[24] in (2, 4) and 'transparency' in image.info:
+        image.info['transparency'] *= 255 // ((1 << data[24]) - 1)
+    return image.convert('RGBA')
 
 
 def decode_texture(data, *, role, encoding, limits=Limits()):
@@ -388,7 +432,7 @@ def decode_texture(data, *, role, encoding, limits=Limits()):
                         scalar = np.array(image, dtype=np.float32) / (65535 if image.mode != "F" else 1)
                         pixels = np.stack((scalar, scalar, scalar, np.ones_like(scalar)), axis=-1)
                     else:
-                        pixels = np.array(image.convert("RGBA"), dtype=np.float32) / 255
+                        pixels = np.array(texture_rgba8(image, data), dtype=np.float32) / 255
         except RigError: raise
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
             raise RigError("TEXTURE_DECODE", "Texture cannot be decoded safely: " + str(exc)) from exc

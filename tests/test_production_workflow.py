@@ -2,8 +2,10 @@
 from __future__ import annotations
 import argparse
 import copy
+import errno
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -264,6 +266,28 @@ class ProductionWorkflowTests(unittest.TestCase):
         changed.putpixel((0, 0), (255, 0, 0, 255))
         changed.save(path)
         self.assertEqual(workflow.review_status(self.root, self.shot_target)['dimensions']['final_artifacts']['status'], 'stale')
+
+    def test_missing_mastering_processor_keeps_private_paths_out_of_review_and_restore(self):
+        import production_audio_dsp as audio
+
+        bundle = self.bundle()
+        render_shot(bundle, 'exchange', self.root / 'renders/exchange', track_layers=False,
+                    mastering={'ceiling_dbfs': -1})
+        relative = 'renders/exchange/render-manifest.json'
+        workflow.record_review(self.root, self.receipt(self.shot_target, ['final_artifacts'], relative))
+        missing = self.home / 'private-install' / 'processor.py'
+        with patch.object(audio, '__file__', str(missing)):
+            review = workflow.review_status(self.root, self.shot_target)
+            cache = workflow._cached_render_freshness(self.root, bundle)
+
+        final = review['dimensions']['final_artifacts']
+        self.assertEqual(final['status'], 'stale')
+        self.assertEqual([item['path'] for item in cache['affected_renders']], [relative])
+        for report, reason in ((review, final['stale_reason']), (cache, cache['affected_renders'][0]['reason'])):
+            with self.subTest(reason=reason):
+                self.assertNotIn('private-install', json.dumps(report))
+                self.assertIn('mastering processor', reason)
+                self.assertIn(os.strerror(errno.ENOENT), reason)
 
     def test_old_render_cannot_support_review_after_camera_change(self):
         render_shot(self.bundle(), 'exchange', self.root / 'renders/exchange', track_layers=False)

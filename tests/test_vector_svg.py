@@ -960,6 +960,34 @@ class VectorSvgTests(unittest.TestCase):
             self.assertEqual((status, output, json.loads(errors)['error']['code']), (2, '', 'SVG_OUTPUT'))
             self.assertEqual(target.read_bytes(), before)
 
+    def test_clip_transform_box_is_reported_only_for_the_affected_layer(self):
+        body = ('<defs><clipPath id="frame"><rect width="3" height="3" style="transform-box:fill-box"/>'
+                '</clipPath></defs><g id="art"><rect id="tile" width="10" height="10" fill="red" '
+                'clip-path="url(#frame)"/></g><rect id="other" width="2" height="2" fill="blue"/>')
+        expected = [dict(feature='clip-path', layer='art', svg_id='tile', line=1)]
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'
+            source.write_bytes(svg(body))
+            status, output, errors = self.run_main('inspect', '--file', source)
+            self.assertEqual((status, errors), (0, ''))
+            self.assertEqual(json.loads(output)['unsupported'], expected)
+            self.refuses('SVG_UNSUPPORTED', vector_svg.render_file, source, target, 'art')
+            self.assertFalse(target.exists())
+
+            other = Path(folder) / 'other.png'
+            status, output, errors = self.run_main('render', '--file', source, '--output', other, '--layer', 'other')
+            self.assertEqual((status, errors), (0, ''))
+            self.assertEqual(json.loads(output)['omitted'], [])
+            with Image.open(other) as image:
+                self.assertEqual(image.getbbox(), (0, 0, 2, 2))
+
+            status, output, errors = self.run_main('render', '--file', source, '--output', target,
+                                                   '--allow-unsupported')
+            self.assertEqual((status, errors), (0, ''))
+            self.assertEqual(json.loads(output)['omitted'], expected)
+            with Image.open(target) as image:
+                self.assertEqual(image.getpixel((8, 8)), (255, 0, 0, 255))
+
     def test_root_inline_css_sets_the_reported_canvas_and_png_size(self):
         with tempfile.TemporaryDirectory() as folder:
             source, target = Path(folder) / 'art.svg', Path(folder) / 'art.png'

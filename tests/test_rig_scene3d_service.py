@@ -1209,6 +1209,68 @@ class RealSceneImportTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.glob('source.*')})
         self.assertTrue((out/'imports/imported/1.0.0/preview.png').is_file())
 
+    def test_opaque_skinned_import_reopens_at_16_mib(self):
+        source = self.root/'opaque.glb'
+        export_gltf(rig_fixture(self.root, name='original'), source)
+        validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
+        with patch('rig_interop.validate_gltf', return_value=validation):
+            imported = self.do_import(source, limits=dict(memory_bytes=16*1024**2))
+        reopened = resolve_import(self.library, imported.library_reference)
+        self.assertEqual(reopened.asset, imported.asset)
+        self.assertEqual(reopened.report['material_preview']['textures'], 'base-color-only')
+
+    def test_blend_skinned_import_falls_back_when_preview_budget_is_exceeded(self):
+        rig = rig_fixture(self.root, name='original')
+        material = rig.geometry.materials[rig.geometry.meshes[0].material]
+        material.update(alphaMode='BLEND', pbrMetallicRoughness=dict(baseColorFactor=[1, 1, 1, .5]))
+        source = self.root/'blend.glb'
+        export_gltf(rig, source)
+        validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
+        with patch('rig_interop.validate_gltf', return_value=validation), \
+             patch('rig_render.render_rig_preview', side_effect=RigError('RIG_RENDER_BUDGET', 'preview budget')):
+            imported = self.do_import(source, limits=dict(memory_bytes=16*1024**2))
+        reopened = resolve_import(self.library, imported.library_reference)
+        self.assertEqual(reopened.asset, imported.asset)
+        preview = reopened.report['material_preview']
+        self.assertEqual(preview['backend'], 'hatch-scene-wireframe-inspector')
+        self.assertEqual(preview['preview_fallback'], 'memory-budget')
+        materialize(self.library, imported.library_reference, self.root/'reopened')
+        base = self.root/'reopened/imports/imported/1.0.0'
+        self.assertEqual(json.loads((base/'preview-settings.json').read_text())['preview_fallback'], 'memory-budget')
+
+    def test_skinned_import_keeps_png16_when_preview_workspace_is_limited(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage, load_rig
+
+        rig = rig_fixture(self.root, name='original')
+        encoded = BytesIO()
+        Image.new('I;16', (1024, 1024), 32768).save(encoded, format='PNG')
+        rig.geometry.images = [TextureImage('gray.png', 'image/png', encoded.getvalue())]
+        rig.geometry.textures = [dict(source=0)]
+        mesh = rig.geometry.meshes[0]
+        mesh.attributes['TEXCOORD_0'] = np.zeros((len(mesh.positions), 2))
+        rig.geometry.materials[mesh.material]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
+        source = self.root/'textured.glb'
+        export_gltf(rig, source)
+        validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
+        from rig_render import render_rig_preview
+        def reject_textured_preview(rig, *args, **kwargs):
+            if kwargs.get('surfaces') is None:
+                raise RigError('RIG_RENDER_BUDGET', 'texture workspace budget')
+            return render_rig_preview(rig, *args, **kwargs)
+        with patch('rig_interop.validate_gltf', return_value=validation), \
+             patch('rig_render.render_rig_preview', side_effect=reject_textured_preview):
+            imported = self.do_import(source, limits=dict(memory_bytes=128*1024**2))
+        materialize(self.library, imported.library_reference, self.root/'reopened')
+        base = self.root/'reopened/imports/imported/1.0.0'
+        self.assertEqual(load_rig(base/'native').geometry.images[0].data, encoded.getvalue())
+        self.assertIn(encoded.getvalue(), (base/'normalized.glb').read_bytes())
+        preview = imported.report['material_preview']
+        self.assertEqual(preview['textures'], 'base-color-only')
+        self.assertEqual(preview['texture_fallback'], 'memory-budget')
+        self.assertEqual(json.loads((base/'preview-settings.json').read_text())['texture_fallback'], 'memory-budget')
+
     def test_real_skinned_animated_glb_native_deformation_and_independent_export(self):
         rig = rig_fixture(self.root, name='original')
         source = self.root/'animated.glb'

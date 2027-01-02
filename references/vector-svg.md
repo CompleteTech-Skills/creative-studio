@@ -32,6 +32,8 @@ Every render covers the whole document canvas, so separately drawn layers stack 
 Repeat `--layer` to combine layers in document order. The top-level `opacity` field from `inspect`
 gives the root opacity. It fades the result after the requested layers are combined. When root
 opacity is below 1, stacking separately rendered PNGs can give different opacity where layers overlap.
+When a selection includes clipped artwork, the renderer combines the layers on shared scanlines
+before rounding each pixel. Stacking separate PNGs can then change edge pixels even at full opacity.
 
 ## Size
 
@@ -56,8 +58,11 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
   values from SVG presentation attributes. Stylesheets can have up to 50,000 selectors and
   share a budget of 200,000 declaration entries with inline styles. Across all fills and strokes,
   drawing can sample up to 4 million curve points, visit 4 million pixel rows including gaps and
-  process 60 million edge crossings. Reports have a 64 MiB budget that counts escaped
-  names each time they appear and reserves space for the other fields in each record.
+  process 60 million edge crossings. Clipped rendering can hold up to 524,288 scanline
+  intervals at once and process up to 60 million span operations per render across blends,
+  opacity changes, clip unions and intersections, and pixel coverage. Reports have a 64 MiB
+  budget that counts escaped names each time they appear and reserves space for the other
+  fields in each record.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
   root width and height also supported. Logical sizes and minimum and maximum dimensions
   are refused. Use a single supported keyword such as `inline`, `block` or
@@ -81,7 +86,19 @@ Colors are hexadecimal, `rgb()`, `hsl()` or names.
 Strokes wider than a small closed shape can fill its center. Editors that leave a hole in the
 stroke may show a different result.
 
-Gradients, patterns, masks, clip paths, filters, blend modes, dashes, markers, text, images, `use`,
+Local `clip-path="url(#id)"` references on shapes and groups draw clip paths in user space.
+Clip silhouettes are combined, and nested clips intersect at the same sampling resolution as fills.
+Transforms and `clip-rule` apply. Empty clips hide their contents. Missing, cyclic and non-clip
+references, object-bounding-box units, text, `use` and CSS shapes in clips are reported as
+unsupported. If a clip uses `fill-box`, `stroke-box`, `content-box` or `border-box` for
+`transform-box`, each layer that references it reports `clip-path`. Malformed transforms
+still stop inspection. Root clips are also unsupported.
+
+Straight SVG extrusion does not support clips: it rejects shapes with their own
+clip. Callers traversing groups must also reject shapes under any clipped
+ancestor; an isolated shape does not retain its parent groups.
+
+Gradients, patterns, masks, filters, blend modes, dashes, markers, text, images, `use`,
 `switch`, nested `svg`, `paint-order`, `vector-effect`, conditional attributes and a transform on the
 root are not drawn. `inspect` lists each one under `unsupported`, and `render` stops when a requested
 layer uses one. `--allow-unsupported` draws the rest without it and lists it under `omitted`, so the
@@ -100,7 +117,8 @@ head = rasterize(document, 'head', width=1024)
 ```
 
 `document.layers` holds the parsed groups and shapes: transforms, paints, and paths as absolute lines
-and cubic Beziers. `flatten()` turns one path into points for a given scale.
+and cubic Beziers. Shapes and groups expose an optional `clip` record. `flatten()` turns one
+path into points for a given scale.
 
 ## Propose a character decomposition
 
@@ -122,3 +140,6 @@ otherwise the center of the layer's rendered bounds is used. The SVG SHA-256 is 
 in `extensions.vector_svg.sha256`; the package archives the flattened PNG as its source,
 not the SVG file. Keep the original SVG separately. Review the pending components and
 pivots through the normal decomposition workflow.
+
+When the composite uses shared scanlines, every ownership render uses the same compositing
+mode. Root opacity applies to the flattened image only.

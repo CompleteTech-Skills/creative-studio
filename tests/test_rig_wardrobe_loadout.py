@@ -8,7 +8,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_errors import RigError
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights
-from test_rig_wardrobe_contracts import item, loadout
+from test_rig_wardrobe_contracts import standalone_item, standalone_loadout
 from wardrobe_loadout import resolve_visibility
 
 
@@ -23,9 +23,9 @@ def fixture():
 class VisibilityTests(unittest.TestCase):
     def setUp(self):
         self.rig = fixture()
-        self.helmet = item('helmet', 'helmet')
+        self.helmet = standalone_item('helmet', 'helmet')
         self.helmet['occluded_body_tags'] = ['hair_top']
-        self.cape = item('cape', 'cape')
+        self.cape = standalone_item('cape', 'cape')
         self.cape['occluded_body_tags'] = ['hair_top', 'arm']
         self.tags = {'hair': ['hair_top'], 'arm': ['arm'], 'head': []}
 
@@ -35,7 +35,7 @@ class VisibilityTests(unittest.TestCase):
                                  ((self.cape,), {'hair': ['cape'], 'arm': ['cape']}),
                                  ((), {})]:
             with self.subTest(equipped=equipped):
-                result = resolve_visibility(self.rig, loadout(*equipped), [self.helmet, self.cape], self.tags)
+                result = resolve_visibility(self.rig, standalone_loadout(*equipped), [self.helmet, self.cape], self.tags)
                 self.assertEqual(result.hidden_by_slot, hidden)
                 expected = [m.id for m in self.rig.geometry.meshes if m.id not in hidden]
                 self.assertEqual([m.id for m in result.meshes], expected)
@@ -48,19 +48,19 @@ class VisibilityTests(unittest.TestCase):
 
     def test_only_authored_tags_and_missing_weights(self):
         del self.rig.weights['head']
-        result = resolve_visibility(self.rig, loadout(self.helmet), [self.helmet], {})
+        result = resolve_visibility(self.rig, standalone_loadout(self.helmet), [self.helmet], {})
         self.assertEqual([m.id for m in result.meshes], ['hair', 'head', 'arm'])
         self.assertEqual(list(result.weights), ['hair', 'arm'])
         self.assertEqual(result.hidden_by_slot, {})
 
     def test_invalid_pins_and_unknown_mesh(self):
-        bad = loadout(self.helmet)
+        bad = standalone_loadout(self.helmet)
         bad['equipped'][0]['item_sha256'] = '0' * 64
         with self.assertRaises(RigError) as error:
             resolve_visibility(self.rig, bad, [self.helmet], {'missing': ['hair_top']})
         self.assertEqual(error.exception.report['code'], 'WARDROBE_ITEM_HASH')
         with self.assertRaises(RigError):
-            resolve_visibility(self.rig, loadout(self.helmet), [self.helmet], {'missing': ['hair_top']})
+            resolve_visibility(self.rig, standalone_loadout(self.helmet), [self.helmet], {'missing': ['hair_top']})
         for tags in ({'hair': 'hair_top'}, {'hair': [None]}, []):
             with self.subTest(tags=tags), self.assertRaises(RigError):
-                resolve_visibility(self.rig, loadout(), [], tags)
+                resolve_visibility(self.rig, standalone_loadout(), [], tags)

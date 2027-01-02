@@ -60,6 +60,28 @@ The restore destination must remain absent until publication. A destination syml
 
 Cleanup's compact repair archive can also be restored, but requires rebuilding removed deterministic artifacts. `minimal-delivery` omits decoded rows and therefore may need matching originals or new generation. Never use cleanup as an incidental way to delete external imagegen results, user art or unrelated files. Installed packages remain separate and require explicit installation authority.
 
+## Reproducible archives of any folder
+
+`scripts/reproducible_archive.py` packs a folder of finished files into a ZIP or TAR.GZ. With the same inputs and zlib build, each format gives the same SHA-256 on repeated runs. It needs only the standard library. The archives above, which bind review evidence, keep their own formats.
+
+```powershell
+python scripts/reproducible_archive.py pack work/deliverables work/deliverables.zip
+python scripts/reproducible_archive.py pack work/deliverables work/deliverables.tar.gz
+python scripts/reproducible_archive.py extract work/deliverables.zip work/elsewhere/deliverables --sha256 SHA256_FROM_PACK
+```
+
+Names are sorted and stored in NFC form. File contents are stored byte for byte, including metadata such as Blender PNG render stamps. If those stamps change between renders, the archive hash and inventory hash also change. Files get mode 0644, or 0755 if their owner can execute them. User, group and host details are left out of archive headers. Member times are `SOURCE_DATE_EPOCH` when it is set, otherwise 1980-01-01 in a ZIP and 1970-01-01 in a TAR. ZIP times are never earlier than 1980 and are rounded down to an even second. The gzip header time is always 0.
+
+- **Another machine.** `pack` reports the runtime zlib version as `zlib`. Compare `inventory_sha256` across formats and zlib builds. It covers the names, contents and execute permissions. Windows has no execute permission, so files packed there are never marked executable.
+- **Input limits.** Packing refuses symbolic links, hard-linked files, Windows junctions and special files. Both commands require a portable archive filename. Stored paths allow up to 1024 UTF-8 bytes overall and 255 per component. Member names must be distinct across case folding and Unicode normalization, including on HFS+, and cannot resemble DOS short-name aliases. Both commands allow at most 10,000 files and 1 GiB of file contents, and require a new destination. Empty folders are omitted and counted in the pack receipt.
+- **Destinations.** Write the archive outside the source folder. Each destination component can use up to 255 bytes on POSIX or 255 UTF-16 code units on Windows. On Windows, choose a local drive. Both commands can create missing parent folders and leave an empty staging folder named `.archive-*` or `.file-*` beside the destination. They leave this folder in place because another writer could have replaced it.
+- **Errors after publication.** If cleanup fails after the destination appears, the command exits with status 2 and writes `ok: false`, `committed: true` and the verified `receipt` to stderr. The same report applies if writing the receipt to stdout fails. Keep the published destination and receipt. Python callers can catch `ArchivePublicationCleanupError` and read its `committed` and `receipt` attributes.
+- **Extraction.** The same member rules apply to archives from other tools. Extraction refuses folder entries, encrypted or sparse members, ZIP64 directory locators and data before the archive. The new folder appears only after each member's size and checksum checks pass. Review status is recorded separately.
+- **ZIP checks.** The local headers and any data descriptors must agree with the directory on compression, sizes and checksums. Each DEFLATE stream must end at its declared compressed size. A ZIP must end with its directory's end record and any declared comment. Unused bytes between ZIP members or between the last member and the directory are ignored. ZIP directory metadata has a limit of 8 KiB per allowed file.
+- **TAR checks.** A TAR must end with a full zero block followed only by optional zero padding. Extended headers, including their padding and any global headers seen so far, share a limit of 64 KiB plus one 512-byte header per member. Extraction refuses malformed PAX sizes and paths that the TAR reader would silently change.
+
+Python callers can also use `pack(root, names, destination, format)` to pack an explicit inventory of relative POSIX paths. This form takes `zip` or `tar.gz` as its format and replaces the destination on success. It requires the inputs to remain unchanged while packing.
+
 ## Operational scope, delegation and cleanup
 
 Installation is a separate, explicitly requested action with verified backups and rollback. Package creation, exported adapters, local browser exercises, installation and live integration are different outcomes. Do not claim an external consumer was exercised without evidence. No live installation, publishing or deployment is implied. Never shut down or terminate WSL.

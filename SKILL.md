@@ -87,7 +87,7 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 
 - [End-vision entry points](references/end-vision-index.md): offline interfaces, dependencies and limits.
 - [Workflow](references/workflow.md); [style catalog](references/style-catalog.md); [sources and identity](references/sources-and-identity.md).
-- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset); [extraction and review](references/extraction-and-review.md).
+- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset); [asset library CLI](references/asset-library-cli.md); [extraction and review](references/extraction-and-review.md).
 - [Comic bubbles](references/vfx2d-bubbles.md); [2D particles](references/vfx2d-particles.md); [character decomposition](references/character-decomposition.md); [foreground proposals](references/decomposition-foreground.md); [2D compositor](references/vfx2d-compositor.md); [sprite squash and stretch](references/vfx2d-squash.md).
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie profiles and 9-slice packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [2D vector clips](references/vector-clip2d-contracts.md) (validation only): `python scripts/vector_clip2d.py validate --file CLIP.json`.
@@ -95,9 +95,10 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 - [Bundle built Studio outputs](references/studio-bundle.md) with verified local receipts.
 - [Character states](references/character-states.md); [state validation](references/character-state-validation.md); [ten uses](references/additional-uses.md).
 - [Profiles and exports](references/profiles-and-exports.md); [QA rubric](references/qa-rubric.md); [Codex contract](references/codex-pet-contract.md); [default animation table](references/animation-rows.md); [traceability](references/traceability.md).
-- [3D rigging](references/3d-rigging.md); [native 3D frames into 2D runs](references/rig-2d-bridge.md).
+- [3D rigging](references/3d-rigging.md); [wardrobe items and loadouts](references/wardrobe-contracts.md); [native 3D frames into 2D runs](references/rig-2d-bridge.md).
 - [LookDev LUTs](references/lookdev-cube-lut.md); [continuity replay](references/continuity-temporal.md); [rig/bind comparison](references/continuity-rig-comparison.md).
 - [Production contracts](references/production-contracts.md); [operations](references/production-operations.md); [rendering and editor handoff](references/production-rendering.md); [pilot recipe and migration](references/production-pilot.md); [production traceability](references/production-traceability.md); [current validation](references/production-validation.md); [demonstration index](examples/production-pilot/README.md).
+- [Timing charts](references/storyboard-dopesheet.md).
 - [Silent video export](references/silent-video.md); [opt-in transparent PNG preparation](references/silent-video-composite.md) documents the compositing path.
 
 ## 3D document foundations
@@ -107,10 +108,10 @@ Read [3D foundations](references/3d-foundations.md) before writing versioned 3D 
 - **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md), [pose editing](references/3d-animation-poses.md) and [procedural idle motion](references/animation3d-idle-motion.md).
 - [Director laboratory performance](references/director-performance.md)
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
-- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md).
+- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md). For [smooth untextured mesh LODs](references/model3d/optimization.md), run `python scripts/model3d_optimization.py --help`.
 - **Materials** — Validate [PBR presets](references/pbr-material-presets.md) with `python scripts/pbr_library_contracts.py validate --file FILE`. See [procedural textures](references/lookdev-procedural-textures.md).
 - [Plant contracts](references/botany-contracts.md) — `python scripts/botany.py validate --file FILE`.
-- [Cinematic contracts](references/cinematics3d-contracts.md) — `python scripts/cinematics3d_contracts.py --validate FILE`.
+- **Cinematics:** [Contract](references/cinematics3d-contracts.md) — `python scripts/cinematics3d_contracts.py --validate FILE`; [finish](references/cinematics3d-lens-finish.md).
 - [Stereo rigs and 360 panoramas](references/camera3d-stereo-contracts.md) — `python scripts/camera3d_stereo.py validate --file FILE`.
 - [Room acoustics](references/acoustic-contracts.md) — `python scripts/acoustic.py validate --file FILE`.
 - [Cloth patterns](references/cloth-pattern-contracts.md) — `python scripts/cloth_pattern.py validate --file FILE`.

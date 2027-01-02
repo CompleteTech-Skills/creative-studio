@@ -48,6 +48,73 @@ class Rig2DBridgeTests(unittest.TestCase):
         data=hatch.manifest(self.run)
         hatch.record_base_review(self.run,data,'Synthetic gate setup; no production visual approval.',True)
 
+    def test_bridge_deadline_stops_preview_before_encoding(self):
+        from rig_skinning import evaluate_deformation
+        limit=self.rig.manifest['limits']['timeout_seconds']
+        with patch.object(bridge.clock,'monotonic',return_value=0) as now:
+            def bounds(*args,**kwargs):
+                now.return_value=limit*.9
+                return evaluate_deformation(*args,**kwargs)
+            def preview(*args,**kwargs):
+                now.return_value=limit
+                return evaluate_deformation(*args,**kwargs)
+            with patch('rig_render.evaluate_deformation',preview), patch('rig_skinning.evaluate_deformation',bounds), \
+                    patch.object(Image.Image,'save',side_effect=AssertionError('late frame encoded')), \
+                    self.assertRaises(RigError) as error:
+                self.render('expired',job='base')
+        self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_TIMEOUT')
+        self.assertFalse((self.home/'expired').exists())
+
+    def test_bridge_timeout_during_metadata_prevents_publication(self):
+        renderer=bridge._renderer
+        with patch.object(bridge.clock,'monotonic',return_value=0) as now:
+            def slow_renderer_record():
+                now.return_value=self.rig.manifest['limits']['timeout_seconds']
+                return renderer()
+            with patch.object(bridge,'_renderer',slow_renderer_record), self.assertRaises(RigError) as error:
+                self.render('late',job='base')
+        self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_TIMEOUT')
+        self.assertFalse((self.home/'late').exists())
+
+    def test_decoder_change_invalidates_bridge(self):
+        result=self.render('decoder',job='base')
+        def changed_hash(path):
+            return '0'*64 if Path(path).name=='lookdev_textures.py' else sha256(path)
+        with patch.object(bridge,'sha256',side_effect=changed_hash), self.assertRaises(RigError) as error:
+            bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_STALE')
+
+    def test_textured_bridge_verification_and_import_preserve_renderer_description(self):
+        from io import BytesIO
+        from rig_models import TextureImage
+        from test_rig_skinning import test_geometry
+
+        geometry=test_geometry()
+        image=Image.new('RGBA',(1,1),(255,0,0,255));encoded=BytesIO();image.save(encoded,format='PNG')
+        geometry.images=[TextureImage('red.png','image/png',encoded.getvalue())]
+        geometry.textures=[dict(source=0)]
+        geometry.meshes[0].attributes['TEXCOORD_0']=np.zeros((4,2))
+        geometry.materials[0]['pbrMetallicRoughness']=dict(baseColorTexture=dict(index=0))
+        with patch('rig_test_helpers.test_geometry',return_value=geometry):
+            self.rig=fixture(self.home,name='textured')
+        result=self.render('textured-bridge',job='base',camera='front')
+        info=bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        for module in ('rig_import.py','rig_load_limits.py'):
+            with self.subTest(module=module):
+                def changed_hash(path):
+                    return '0'*64 if Path(path).name==module else sha256(path)
+                with patch.object(bridge,'sha256',side_effect=changed_hash), self.assertRaises(RigError) as error:
+                    bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+                self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_STALE')
+        self.assertIn('TEXCOORD_0',info['renderer']['materials'])
+        self.assertIn('nearest',info['renderer']['materials'])
+        with Image.open(Path(result['path'])/info['frames'][0]['path']) as frame:
+            pixels=np.asarray(frame)
+            self.assertTrue(np.any((pixels[:,:,0]>100)&(pixels[:,:,1]==0)&(pixels[:,:,3]==255)))
+        bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],note='Textured fixture.')
+        receipt=hatch.job_for(hatch.manifest(self.run),'base')['import_receipt']
+        self.assertEqual(receipt['rig_2d_bridge']['manifest']['renderer'],info['renderer'])
+
     def test_base_import_uses_admitted_descriptor_and_verified_inputs(self):
         import source_interface
 

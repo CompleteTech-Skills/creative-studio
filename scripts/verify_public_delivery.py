@@ -87,6 +87,10 @@ WINDOWS_POSIX_ONLY_PARTICLE_TESTS = (
     'test_vfx2d_particles.HostileInputTests.test_a_missing_parent_that_becomes_a_symlink_is_refused',
     'test_vfx2d_particles.HostileInputTests.test_missing_parents_are_created_inside_the_pinned_ancestor',
 )
+WINDOWS_POSIX_ONLY_STORYBOARD_TESTS = (
+    'test_storyboard_sheet.StoryboardTest.test_fifo_inputs_do_not_block',
+    'test_storyboard_sheet.StoryboardTest.test_replacement_with_symlink_is_rejected',
+)
 WINDOWS_NO_SYMLINK_PRIVILEGE = (
     'test_vector_clip2d_contracts.CommandTests.test_symbolic_links_and_link_loops_are_refused')
 WINDOWS_NO_FIFO = (
@@ -302,12 +306,21 @@ def run_tests(destination, *, scope='2d', workers=None, directory=TESTS,
         _write_tests_log(destination / 'tests.log', names, logs, results, summary, seconds)
     skipped = summary['skipped']
     allowed = {OPTIONAL_NATIVE_KRITA}
+    allowed_pairs = set()
     if os.name == 'nt':
         allowed.update(WINDOWS_POSIX_ONLY_PARTICLE_TESTS)
+        allowed.update(WINDOWS_POSIX_ONLY_STORYBOARD_TESTS)
         allowed.add(WINDOWS_NO_SYMLINK_PRIVILEGE)
+        dopesheet = 'test_storyboard_dopesheet.DopesheetTests.'
+        # The symlink test reports this reason only for Windows error 1314.
+        allowed_pairs.add((dopesheet + 'test_project_rejects_internal_file_and_directory_symlinks',
+                           'Creating symlinks requires Windows privileges'))
         if not hasattr(os, 'mkfifo'):
             allowed.update(WINDOWS_NO_FIFO_TESTS)
-    unexpected = [item for item in skipped if item['test'] not in allowed]
+            allowed_pairs.add((dopesheet + 'test_project_rejects_fifo_without_waiting_for_writer',
+                               'Requires named pipes'))
+    unexpected = [item for item in skipped if item['test'] not in allowed
+                  and (item['test'], item['reason']) not in allowed_pairs]
     return {'ok': summary['ok'] and not unexpected, 'scope': scope,
             'run': summary['run'], 'failures': len(summary['failures']),
             'errors': len(summary['errors']), 'skipped': skipped,
