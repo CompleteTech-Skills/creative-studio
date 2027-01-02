@@ -751,7 +751,139 @@ def compare_assets(root, left, right):
                 observed_material_identity=observed_material_identity,
                 material_identity=observed_material_identity if material_complete else None,
                 semantic_equivalence='unverified',visual_approval=False,needs_visual_review=True)
+    result['rig_compatibility'] = _rig_compatibility(x, y, a['sha256'], b['sha256'])
     return _finish_comparison(root, root_identity, result, [a, b])
+
+
+def _rig_compatibility(left, right, left_hash, right_hash):
+    """Compare only fresh, hash-bound rig observations; projected bone IDs are not identities."""
+    reasons = []
+
+    def add(code, detail, status):
+        reasons.append(dict(code=code, detail=detail, status=status,
+                            left_inspection_sha256=left_hash, right_inspection_sha256=right_hash))
+
+    output = dict(status='unverified', skeleton_status='unverified', bind_status='unverified',
+                  left_inspection_sha256=left_hash, right_inspection_sha256=right_hash, reasons=reasons)
+    paired_maps = None
+    left_skeleton, right_skeleton = left.get('skeleton'), right.get('skeleton')
+    if left_skeleton is None or right_skeleton is None:
+        add('skeleton_evidence_missing', 'One or both inspections have no skeleton.', 'unverified')
+    else:
+        def evidence_map(skeleton):
+            bones = skeleton.get('bones')
+            if not isinstance(bones, list) or not bones:
+                return None
+            result = {}
+            for bone in bones:
+                evidence, role = bone.get('evidence'), bone.get('role_sha256')
+                if not isinstance(evidence, str) or not isinstance(role, str):
+                    return None
+                # The pair must be unique. Many valid saved rigs share the
+                # same source/reference evidence across bones, so role evidence
+                # disambiguates them without relying on projected bone indices.
+                key = (evidence, role)
+                if key in result:
+                    return None
+                result[key] = bone
+            return result
+
+        lm, rm = evidence_map(left_skeleton), evidence_map(right_skeleton)
+        if lm is None or rm is None or set(lm) != set(rm):
+            add('bone_pairing_evidence_missing',
+                'Every bone needs unique matching source evidence and role evidence for comparison.', 'unverified')
+        else:
+            paired_maps = (lm, rm)
+            def key_for_parent(mapping, parent):
+                return next((key for key, bone in mapping.items() if bone.get('id') == parent), None)
+
+            left_root = key_for_parent(lm, left_skeleton.get('root'))
+            right_root = key_for_parent(rm, right_skeleton.get('root'))
+            if left_root is None or right_root is None:
+                add('root_evidence_missing', 'A declared root cannot be paired by evidence.', 'unverified')
+            else:
+                mismatch = left_root != right_root
+                reason_code = None
+                for key in lm:
+                    if key_for_parent(lm, lm[key].get('parent')) != key_for_parent(rm, rm[key].get('parent')):
+                        mismatch, reason_code = True, 'parent_relationship_differs'
+                        break
+                    if lm[key].get('rest') != rm[key].get('rest'):
+                        mismatch, reason_code = True, 'rest_transform_differs'
+                        break
+                if mismatch:
+                    output['skeleton_status'] = 'incompatible'
+                    add(reason_code or 'root_relationship_differs',
+                        'Evidence-paired bones have different root, parent, or rest-transform data.', 'incompatible')
+                else:
+                    output['skeleton_status'] = 'compatible'
+                    add('skeleton_evidence_matches',
+                        'Root, parent relationships, local rest transforms, and role evidence match.', 'compatible')
+
+    def duplicate_mesh_geometry(inspection):
+        seen = set()
+        for mesh in inspection.get('meshes') or []:
+            geometry = mesh.get('geometry_sha256') if isinstance(mesh, dict) else None
+            if isinstance(geometry, str):
+                if geometry in seen:
+                    return True
+                seen.add(geometry)
+        return False
+
+    left_skins, right_skins = left.get('skins') or {}, right.get('skins') or {}
+    if not left_skins or not right_skins:
+        add('skin_bind_evidence_missing', 'One or both inspections have no skin bind evidence.', 'unverified')
+    elif duplicate_mesh_geometry(left) or duplicate_mesh_geometry(right):
+        add('skin_mesh_identity_ambiguous',
+            'Duplicate mesh geometry prevents reliable pairing of skin bindings.', 'unverified')
+    elif paired_maps is not None:
+        left_spaces = {skin.get('inverse_bind_space') for skin in left_skins.values()}
+        right_spaces = {skin.get('inverse_bind_space') for skin in right_skins.values()}
+        if len(left_spaces) != 1 or len(right_spaces) != 1 or left_spaces != right_spaces or None in left_spaces:
+            output['bind_status'] = 'incomparable'
+            add('bind_spaces_incomparable', 'Inverse bind matrices do not share one declared coordinate space.', 'incomparable')
+        else:
+            lm, rm = paired_maps
+
+            def skin_records(skins, meshes, mapping):
+                records = {}
+                mesh_geometry = {mesh.get('id'): mesh.get('geometry_sha256')
+                                 for mesh in meshes if isinstance(mesh, dict)}
+                for mesh_id, skin in skins.items():
+                    joints = skin.get('joints')
+                    matrices = skin.get('inverse_bind_matrices')
+                    geometry = mesh_geometry.get(mesh_id)
+                    if not isinstance(joints, list) or not isinstance(matrices, list):
+                        return None
+                    if not isinstance(geometry, str):
+                        return None
+                    paired = [key_for_parent(mapping, joint) for joint in joints]
+                    if any(key is None for key in paired) or len(paired) != len(matrices):
+                        return None
+                    records[geometry] = (paired, matrices)
+                return records
+
+            left_records = skin_records(left_skins, left.get('meshes') or [], lm)
+            right_records = skin_records(right_skins, right.get('meshes') or [], rm)
+            if left_records is None or right_records is None:
+                add('joint_order_evidence_missing', 'Joint order or inverse bind matrix evidence cannot be paired.', 'unverified')
+            elif left_records.keys() != right_records.keys():
+                add('skin_mesh_pairing_unverified',
+                    'Geometry fingerprints cannot pair every skinned mesh across the two inspections.', 'unverified')
+            elif left_records != right_records:
+                output['bind_status'] = 'incompatible'
+                add('joint_order_or_inverse_bind_differs',
+                    'Evidence-paired joint order or inverse bind matrices differ in a comparable space.', 'incompatible')
+            else:
+                output['bind_status'] = 'compatible'
+                add('joint_order_and_inverse_bind_match',
+                    'Evidence-paired joint order and inverse bind matrices match in the same space.', 'compatible')
+
+    if output['skeleton_status'] == 'compatible' and output['bind_status'] == 'compatible':
+        output['status'] = 'exact'
+    elif 'incompatible' in (output['skeleton_status'], output['bind_status']):
+        output['status'] = 'incompatible'
+    return output
 
 
 def _finish_comparison(root, root_identity, result, receipts):

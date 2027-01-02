@@ -329,5 +329,88 @@ class FacialIdleTests(unittest.TestCase):
         self.assertFalse(any(t['target'].startswith('eye.') for t in reduced['tracks']))
 
 
+    def brow_fixture(self):
+        rig = fixture()
+        # The authored expression deliberately uses a bare name shared by two
+        # meshes; resolution must preserve both full-width mesh tracks.
+        rig.manifest['facial']['expressions']['brow-emphasis'] = dict(
+            schema_version=1, morphs={'lift': .8}, bones={}, incompatible=[])
+        return rig
+
+    def test_speech_brow_peak_is_smoothed_and_playable(self):
+        rig = self.brow_fixture()
+        clip = facial_idle_clip(
+            rig, duration=1., fps=24, seed=3, blink_rate_hz=0,
+            reduced_motion=True, speech_envelope=[(0., 0.), (.4, 1.), (.8, 0.)],
+            brow_expression='brow-emphasis')
+        self.assertEqual(validate_animation(rig, clip)['keyframes'], sum(len(t['times']) for t in clip['tracks']))
+        tracks = {t['target']: t for t in clip['tracks'] if t['path'] == 'weights'}
+        self.assertIn('lid.left', tracks)
+        self.assertIn('lid.right', tracks)
+        index = list(rig.geometry.by_id()['lid.left'].morphs).index('lift')
+        track = tracks['lid.left']
+        samples = [evaluate_animation(rig, clip, time)['pose']['morphs']['lid.left']['lift']
+                   for time in (.2, .4, .6, .8, .9)]
+        self.assertGreater(samples[1], samples[0])
+        self.assertGreater(samples[1], samples[2])
+        self.assertTrue(all(-1.5 <= value <= 1.5 for value in samples))
+        self.assertEqual(track['values'][0][index], rig.geometry.by_id()['lid.left'].morph_defaults['lift'])
+        self.assertEqual(track['times'][-1], 1.)
+
+    def test_silent_envelope_preserves_defaults_and_end_clips(self):
+        rig = self.brow_fixture()
+        clip = facial_idle_clip(
+            rig, duration=.5, seed=3, blink_rate_hz=100, reduced_motion=True,
+            speech_envelope=[(0., 0.), (.25, 0.), (.5, 0.)],
+            brow_expression='brow-emphasis')
+        track = next(t for t in clip['tracks'] if t['target'] == 'lid.left')
+        index = list(rig.geometry.by_id()['lid.left'].morphs).index('lift')
+        default = rig.geometry.by_id()['lid.left'].morph_defaults['lift']
+        self.assertTrue(all(row[index] == default for row in track['values']))
+        self.assertEqual(track['times'][-1], .5)
+        self.assertTrue(all(abs(value) <= 1.5 for row in track['values'] for value in row))
+
+    def test_close_speech_peaks_and_release_tail_clip_at_duration(self):
+        rig = self.brow_fixture()
+        clip = facial_idle_clip(
+            rig, duration=.5, blink_rate_hz=0, reduced_motion=True,
+            speech_envelope=[(0., 0.), (.35, 1.), (.4, .8), (.45, 0.), (.5, 0.)],
+            brow_expression='brow-emphasis')
+        track = next(t for t in clip['tracks'] if t['target'] == 'lid.left')
+        index = list(rig.geometry.by_id()['lid.left'].morphs).index('lift')
+        default = rig.geometry.by_id()['lid.left'].morph_defaults['lift']
+        final = evaluate_animation(rig, clip, .5)['pose']['morphs']['lid.left']['lift']
+        peak = max(row[index] for row in track['values'])
+        self.assertGreater(peak, default)
+        self.assertGreaterEqual(final, default)
+        self.assertLessEqual(final, peak)
+        self.assertEqual(track['times'][-1], .5)
+
+    def test_speech_envelope_rejects_invalid_times_amplitudes_and_missing_brow(self):
+        invalid = ([(.2, .5), (.2, .8)], [(-.1, .2)], [(0., -0.1)], [(0., 1.1)],
+                   [(0., float('nan'))], [(0., 0.), (1.1, .5)])
+        for envelope in invalid:
+            with self.subTest(envelope=envelope):
+                rig = self.brow_fixture()
+                with self.assertRaises(RigError):
+                    facial_idle_clip(rig, duration=1., speech_envelope=envelope,
+                                     brow_expression='brow-emphasis')
+        with self.assertRaises(RigError):
+            facial_idle_clip(self.brow_fixture(), duration=1., speech_envelope=[(0., 0.), (.5, 1.)])
+
+    def test_speech_brow_rejects_bone_controls_and_blink_channel_overlap(self):
+        rig = self.brow_fixture()
+        rig.manifest['facial']['expressions']['brow-emphasis']['bones'] = {
+            'head': {'rotation': axis_angle([1, 0, 0], .1).tolist()}}
+        with self.assertRaises(RigError):
+            facial_idle_clip(rig, duration=1., speech_envelope=[(0., 0.), (.5, 1.)],
+                             brow_expression='brow-emphasis')
+        rig = self.brow_fixture()
+        rig.manifest['facial']['expressions']['brow-emphasis']['morphs'] = {'lid.right::blink': .5}
+        with self.assertRaises(RigError):
+            facial_idle_clip(rig, duration=1., seed=3, blink_rate_hz=100,
+                             speech_envelope=[(0., 0.), (.5, 1.)], brow_expression='brow-emphasis')
+
+
 if __name__ == '__main__':
     unittest.main()
