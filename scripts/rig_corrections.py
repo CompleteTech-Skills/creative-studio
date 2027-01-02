@@ -14,6 +14,36 @@ from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
 
 
+_SKELETON_DIFF_FIELDS = ('parent', 'head', 'tail', 'roll', 'rest', 'role', 'mirror', 'deform')
+
+
+def _skeleton_diff(original, result, original_ids, original_rig_sha256):
+    """Describe validated bone changes using only explicit correction identity."""
+    old_bones = {bone['id']: bone for bone in (original or {}).get('bones', [])}
+    added = []
+    matched = {}
+    renamed = []
+    changed = []
+    for bone in result['bones']:
+        result_id = bone['id']
+        original_id = original_ids.get(result_id)
+        if not isinstance(original_id, str) or original_id not in old_bones:
+            added.append(result_id)
+            continue
+        matched[original_id] = result_id
+        if result_id != original_id:
+            renamed.append(dict(before=original_id, after=result_id))
+        old = old_bones[original_id]
+        fields = {field: dict(before=deepcopy(old[field]), after=deepcopy(bone[field]))
+                  for field in _SKELETON_DIFF_FIELDS if old[field] != bone[field]}
+        if fields:
+            changed.append(dict(id=original_id, fields=fields))
+    removed = sorted(set(old_bones) - set(matched))
+    return dict(original_rig_sha256=original_rig_sha256, added=sorted(added), removed=removed,
+                renamed=sorted(renamed, key=lambda item: (item['before'], item['after'])),
+                changed=sorted(changed, key=lambda item: item['id']))
+
+
 def _validate_bone_spec(spec):
     # Use the same field constraints as the resulting bone before equality can
     # hide values such as 1 for True or False for a numeric coordinate.
@@ -150,6 +180,7 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
 def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
     """Shared implementation; persisted callers must already hold the job lock."""
     validate_correction_binding(rig, correction)
+    original_rig_sha256=rig_signature(rig.manifest)
     result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
     previous_skeleton=rig.manifest['skeleton']
     specs=[];evidence={};original_ids={};corrected_elements=set()
@@ -391,4 +422,6 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
     if persist:
         digest=object_hash(correction);atomic_json(safe_path(result.root,'rig/corrections/'+digest+'.json'),correction)
         save_rig(result,operation='manual-correction')
-    return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True)
+    return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True,
+                       skeleton_diff=_skeleton_diff(previous_skeleton, result.skeleton, original_ids,
+                                                    original_rig_sha256))

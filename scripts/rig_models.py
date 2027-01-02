@@ -32,6 +32,9 @@ class Mesh:
     region: str = ''
     source_node: int = -1
     morph_defaults: dict[str, float] = field(default_factory=dict)
+    # Fixture provenance is carried by Model3D mesh imports and exports. It is
+    # intentionally runtime-only; native rig geometry serialization is unchanged.
+    fixture: bool = False
 
 
 @dataclass
