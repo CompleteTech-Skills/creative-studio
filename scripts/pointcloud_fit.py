@@ -209,3 +209,136 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     residuals = {'mean': float(scaled_distances[mask].mean() * meters_per_unit), 'rms': _rms(values),
                  'p95': float(np.percentile(values, 95)), 'max': float(values.max())}
     return PlaneFit(normal, offset, mask, residuals)
+
+@dataclass(frozen=True)
+class CylinderFit:
+    """Cylinder parameters in meter-space coordinates."""
+    axis_origin: np.ndarray
+    axis_dir: np.ndarray
+    radius_m: float
+    height_interval_m: tuple[float, float]
+    inlier_mask: np.ndarray
+
+
+def fit_cylinder(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=None):
+    """Fit a general cylinder with seeded normal-pair RANSAC.
+
+    Positions and normals are finite N x 3 meter-space arrays. Signed radius
+    handles inward bore and outward boss normals; returned radius is positive.
+    The axis sign is canonicalized for repeatable output.
+    """
+    points_m = _real_array(positions, 'positions must be a finite N x 3 array with N >= 6')
+    if points_m.ndim != 2 or points_m.shape[1:] != (3,) or not np.isfinite(points_m).all():
+        raise ValueError('positions must be a finite N x 3 array')
+    if len(points_m) < 6:
+        raise ValueError('positions have insufficient cylinder support (N >= 6)')
+    if normals is None:
+        raise ValueError('normals must be supplied as a finite N x 3 array')
+    normal_values = _real_array(normals, 'normals must be a finite N x 3 array')
+    if normal_values.shape != points_m.shape or not np.isfinite(normal_values).all():
+        raise ValueError('normals must be a finite N x 3 array')
+    normal_scale = np.max(np.abs(normal_values), axis=1)
+    if np.any(normal_scale == 0):
+        raise ValueError('normals must have nonzero length')
+    normal_values = normal_values / normal_scale[:, None]
+    normal_values /= np.linalg.norm(normal_values, axis=1)[:, None]
+    if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m):
+        raise ValueError('threshold_m must be finite and positive')
+    threshold_m = float(_real_array(threshold_m, 'threshold_m must be finite and positive'))
+    if not math.isfinite(threshold_m) or threshold_m <= 0:
+        raise ValueError('threshold_m must be finite and positive')
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or not 1 <= iterations <= 100000:
+        raise ValueError('iterations must be an integer from 1 to 100000')
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError('seed must be a nonnegative integer')
+    anchor = points_m[0].copy()
+    local = points_m - anchor
+    scale = float(np.max(np.abs(local)))
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('cylinder points have insufficient spatial support')
+    points = local / scale
+    threshold = threshold_m / scale
+
+    def basis(axis):
+        axis = axis / np.linalg.norm(axis)
+        ref = np.eye(3)[int(np.argmin(np.abs(axis)))]
+        u = np.cross(axis, ref)
+        u /= np.linalg.norm(u)
+        return u, np.cross(axis, u)
+
+    def solve(indices, axis):
+        u, v = basis(axis)
+        q = np.column_stack((points[indices] @ u, points[indices] @ v))
+        nr = np.column_stack((normal_values[indices] @ u, normal_values[indices] @ v))
+        matrix = np.zeros((2 * len(indices), 3))
+        matrix[0::2, 0] = 1.; matrix[1::2, 1] = 1.
+        matrix[0::2, 2] = nr[:, 0]; matrix[1::2, 2] = nr[:, 1]
+        if np.linalg.matrix_rank(matrix, tol=1e-10) < 3:
+            return None
+        coefficients = np.linalg.lstsq(matrix, q.reshape(-1), rcond=None)[0]
+        center = coefficients[0] * u + coefficients[1] * v
+        radius = abs(float(coefficients[2]))
+        if not math.isfinite(radius) or radius <= 1e-10:
+            return None
+        relative = points - np.outer(points @ axis, axis) - center
+        distances = np.abs(np.linalg.norm(relative, axis=1) - radius)
+        return center, radius, distances
+
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(iterations):
+        i, j = rng.choice(len(points), 2, replace=False)
+        cross = np.cross(normal_values[i], normal_values[j])
+        length = np.linalg.norm(cross)
+        if length <= 1e-4:
+            continue
+        axis = cross / length
+        candidate = solve([i, j], axis)
+        if candidate is None:
+            continue
+        distances = candidate[2]
+        mask = distances <= threshold
+        count = int(mask.sum())
+        if count >= 6:
+            score = (count, -float(np.mean(distances[mask] ** 2)))
+            if best is None or score > best[0]:
+                best = (score, axis, mask)
+    if best is None:
+        raise ValueError('no well-conditioned cylinder hypothesis has sufficient support')
+    _, axis, mask = best
+    for _ in range(8):
+        covariance = normal_values[mask].T @ normal_values[mask]
+        _, singular, vh = np.linalg.svd(covariance)
+        if singular[0] <= 0 or singular[1] <= singular[0] * 1e-8:
+            raise ValueError('cylinder normals are nearly parallel or ill-conditioned')
+        axis = vh[-1]
+        candidate = solve(np.flatnonzero(mask), axis)
+        if candidate is None:
+            raise ValueError('cylinder inliers are ill-conditioned')
+        updated = candidate[2] <= threshold
+        if int(updated.sum()) < 6:
+            raise ValueError('refined cylinder has insufficient support')
+        if np.array_equal(updated, mask):
+            mask = updated
+            break
+        mask = updated
+    else:
+        raise ValueError('cylinder refinement did not stabilize')
+    if axis[int(np.argmax(np.abs(axis)))] < 0:
+        axis = -axis
+    candidate = solve(np.flatnonzero(mask), axis)
+    if candidate is None:
+        raise ValueError('refined cylinder is ill-conditioned')
+    center, radius, distances = candidate
+    mask = distances <= threshold
+    if int(mask.sum()) < 6:
+        raise ValueError('refined cylinder has insufficient support')
+    projections = points @ axis
+    low, high = float(projections[mask].min()), float(projections[mask].max())
+    midpoint = (low + high) / 2
+    axis_origin = anchor + scale * (center + midpoint * axis)
+    interval = ((low - midpoint) * scale, (high - midpoint) * scale)
+    radius_m = radius * scale
+    if not np.isfinite(axis_origin).all() or not math.isfinite(radius_m):
+        raise ValueError('cylinder result cannot be represented in global coordinates')
+    return CylinderFit(axis_origin, axis, radius_m, interval, mask)

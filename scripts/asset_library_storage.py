@@ -199,33 +199,90 @@ class Storage:
         if max(revisions, default=0) != revision:
             _fail('Committed annotation revision differs from index; run recover before editing.')
 
+    def quota_status(self, payloads=(), encoded_record=None):
+        """Return one bounded canonical inventory snapshot and optional projection.
+
+        The caller holds the library writer lock. Staging is deliberately not
+        included: staged files are not charged or treated as committed data.
+        """
+        self._check()
+        try:
+            blob_paths = list((self.root / 'blobs').iterdir())
+            commit_paths = list((self.root / 'commits').iterdir())
+            if len(blob_paths) > 1048576:
+                _fail('Canonical blob inventory exceeds bound.')
+            if len(commit_paths) > MAX_RECORDS:
+                _fail('Canonical commit history limit exceeded.')
+            blob_sizes = {}
+            for path in blob_paths:
+                if not _HASH.fullmatch(path.name):
+                    _fail('Unexpected canonical blob path.')
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    _fail('Canonical records cannot be aliases or non-files.')
+                blob_sizes[path.name] = info.st_size
+            record_bytes = 0
+            for path in commit_paths:
+                if not re.fullmatch(r'[0-9a-f]{64}\.json', path.name):
+                    _fail('Unexpected canonical commit path.')
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    _fail('Canonical records cannot be aliases or non-files.')
+                if info.st_size > MAX_RECORD_BYTES:
+                    _fail('Canonical commit exceeds record budget.')
+                record_bytes += info.st_size
+            manifests, _, _, _ = self._records()
+        except OSError as exc:
+            _os_fail('Canonical quota scan failed', exc)
+
+        reachable = {f['sha256'] for manifest in manifests.values() for f in manifest['files']}
+        payload_bytes = sum(blob_sizes.get(digest, 0) for digest in reachable)
+        all_blob_bytes = sum(blob_sizes.values())
+        incoming = dict(payloads)
+        new_payload_bytes = 0
+        for digest, payload in incoming.items():
+            if not _HASH.fullmatch(digest) or hashlib.sha256(payload).hexdigest() != digest:
+                _fail('Blob digest differs from supplied immutable bytes.')
+            if digest not in blob_sizes:
+                new_payload_bytes += len(payload)
+        record_add = 0
+        if encoded_record is not None:
+            if len(encoded_record) > MAX_RECORD_BYTES:
+                _fail('Canonical commit exceeds record budget.')
+            name = hashlib.sha256(encoded_record).hexdigest() + '.json'
+            if name not in {path.name for path in commit_paths}:
+                record_add = len(encoded_record)
+        record_count = len(commit_paths)
+        total_record_limit = MAX_RECORDS * MAX_RECORD_BYTES
+        payload_limit = 1024 ** 3
+        return dict(payload_bytes=payload_bytes,
+                    unreachable_bytes=all_blob_bytes - payload_bytes,
+                    record_count=record_count, record_bytes=record_bytes,
+                    payload_limit=payload_limit,
+                    payload_remaining=max(0, payload_limit - all_blob_bytes - record_bytes),
+                    record_limit=MAX_RECORDS,
+                    record_bytes_limit=total_record_limit,
+                    record_bytes_remaining=max(0, total_record_limit - record_bytes),
+                    projected_payload_bytes=all_blob_bytes + record_bytes + new_payload_bytes + record_add,
+                    projected_record_count=record_count + (1 if record_add else 0),
+                    projected_record_bytes=record_bytes + record_add,
+                    projected_payload_remaining=max(0, payload_limit - all_blob_bytes - record_bytes - new_payload_bytes - record_add),
+                    projected_record_bytes_remaining=max(0, total_record_limit - record_bytes - record_add))
+
     def append(self, record, payloads=()):
         """Caller must hold the library's BEGIN IMMEDIATE writer transaction."""
         encoded = canonical_bytes(record)
         if len(encoded) > MAX_RECORD_BYTES:
             _fail('Canonical commit exceeds record budget.')
         payloads = dict(payloads)
-        try:
-            paths = list((self.root / 'blobs').iterdir())
-            if len(paths) > 1048576:
-                _fail('Canonical blob inventory exceeds bound.')
-            total = sum(p.lstat().st_size for p in paths)
-            commits = list((self.root / 'commits').iterdir())
-            total += sum(p.lstat().st_size for p in commits) + len(encoded)
-            for digest, payload in payloads.items():
-                if not os.path.lexists(self.root / 'blobs' / digest):
-                    total += len(payload)
-        except OSError as exc:
-            _os_fail('Canonical quota scan failed', exc)
-        if total > 1024 ** 3:
+        inventory = self.quota_status(payloads, encoded)
+        if inventory['projected_payload_bytes'] > inventory['payload_limit']:
             _fail('Canonical payload quota exceeded; analyze unreferenced content before retrying.')
-        for digest, payload in payloads.items():
-            if not _HASH.fullmatch(digest) or hashlib.sha256(payload).hexdigest() != digest:
-                _fail('Blob digest differs from supplied immutable bytes.')
-            self._publish(self.root / 'blobs', digest, payload)
         name = hashlib.sha256(encoded).hexdigest() + '.json'
-        if len(commits) >= MAX_RECORDS and not (self.root / 'commits' / name).exists():
+        if inventory['projected_record_count'] > MAX_RECORDS:
             _fail('Canonical commit history limit exceeded.')
+        for digest, payload in payloads.items():
+            self._publish(self.root / 'blobs', digest, payload)
         self._publish(self.root / 'commits', name, encoded)
 
     def _records(self):

@@ -297,8 +297,8 @@ def _shape(path):
     return {'ty': 'gr', 'nm': path['id'], 'it': items}
 
 
-def export_lottie(rig, profile):
-    """Return a static one-frame composition, or raise ValueError if unsupported."""
+def export_lottie(rig, profile, clip=None):
+    """Return a static composition, or animate it from a validated puppet clip."""
     if profile['layer_mapping']['mode'] != 'per-bone':
         raise ValueError('Only per-bone layers are supported')
     if rig['omitted_features']:
@@ -399,10 +399,88 @@ def export_lottie(rig, profile):
     # Layers are front-to-back; bones without artwork can sit anywhere.
     order = {bone_id: i for i, bone_id in enumerate(dict.fromkeys(p['bone'] for p in rig['paths']))}
     layers.sort(key=lambda layer: order.get(rig['bones'][layer['ind']-1]['id'], -1), reverse=True)
+    duration = 1
+    if clip is not None:
+        from vector_clip2d_contracts import validate_against_rig
+        validate_against_rig(clip, rig)
+        allowed = profile.get('easing_modes', [])
+        for track in clip['tracks']:
+            if track['property'] == 'weight':
+                raise ValueError('Shape weight animation is unsupported')
+            for key in track['keyframes'][:-1]:
+                if key['easing'] not in allowed:
+                    raise ValueError('Clip easing mode is not allowed by profile')
+        fps_ratio = Fraction(profile['fps']['numerator'] * clip['fps']['denominator'],
+                             profile['fps']['denominator'] * clip['fps']['numerator'])
+        duration = clip['duration_frames'] * fps_ratio
+        # Layers may have been sorted for painter order; identify them by stable index.
+        layers_by_index = {layer['ind']: layer for layer in layers}
+        by_id = {bone['id']: layers_by_index[indices[bone['id']]] for bone in rig['bones']}
+        for track in clip['tracks']:
+            layer = by_id[track['target']]
+            prop = track['property']
+            keyframes = track['keyframes']
+            base = layer['ks'][{'translation': 'p', 'rotation': 'r', 'scale': 's'}.get(prop, 'o')]['k']
+            bone = bones[track['target']]
+            a, b, c, d = bone['matrix'][:4]
+            root_factor = fit if bone['parent'] is None else 1
+            if prop == 'rotation':
+                fa, fb, fc, fd = map(Fraction, (a, b, c, d))
+                nonuniform_rest = fa*fa + fb*fb != fc*fc + fd*fd
+                if nonuniform_rest:
+                    for left, right in zip(keyframes, keyframes[1:]):
+                        if left['easing'] != 'hold' and left['value'] != right['value']:
+                            raise ValueError('Animated pose introduces unsupported shear')
+            converted = []
+            for key in keyframes:
+                frame = float(Fraction(key['frame']) * fps_ratio)
+                value = key['value']
+                if prop == 'translation':
+                    # Rest matrix acts before the clip pose, so translation is
+                    # carried through its linear part into the parent's axes.
+                    value = [base[0] + root_factor * (a*value[0] + c*value[1]),
+                             base[1] + root_factor * (b*value[0] + d*value[1])]
+                elif prop == 'rotation':
+                    # The rotation is representable only when the composed
+                    # rest and pose axes stay orthogonal (no hidden shear).
+                    fa, fb, fc, fd = map(Fraction, (a, b, c, d))
+                    angle = Fraction(value) % 180
+                    if angle and (fa*fc + fb*fd != 0 or fa*fa + fb*fb != fc*fc + fd*fd):
+                        raise ValueError('Animated pose introduces unsupported shear')
+                    value = [base + value]
+                elif prop == 'scale': value = [base[i] * value[i] for i in range(2)]
+                else: value = [value]
+                converted.append((frame, value, key))
+            if prop == 'opacity':
+                for group in layer['shapes']:
+                    for item in group['it']:
+                        if item['ty'] in ('fl', 'st'):
+                            item['o'] = {'a': 1, 'k': [dict(t=t, s=[item['o']['k'] * k['value']],
+                                **({'e': [item['o']['k'] * converted[i+1][1][0]],
+                                    **_easing_fields(k)} if i + 1 < len(converted) else {}))
+                                for i, (t, _, k) in enumerate(converted)]}
+                continue
+            prop_name = {'translation': 'p', 'rotation': 'r', 'scale': 's'}[prop]
+            layer['ks'][prop_name] = {'a': 1, 'k': [dict(t=t, s=v,
+                **({'e': converted[i+1][1], **_easing_fields(k)} if i + 1 < len(converted) else {}))
+                for i, (t, v, k) in enumerate(converted)]}
+        for layer in layers:
+            layer['op'] = float(duration)
     result = {'v': '5.7.0', 'fr': profile['fps']['numerator']/profile['fps']['denominator'],
-              'ip': 0, 'op': 1, 'w': profile['width'], 'h': profile['height'], 'layers': layers}
+              'ip': 0, 'op': float(duration) if clip is not None else 1,
+              'w': profile['width'], 'h': profile['height'], 'layers': layers}
     validate_lottie(result)
     return result
+
+
+def _easing_fields(key):
+    easing = key.get('easing')
+    if easing == 'hold':
+        return {'h': 1}
+    if easing == 'cubic-bezier':
+        return {'o': {'x': key['handle_out']['time'], 'y': key['handle_out']['value']},
+                'i': {'x': key['handle_in']['time'], 'y': key['handle_in']['value']}}
+    return {'o': {'x': 0.333, 'y': 0.333}, 'i': {'x': 0.667, 'y': 0.667}}
 
 
 def validate_lottie(composition):
@@ -416,6 +494,48 @@ def validate_lottie(composition):
         elif isinstance(value, list):
             for item in value:
                 finite(item)
+
+    def animated(value):
+        if isinstance(value, list):
+            for item in value:
+                animated(item)
+            return
+        if not isinstance(value, dict):
+            return
+        if value.get('a') == 1:
+            keys = value.get('k')
+            if not isinstance(keys, list) or not keys:
+                raise ValueError('Invalid animated property keys')
+            previous = None
+            for index, key in enumerate(keys):
+                if not isinstance(key, dict) or type(key.get('t')) not in (int, float):
+                    raise ValueError('Invalid animated keyframe')
+                if previous is not None and key['t'] <= previous:
+                    raise ValueError('Animated keyframes must be strictly increasing')
+                if not composition['ip'] <= key['t'] <= composition['op']:
+                    raise ValueError('Animated keyframe is outside the composition interval')
+                previous = key['t']
+                if (not isinstance(key.get('s'), list) or not key['s'] or
+                        any(type(component) not in (int, float) for component in key['s'])):
+                    raise ValueError('Animated keyframe has an invalid start value')
+                if 'e' in key and (not isinstance(key['e'], list) or len(key['e']) != len(key['s']) or
+                                   any(type(component) not in (int, float) for component in key['e'])):
+                    raise ValueError('Animated keyframe value count mismatch')
+                if index + 1 < len(keys) and 'e' not in key:
+                    raise ValueError('Animated keyframe is missing an end value')
+                if 'h' in key and key['h'] != 1:
+                    raise ValueError('Invalid animated hold flag')
+                if ('i' in key) != ('o' in key):
+                    raise ValueError('Animated easing handles must be paired')
+                for handle in ('i', 'o'):
+                    if handle in key:
+                        part = key[handle]
+                        if (not isinstance(part, dict) or set(part) != {'x', 'y'} or
+                                type(part['x']) not in (int, float) or type(part['y']) not in (int, float) or
+                                not 0 <= part['x'] <= 1):
+                            raise ValueError('Invalid animated easing handle')
+        for item in value.values():
+            animated(item)
     if not isinstance(composition, dict) or not all(k in composition for k in ('v', 'fr', 'ip', 'op', 'w', 'h', 'layers')):
         raise ValueError('Missing composition fields')
     finite(composition)
@@ -428,6 +548,7 @@ def validate_lottie(composition):
         raise ValueError('Invalid composition dimensions, rate or interval')
     if any(isinstance(composition[key], float) and not composition[key].is_integer() for key in ('w', 'h')):
         raise ValueError('Composition dimensions must be whole pixels')
+    animated(composition)
     if not isinstance(composition['layers'], list):
         raise ValueError('Invalid layers')
     parents = {}
