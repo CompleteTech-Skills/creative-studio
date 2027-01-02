@@ -37,6 +37,7 @@ GROUPS={
      'test_animation3d_independent.py',
      'test_animation3d_poses.py',
      'test_rig_cinematics3d_contracts.py',
+     'test_rig_cinematics3d_masked_grade_composite.py',
      'test_rig_pbr_library_contracts.py',
  ],
  'skinning':['test_rig_skinning.py', 'test_rig_weight_input_boundaries.py', 'test_rig_load_limits.py', 'test_rig_jpeg_work.py'],
