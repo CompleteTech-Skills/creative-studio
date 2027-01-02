@@ -42,6 +42,127 @@ def fingerprint(value):
     return digest(value)
 
 
+_MAX_WALL_OPENINGS = 32
+_MAX_WALL_SOLID_CELLS = 1024
+_MAX_AGGREGATE_TRIANGLES = 200000
+
+
+def _validate_wall_openings(wall_id, span, height, thickness, openings, *, require_passage=False):
+    """Validate one wall's openings and count tessellated solid cells before meshing."""
+    code = 'SCENE3D_LAYOUT'
+    require(isinstance(openings, (list, tuple)) and len(openings) <= _MAX_WALL_OPENINGS,
+            f'Wall {wall_id} supports at most {_MAX_WALL_OPENINGS} openings.', code)
+    rectangles = []
+    validated = []
+    for opening in openings:
+        require(isinstance(opening, dict) and set(opening) == {'x', 'y', 'width', 'height'},
+                f'Wall {wall_id} opening needs x/y/width/height.', code)
+        x, y = opening['x'], opening['y']
+        ow, oh = opening['width'], opening['height']
+        require(type(x) in (int, float) and type(y) in (int, float)
+                and math.isfinite(x) and math.isfinite(y)
+                and 0 <= x <= span and 0 <= y <= height,
+                f'Wall {wall_id} opening origin lies outside wall.', code)
+        require(type(ow) in (int, float) and type(oh) in (int, float)
+                and math.isfinite(ow) and math.isfinite(oh)
+                and 0 < ow <= 10000 and 0 < oh <= 10000,
+                f'Wall {wall_id} opening dimensions must be finite and positive.', code)
+        ow = float(ow)
+        oh = float(oh)
+        require(x + ow <= span and y + oh <= height,
+                f'Wall {wall_id} opening lies outside wall.', code)
+        rectangles.append((float(x), float(y), float(x) + ow, float(y) + oh))
+        validated.append(dict(x=float(x), y=float(y), width=ow, height=oh))
+    for i, (ax0, ay0, ax1, ay1) in enumerate(rectangles):
+        for bx0, by0, bx1, by1 in rectangles[i + 1:]:
+            require(not (max(ax0, bx0) < min(ax1, bx1) and max(ay0, by0) < min(ay1, by1)),
+                    f'Wall {wall_id} openings overlap.', code)
+    if require_passage:
+        half_t = thickness / 2
+        has_passage = any(
+            ay0 == 0.0 and ax0 >= half_t and ax1 <= span - half_t
+            for ax0, ay0, ax1, _ in rectangles
+        )
+        require(has_passage,
+                f'Internal partition {wall_id} requires a floor-level opening clear of outer walls.', code)
+    xs = sorted({0.0, span, *[v for r in rectangles for v in (r[0], r[2])]})
+    ys = sorted({0.0, height, *[v for r in rectangles for v in (r[1], r[3])]})
+    solid_cells = 0
+    for x0, x1 in zip(xs, xs[1:]):
+        mx = (x0 + x1) / 2
+        for y0, y1 in zip(ys, ys[1:]):
+            my = (y0 + y1) / 2
+            if not any(a <= mx <= c and b <= my <= d for a, b, c, d in rectangles):
+                solid_cells += 1
+    require(solid_cells > 0, f'Openings remove the whole wall {wall_id}.', code)
+    require(solid_cells <= _MAX_WALL_SOLID_CELLS,
+            f'Wall {wall_id} tessellation exceeds {_MAX_WALL_SOLID_CELLS} solid cells.', code)
+    return validated, solid_cells
+
+
+def _room_wall_openings(parameters, kind, rooms, w, d, h, t, dw, dh, budget):
+    """Resolve and validate all room wall openings and pre-check budgets before meshing."""
+    code = 'SCENE3D_LAYOUT'
+    outer_ids = {f'outer-{i}-{side}': (i, side) for i in range(rooms) for side in (-1, 1)}
+    partition_ids = {f'partition-{i}': i for i in range(rooms + 1)}
+    valid_ids = set(outer_ids) | set(partition_ids)
+
+    overrides = parameters.get('wall_openings')
+    if overrides is None:
+        require('wall_openings' not in parameters, 'wall_openings must be an object.', code)
+        overrides = {}
+    else:
+        require(isinstance(overrides, dict), 'wall_openings must be an object.', code)
+        unknown = set(overrides) - valid_ids
+        require(not unknown, 'Unknown wall identifier: ' + ', '.join(sorted(map(str, unknown))), code)
+
+    if 'windows' in parameters and parameters['windows'] is False:
+        require(not any(overrides.get(wall_id) for wall_id in outer_ids),
+                'windows=false conflicts with non-empty outer wall openings.', code)
+    if 'external_door' in parameters and 'partition-0' in overrides:
+        if parameters['external_door'] is False and len(overrides['partition-0']) > 0:
+            require(False, 'external_door=false conflicts with partition-0 openings.', code)
+        if parameters['external_door'] is True and len(overrides['partition-0']) == 0:
+            require(False, 'external_door=true conflicts with empty partition-0 openings.', code)
+
+    node_count = rooms * 4 + (rooms + 1)
+    non_wall_triangles = rooms * 24  # floor (12) + ceiling (12)
+    if kind == 'fantasy':
+        node_count += rooms * 2
+        non_wall_triangles += rooms * 2 * 48  # two 12-segment cylinders
+    if kind == 'science-fiction':
+        node_count += rooms
+        non_wall_triangles += rooms * 12  # one beam box
+    require(node_count <= budget, 'Generator node budget exceeded.', code)
+
+    default_windows = [dict(x=w * .35, y=h * .5, width=w * .3, height=h * .25)] if parameters.get('windows', True) else []
+    default_door = [dict(x=(d - dw) / 2, y=0, width=dw, height=dh)]
+    total_solid_cells = 0
+    outer_openings = {}
+    partition_openings = {}
+
+    for wall_id in outer_ids:
+        raw = overrides[wall_id] if wall_id in overrides else default_windows
+        validated, cells = _validate_wall_openings(wall_id, w, h, t, raw, require_passage=False)
+        outer_openings[wall_id] = validated
+        total_solid_cells += cells
+
+    for wall_id, index in partition_ids.items():
+        if wall_id in overrides:
+            raw = overrides[wall_id]
+        elif 0 < index < rooms or (index == 0 and parameters.get('external_door', False)):
+            raw = default_door
+        else:
+            raw = []
+        validated, cells = _validate_wall_openings(wall_id, d, h, t, raw, require_passage=0 < index < rooms)
+        partition_openings[wall_id] = validated
+        total_solid_cells += cells
+
+    require(non_wall_triangles + total_solid_cells * 12 <= _MAX_AGGREGATE_TRIANGLES,
+            'Aggregate triangle budget exceeded.', code)
+    return outer_openings, partition_openings
+
+
 def plan(recipe):
     """Validate a complete recipe and compute actual geometry before touching a scene."""
     require(isinstance(recipe,dict) and set(recipe)==_RECIPE_FIELDS,'Invalid recipe fields.')
@@ -119,7 +240,7 @@ def plan(recipe):
                 add(f'trunk-{i}',prop_meshes[0],[position[0],position[1]+.6,position[2]])
                 add(f'crown-{i}',prop_meshes[1],[position[0],position[1]+1.8,position[2]])
     elif kind in ('rooms','workshop','fantasy','science-fiction'):
-        require(not set(p)-{'rooms','width','depth','height','thickness','door_width','door_height','windows','external_door'},'Unknown architecture parameter.')
+        require(not set(p)-{'rooms','width','depth','height','thickness','door_width','door_height','windows','external_door','wall_openings'},'Unknown architecture parameter.')
         rooms=count(p.get('rooms',2),'rooms',1,20)
         w,d,h,t=[positive(p.get(k,v),k) for k,v in [('width',5),('depth',5),('height',3),('thickness',.2)]]
         dw=positive(p.get('door_width',1.2),'door width');dh=positive(p.get('door_height',2.2),'door height')
@@ -127,13 +248,12 @@ def plan(recipe):
         require(type(p.get('windows',True)) is bool,'Windows must be boolean.')
         require(type(p.get('external_door',False)) is bool,'External door must be boolean.')
         # Shared walls are emitted once; doorway continuity is structural, not approximate adjacency.
-        door=[dict(x=(d-dw)/2,y=0,width=dw,height=dh)]
+        outer_openings,partition_openings=_room_wall_openings(p,kind,rooms,w,d,h,t,dw,dh,recipe['budget'])
         for i in range(rooms):
             x=i*w
             add(f'floor-{i}',primitive('box',width=w,height=t,depth=d),[x,-t/2,0])
             add(f'ceiling-{i}',primitive('box',width=w,height=t,depth=d),[x,h+t/2,0])
-            windows=[dict(x=w*.35,y=h*.5,width=w*.3,height=h*.25)] if p.get('windows',True) else []
-            for side in (-1,1):add(f'outer-{i}-{side}',wall(w,h,t,windows),[x,0,side*d/2])
+            for side in (-1,1):add(f'outer-{i}-{side}',wall(w,h,t,outer_openings[f'outer-{i}-{side}']),[x,0,side*d/2])
             if kind=='fantasy':
                 for side in (-1,1):add(f'tower-{i}-{side}',primitive('cylinder',radius=.6,height=h+1,segments=12),[x-w/2,(h+1)/2,side*d/2])
             if kind=='science-fiction':
@@ -141,8 +261,7 @@ def plan(recipe):
         # Along X, these walls are rotated to occupy the YZ plane.
         q=[0,2**-.5,0,2**-.5]
         for i in range(rooms+1):
-            openings=door if 0<i<rooms or (i==0 and p.get('external_door',False)) else []
-            add(f'partition-{i}',wall(d,h,t,openings),[(i-.5)*w,0,0],q)
+            add(f'partition-{i}',wall(d,h,t,partition_openings[f'partition-{i}']),[(i-.5)*w,0,0],q)
     else:
         require(False,'Unsupported generator; heightfields do not model caves or overhangs.','SCENE3D_GENERATOR')
     require(sum(len(mesh.triangles) for o in objects for mesh in [o['mesh'],*o.get('lods',[])])<=200000,'Aggregate triangle budget exceeded.')

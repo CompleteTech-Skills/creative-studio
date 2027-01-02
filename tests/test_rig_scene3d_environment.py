@@ -985,6 +985,147 @@ class EnvironmentTests(unittest.TestCase):
         with self.assertRaises(RigError):plan(dict(recipe(),budget=2))
         with self.assertRaises(RigError):plan(recipe('caves'))
 
+    def test_wall_openings_asymmetric_two_room_triangles_and_roundtrip(self):
+        from rig_math import qmatrix
+
+        def ray_hits(mesh, position, rotation, origin, direction, max_distance=2.0):
+            vertices=np.array(mesh.vertices)
+            if rotation is not None:
+                vertices=vertices@qmatrix(rotation).T
+            vertices=vertices+position
+            origin=np.array(origin,dtype=float)
+            direction=np.array(direction,dtype=float)
+            found=0
+            for a,b,c in vertices[mesh.triangles]:
+                edge1=b-a;edge2=c-a;cross=np.cross(direction,edge2);det=float(np.dot(edge1,cross))
+                if abs(det)<1e-10:continue
+                offset=origin-a;u=float(np.dot(offset,cross)/det)
+                if not 0<=u<=1:continue
+                q=np.cross(offset,edge1);v=float(np.dot(direction,q)/det)
+                if v<0 or u+v>1:continue
+                distance=float(np.dot(edge2,q)/det)
+                if 1e-8<distance<max_distance:found+=1
+            return found
+
+        asymmetric=recipe(
+            rooms=2,width=6,depth=5,height=3,thickness=0.2,
+            wall_openings={
+                'outer-0-1':[{'x':1.0,'y':1.1,'width':1.4,'height':1.2}],
+                'outer-0--1':[],
+                'outer-1-1':[{'x':3.5,'y':0.9,'width':1.5,'height':1.4}],
+                'outer-1--1':[{'x':0.8,'y':1.5,'width':1.0,'height':1.0}],
+                'partition-0':[{'x':0.6,'y':0,'width':1.1,'height':2.2}],
+                'partition-1':[{'x':3.2,'y':0,'width':1.2,'height':2.2}],
+            },
+        )
+        planned=plan(asymmetric)
+        by_id={item['id']:item for item in planned}
+        self.assertEqual(len(planned),11)
+
+        # partition-1 sits at x=3.0 and rotates local +X to world -Z, so
+        # local x in [3.2, 4.4] maps to world z in [-1.9, -0.7].
+        part1=by_id['test-partition-1']
+        self.assertEqual(ray_hits(part1['mesh'],part1['position'],part1['rotation'],[2.0,1.0,-1.3],[1,0,0]),0)
+        self.assertGreater(ray_hits(part1['mesh'],part1['position'],part1['rotation'],[2.0,1.0,0.0],[1,0,0]),0)
+        self.assertGreater(ray_hits(part1['mesh'],part1['position'],part1['rotation'],[2.0,2.6,-1.3],[1,0,0]),0)
+
+        # outer-0-1 sits at z=2.5 (world x in [-3.0, 3.0]), so local x in
+        # [1.0, 2.4] maps to world x in [-2.0, -0.6], sill at y=1.1.
+        outer0=by_id['test-outer-0-1']
+        self.assertEqual(ray_hits(outer0['mesh'],outer0['position'],outer0['rotation'],[-1.3,1.6,1.5],[0,0,1]),0)
+        self.assertGreater(ray_hits(outer0['mesh'],outer0['position'],outer0['rotation'],[-1.3,0.5,1.5],[0,0,1]),0)
+        self.assertGreater(ray_hits(outer0['mesh'],outer0['position'],outer0['rotation'],[1.0,1.6,1.5],[0,0,1]),0)
+
+        # outer-0--1 was cleared to solid wall.
+        outer0_back=by_id['test-outer-0--1']
+        self.assertEqual(len(outer0_back['mesh'].triangles),12)
+
+        # Save, reopen, verify persisted geometry, manual edit, and regenerate.
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);first=root/'first'
+            create_environment(first,asymmetric)
+            bundle=load_project(first)
+            scene_ref=bundle['project']['scenes'][-1]
+            scene=bundle['documents'][scene_ref['path']]
+            stored=json.loads((first/scene['metadata']['generator_recipe_test']).read_text())
+            self.assertEqual(stored,asymmetric)
+            meshes=load_meshes(first,scene_ref['path'])
+            part1_node=next(n for n in scene['nodes'] if n['id']=='test-partition-1')
+            reopened_part1=Mesh(meshes['test-partition-1']['vertices'],meshes['test-partition-1']['triangles'])
+            self.assertEqual(ray_hits(reopened_part1,part1_node['transform']['translation'],part1_node['transform']['rotation'],[2.0,1.0,-1.3],[1,0,0]),0)
+            self.assertGreater(ray_hits(reopened_part1,part1_node['transform']['translation'],part1_node['transform']['rotation'],[2.0,1.0,0.0],[1,0,0]),0)
+
+            graph=SceneGraph(scene)
+            transform=deepcopy(part1_node['transform']);transform['translation'][1]=0.5
+            graph.set_transform('test-partition-1',transform)
+            edited=root/'edited'
+            snapshot_project(first,edited,graph,scene_path=scene_ref['path'],
+                             expected_project_sha256=bundle['inventory']['project.json']['sha256'])
+            edited_bundle=load_project(edited);edited_path=edited_bundle['project']['scenes'][-1]['path']
+            updated=deepcopy(asymmetric)
+            updated['parameters']['wall_openings']['outer-0-1']=[{'x':0.5,'y':1.0,'width':1.2,'height':1.2}]
+            regenerated=root/'regenerated'
+            result=apply_recipe(edited,regenerated,edited_path,updated)
+            self.assertEqual(result['conflicts'],['test-partition-1'])
+            final_bundle=load_project(regenerated)
+            final_scene=final_bundle['documents'][final_bundle['project']['scenes'][-1]['path']]
+            kept=next(n for n in final_scene['nodes'] if n['id']=='test-partition-1')
+            self.assertEqual(kept['transform']['translation'][1],0.5)
+            with self.assertRaises(RigError):
+                apply_recipe(edited,root/'rejected',edited_path,updated,policy='reject')
+            self.assertFalse((root/'rejected').exists())
+
+    def test_wall_openings_reject_invalid_conflicting_and_blocked_layouts(self):
+        cases=[
+            ('non-dict',{'wall_openings':[]}),
+            ('unknown-wall',{'wall_openings':{'north':[]}}),
+            ('out-of-range-partition',{'wall_openings':{'partition-3':[]}}),
+            ('non-list-openings',{'wall_openings':{'outer-0-1':{}}}),
+            ('too-many-openings',{'wall_openings':{'outer-0-1':[{'x':i*0.1,'y':0.5,'width':0.05,'height':0.5} for i in range(33)]}}),
+            ('missing-key',{'wall_openings':{'outer-0-1':[{'x':1,'y':1,'width':1}]}}),
+            ('bool-coord',{'wall_openings':{'outer-0-1':[{'x':True,'y':1,'width':1,'height':1}]}}),
+            ('out-of-bounds-x',{'wall_openings':{'outer-0-1':[{'x':4.5,'y':1,'width':1,'height':1}]}}),
+            ('out-of-bounds-y',{'wall_openings':{'outer-0-1':[{'x':1,'y':2.2,'width':1,'height':1}]}}),
+            ('overlapping',{'wall_openings':{'outer-0-1':[{'x':1,'y':1,'width':1.5,'height':1},{'x':2,'y':1.2,'width':1,'height':1}]}}),
+            ('internal-cleared',{'wall_openings':{'partition-1':[]}}),
+            ('internal-raised-only',{'wall_openings':{'partition-1':[{'x':1.5,'y':0.4,'width':1.2,'height':1.5}]}}),
+            ('internal-inside-outer-wall',{'wall_openings':{'partition-1':[{'x':0.0,'y':0,'width':0.09,'height':2.0}]}}),
+            ('conflict-windows-false',{'windows':False,'wall_openings':{'outer-0-1':[{'x':1,'y':1,'width':1,'height':1}]}}),
+            ('conflict-ext-door-false',{'external_door':False,'wall_openings':{'partition-0':[{'x':1,'y':0,'width':1,'height':2}]}}),
+            ('conflict-ext-door-true-empty',{'external_door':True,'wall_openings':{'partition-0':[]}}),
+            ('removes-whole-wall',{'wall_openings':{'outer-0-1':[{'x':0,'y':0,'width':5,'height':3}]}}),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            for name,extra in cases:
+                with self.subTest(case=name):
+                    destination=root/name
+                    with self.assertRaises(RigError) as caught:
+                        create_environment(destination,recipe(rooms=2,**extra))
+                    self.assertEqual(caught.exception.report['code'],'SCENE3D_LAYOUT')
+                    self.assertFalse(destination.exists())
+
+    def test_wall_openings_bound_tessellation_before_building_meshes(self):
+        # 32 staggered small openings create a large grid of solid cells; verify
+        # plan() rejects before calling wall() when the budget is exceeded.
+        staggered=[{'x':i*0.14,'y':0.1+(i%8)*0.25,'width':0.08,'height':0.12} for i in range(32)]
+        overrides={f'outer-{i}-{side}':staggered for i in range(20) for side in (-1,1)}
+        huge=dict(recipe(rooms=20,width=5,depth=5,height=3,wall_openings=overrides),budget=500)
+        with patch('scene3d_environment.wall') as mock_wall:
+            with self.assertRaises(RigError) as caught:
+                plan(huge)
+            self.assertEqual(caught.exception.report['code'],'SCENE3D_LAYOUT')
+            mock_wall.assert_not_called()
+
+    def test_default_rooms_node_names_and_openings_unchanged(self):
+        items=plan(recipe(rooms=2))
+        self.assertEqual([item['id'] for item in items],[
+            'test-floor-0','test-ceiling-0','test-outer-0--1','test-outer-0-1',
+            'test-floor-1','test-ceiling-1','test-outer-1--1','test-outer-1-1',
+            'test-partition-0','test-partition-1','test-partition-2',
+        ])
+        self.assertEqual(items,plan(recipe(rooms=2,wall_openings={})))
+
     def test_saved_extrusion_retains_hole_recipe_and_reopened_mesh(self):
         dimensions = dict(points=[[10,10],[18,10],[18,18],[10,18]],
                           holes=[[[12,12],[16,12],[16,16],[12,16]]], height=2)

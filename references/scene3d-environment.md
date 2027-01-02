@@ -94,13 +94,71 @@ after rounding to nine decimals. Coplanar faces can still split through rounding
 the default box imports with 24 vertices.
 
 `rooms`, `workshop`, `fantasy`, and `science-fiction` accept room count,
-width/depth/height, wall thickness, door width/height, a windows boolean, and an `external_door` boolean (default
-false). An external door creates a real entrance through the first end wall;
-internal shared partitions retain their connected-room doors.
-Adjacent rooms share an actual partition with an opening. Window and doorway
-voids contain no wall triangles. Fantasy adds editable tower meshes;
-science-fiction adds editable structural beams. These basic variations do not
-claim the complete themed asset/material catalogs requested by issue #61.
+width/depth/height, wall thickness, door width/height, a windows boolean, an
+`external_door` boolean (default false), and optional `wall_openings` overrides.
+An external door creates a real entrance through the first end wall; internal
+shared partitions retain their connected-room doors. Adjacent rooms share an
+actual partition with an opening. Window and doorway voids contain no wall
+triangles. Fantasy adds editable tower meshes; science-fiction adds editable
+structural beams. These basic variations do not claim the complete themed
+asset/material catalogs requested by issue #61.
+
+### Per-wall openings (`wall_openings`)
+
+Pass `parameters.wall_openings` as an object mapping wall identifiers to lists
+of rectangular openings. Omitting `wall_openings` (or passing `{}`) keeps the
+existing defaults and node names unchanged. An empty list `[]` clears all
+openings on that wall.
+
+| Wall identifier | Orientation | Span (local `+X`) | Height (local `+Y`) | Position / rotation | Floor-relative coordinates |
+| --- | --- | --- | --- | --- | --- |
+| `outer-{i}-{side}` (`i` in `0..rooms-1`, `side` in `-1, 1`) | XY plane, normal along Z | `width` (`world_x = i*w - w/2 + x`) | `height` (`world_y = y`) | `[i*w, 0, side*d/2]`, identity | `x` from left edge along `+X`, `y` above floor |
+| `partition-{i}` (`i` in `0..rooms`) | YZ plane, normal along X | `depth` (`world_z = d/2 - x`) | `height` (`world_y = y`) | `[(i-0.5)*w, 0, 0]`, `[0, sqrt(0.5), 0, sqrt(0.5)]` | `x` from `+Z` edge along `-Z`, `y` above floor |
+
+Each opening object requires exact keys `x`, `y`, `width`, and `height` as
+finite numbers (not booleans): `x >= 0`, `y >= 0`, `width > 0`, `height > 0`,
+`x + width <= span`, and `y + height <= height`. Validation rejects with
+`SCENE3D_LAYOUT`:
+
+- Unknown wall identifiers, non-object `wall_openings`, non-list opening lists,
+  or more than 32 openings on a wall.
+- Overlapping or out-of-bounds openings, or openings that remove an entire wall.
+- Internal partitions (`0 < i < rooms`) without at least one usable floor-level
+  opening (`y == 0` with `x >= thickness/2` and `x + width <= depth - thickness/2`).
+- Conflicting requests: explicit `windows: false` with non-empty outer wall
+  openings, explicit `external_door: false` with non-empty `partition-0`
+  openings, or explicit `external_door: true` with empty `partition-0` openings.
+- Node, per-wall tessellation (1,024 solid cells), or aggregate triangle
+  (200,000) budgets exceeded before any wall mesh is constructed.
+
+Example asymmetric two-room recipe (offset external door on `partition-0`,
+offset internal doorway on `partition-1`, solid back wall on room 0, and
+different window sills on the remaining outer walls):
+
+```json
+{
+  "id": "asymmetric-house",
+  "version": 1,
+  "seed": 7,
+  "generator": "rooms",
+  "budget": 32,
+  "parameters": {
+    "rooms": 2,
+    "width": 6,
+    "depth": 5,
+    "height": 3,
+    "thickness": 0.2,
+    "wall_openings": {
+      "outer-0-1": [{"x": 1.0, "y": 1.1, "width": 1.4, "height": 1.2}],
+      "outer-0--1": [],
+      "outer-1-1": [{"x": 3.5, "y": 0.9, "width": 1.5, "height": 1.4}],
+      "outer-1--1": [{"x": 0.8, "y": 1.5, "width": 1.0, "height": 1.0}],
+      "partition-0": [{"x": 0.6, "y": 0, "width": 1.1, "height": 2.2}],
+      "partition-1": [{"x": 3.2, "y": 0, "width": 1.2, "height": 2.2}]
+    }
+  }
+}
+```
 
 `terrain` accepts width/depth, resolution, elevation, optional exact heights,
 maximum slope in degrees, smoothing iterations, explicit elevation edits,
