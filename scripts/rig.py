@@ -13,7 +13,7 @@ def parser():
     sub.add_parser('doctor');t=sub.add_parser('templates');t.add_argument('action',choices=['list'],default='list',nargs='?')
     commands=['import','analyze','auto','weights','validate','test-motion','status','resume','configure','inspect','bone-edit','weights-inspect',
               'correct','review-ui','review-apply','pose','solve-ik','animate','animation-import','animation-bake','retarget','state-map',
-              'render','export','export-validate','archive','restore','compare','facial-controls','demo','serve']
+              'render','export','export-validate','archive','restore','compare','facial-controls','generate-lipsync','demo','serve']
     for name in commands:
         q=sub.add_parser(name);q.add_argument('--run-dir');q.add_argument('--destination');q.add_argument('--file');q.add_argument('--blender')
         if name=='import':
@@ -36,6 +36,9 @@ def parser():
         if name=='state-map':q.add_argument('--state',action='append');q.add_argument('--pack');q.add_argument('--recipes');q.add_argument('--approved-prop',action='append',default=[])
         if name=='export':q.add_argument('--format',choices=['glb','gltf','blender','blend','frames'],default='glb');q.add_argument('--clip');q.add_argument('--fps',type=int,default=12)
         if name=='compare':q.add_argument('--other-run',required=True)
+        if name=='generate-lipsync':
+            q.add_argument('--audio',required=True);q.add_argument('--transcript');q.add_argument('--cues')
+            q.add_argument('--fps',type=int,default=24);q.add_argument('--id');q.add_argument('--output')
         if name=='demo':q.add_argument('--archetype',choices=['humanoid','quadruped','winged-creature','robotic','all'],default='all');q.add_argument('--fps',type=int,default=12)
         if name=='serve':q.add_argument('--intake',required=True);q.add_argument('--port',type=int,default=8766);q.add_argument('--token')
     return p
@@ -82,6 +85,34 @@ def dispatch(args):
     if name=='facial-controls':
         from rig_facial import expression_catalog
         return expression_catalog(rig)
+    if name=='generate-lipsync':
+        from rig_animation import validate_animation
+        from rig_errors import encode_json
+        from rig_lipsync import generate_lipsync,generate_lipsync_from_cues
+        require(not (args.transcript is not None and args.cues is not None),
+                'RIG_ARGUMENT','Provide either --transcript or --cues, not both.')
+        if args.output is not None:
+            require(bool(args.output),'RIG_ARGUMENT','--output cannot be empty.')
+        if args.cues is not None:
+            from rig_lipsync_cues import read_cues_json
+            cues=read_cues_json(args.cues)
+            clip=generate_lipsync_from_cues(rig,args.audio,cues,fps=args.fps,identifier=args.id or 'cue-lipsync')
+        else:
+            identifier=args.id or ('transcript-lipsync' if args.transcript is not None else 'audio-lipsync')
+            clip=generate_lipsync(rig,args.audio,fps=args.fps,identifier=identifier,transcript=args.transcript)
+        validate_animation(rig,clip)
+        if args.output:
+            output=Path(args.output)
+            payload=encode_json(clip)
+            require(not output.exists() and not output.is_symlink(),
+                    'RIG_OUTPUT_EXISTS','Output file already exists; choose a fresh path.')
+            output.parent.mkdir(parents=True,exist_ok=True)
+            try:
+                with output.open('xb') as handle:
+                    handle.write(payload)
+            except FileExistsError:
+                raise RigError('RIG_OUTPUT_EXISTS','Output file already exists; choose a fresh path.') from None
+        return clip
     if name=='resume':return resume(args.run_dir)
     if name in ('analyze','validate','test-motion'):return mutate(args.run_dir,name,dict(require_animation=getattr(args,'require_animation',False)))
     if name=='auto':

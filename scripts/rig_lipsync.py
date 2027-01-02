@@ -225,6 +225,22 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync', transcri
     return _clip_from_frames(rig, identifier, fps, times, frames, bindings, incompatible, limits)
 
 
+def generate_lipsync_from_cues(rig, audio, cues, *, fps=24, identifier='cue-lipsync'):
+    """Build a validated clip from explicit timed viseme cues and a PCM WAV.
+
+    Measures the actual WAV duration through the shared PCM reader and delegates
+    cue validation, expression conflict checks, key-budget enforcement and clip
+    construction to ``timed_cues_to_clip``.
+    """
+    from rig_contracts import DEFAULT_LIMITS
+    limits = rig.manifest.get('limits') or DEFAULT_LIMITS
+    require(type(fps) is int and 1 <= fps <= min(60, limits['fps']),
+            'RIG_LIPSYNC_FPS', 'FPS must be a supported positive integer.')
+    samples, rate = _read_pcm(audio, min(120, limits['duration']))
+    duration = len(samples) / rate
+    return timed_cues_to_clip(rig, cues, duration, fps=fps, identifier=identifier)
+
+
 def _cue_weight(start, end, time):
     return min(1., (time - start) / .04, (end - time) / .04)
 
