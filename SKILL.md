@@ -87,7 +87,7 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 
 - [End-vision entry points](references/end-vision-index.md): offline interfaces, dependencies and limits.
 - [Workflow](references/workflow.md); [style catalog](references/style-catalog.md); [sources and identity](references/sources-and-identity.md).
-- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset); [extraction and review](references/extraction-and-review.md).
+- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset); [asset library CLI](references/asset-library-cli.md); [extraction and review](references/extraction-and-review.md).
 - [Comic bubbles](references/vfx2d-bubbles.md); [2D particles](references/vfx2d-particles.md); [character decomposition](references/character-decomposition.md); [foreground proposals](references/decomposition-foreground.md); [2D compositor](references/vfx2d-compositor.md); [sprite squash and stretch](references/vfx2d-squash.md).
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie profiles and 9-slice packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
 - [2D vector clips](references/vector-clip2d-contracts.md) (validation only): `python scripts/vector_clip2d.py validate --file CLIP.json`.
@@ -110,7 +110,7 @@ Read [3D foundations](references/3d-foundations.md) before writing versioned 3D 
 - **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [static part transforms](references/model3d-part-transforms.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md).
 - **Materials** — Validate [PBR presets](references/pbr-material-presets.md) with `python scripts/pbr_library_contracts.py validate --file FILE`. See [procedural textures](references/lookdev-procedural-textures.md).
 - [Plant contracts](references/botany-contracts.md) — `python scripts/botany.py validate --file FILE`.
-- [Cinematic contracts](references/cinematics3d-contracts.md) — `python scripts/cinematics3d_contracts.py --validate FILE`.
+- **Cinematics:** [Contract](references/cinematics3d-contracts.md) — `python scripts/cinematics3d_contracts.py --validate FILE`; [finish](references/cinematics3d-lens-finish.md).
 - [Stereo rigs and 360 panoramas](references/camera3d-stereo-contracts.md) — `python scripts/camera3d_stereo.py validate --file FILE`.
 - [Room acoustics](references/acoustic-contracts.md) — `python scripts/acoustic.py validate --file FILE`.
 - [Cloth patterns](references/cloth-pattern-contracts.md) — `python scripts/cloth_pattern.py validate --file FILE`.

@@ -12,6 +12,49 @@ from rig_errors import require, safe_path, slug, normalize_root
 from rig_geometry import analyze_geometry
 from rig_models import Geometry, Mesh, TextureImage, validate_geometry
 
+OBJ_FACE_MAX_CORNERS = 256
+OBJ_TEXT_WORKSPACE_BYTES_PER_SOURCE_BYTE = 32
+OBJ_TRIANGLE_WORKSPACE_BYTES = 2048
+
+
+def _resolve_obj_face(values, vertex_count, uv_count, normal_count):
+    """Resolve OBJ corner tuples against the attribute counts at this face."""
+    require(3 <= len(values) <= OBJ_FACE_MAX_CORNERS, 'RIG_OBJ_FACE',
+            f'OBJ faces need 3–{OBJ_FACE_MAX_CORNERS} vertices.')
+    counts = (vertex_count, uv_count, normal_count)
+    face = []
+    for value in values:
+        parts = value.split('/')
+        require(len(parts) <= 3, 'RIG_OBJ_FACE', 'Invalid OBJ face tuple.')
+        indices = []
+        for part, length in zip(parts + [''] * (3 - len(parts)), counts):
+            if not part:
+                indices.append(None)
+                continue
+            index = int(part)
+            require(index != 0, 'RIG_OBJ_INDEX', 'OBJ indices start at one.')
+            index = index - 1 if index > 0 else length + index
+            require(0 <= index < length, 'RIG_OBJ_INDEX',
+                    'OBJ face references an invalid vertex/UV/normal.')
+            indices.append(index)
+        require(indices[0] is not None, 'RIG_OBJ_INDEX',
+                'OBJ face requires vertex positions.')
+        face.append(tuple(indices))
+    return face
+
+
+def _expand_obj_face(face, vertices, geometry_only):
+    """Triangulate one resolved face while retaining each corner's attributes."""
+    points = np.asarray([vertices[corner[0]] for corner in face], float)
+    if geometry_only and len(face) > 3:
+        # Apply ear clipping tolerances relative to the face's extent.
+        # Halve each bound before adding to keep the midpoint finite.
+        points -= points.min(axis=0) / 2 + points.max(axis=0) / 2
+        radius = np.abs(points).max()
+        require(radius > 0, 'RIG_OBJ_POLYGON', 'Degenerate polygon cannot be triangulated.')
+        points /= radius
+    return [[face[index] for index in triangle] for triangle in triangulate_polygon(points)]
+
 
 def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometry_only=False):
     from rig_import import ImportedModel, _decode_texture
@@ -35,7 +78,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
             else:
                 require(size <= maximum, code, message)
             if geometry_only:
-                require(32 * size <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                require(OBJ_TEXT_WORKSPACE_BYTES_PER_SOURCE_BYTE * size <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
                         'OBJ text exceeds its parsing workspace.')
             with source.open('rb') as stream:
                 data = stream.read(size + 1)
@@ -50,7 +93,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
         return data
     entry_bytes = read_source(path, source_limit)
     # Reserve decoded lines, tokenizer records and face expansion before allocating them.
-    text_workspace = 32 * len(entry_bytes)
+    text_workspace = OBJ_TEXT_WORKSPACE_BYTES_PER_SOURCE_BYTE * len(entry_bytes)
     if geometry_only:
         require(text_workspace <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
                 'OBJ text exceeds its parsing workspace.')
@@ -145,37 +188,19 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
                 current_group = label
                 group_members[label] = values
         elif key == 'f':
-            require(3 <= len(values) <= 256, 'RIG_OBJ_FACE', 'OBJ faces need 3–256 vertices.')
+            require(3 <= len(values) <= OBJ_FACE_MAX_CORNERS, 'RIG_OBJ_FACE',
+                    f'OBJ faces need 3–{OBJ_FACE_MAX_CORNERS} vertices.')
             triangle_count += len(values) - 2
             require(triangle_count <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'OBJ triangle budget exceeded.')
             if geometry_only:
-                require(text_workspace + 2048 * triangle_count <= limits['memory_bytes'],
+                require(text_workspace + OBJ_TRIANGLE_WORKSPACE_BYTES * triangle_count <= limits['memory_bytes'],
                         'RIG_LIMIT_MEMORY', 'OBJ triangle expansion exceeds its parsing workspace.')
-            face = []
-            for value in values:
-                parts = value.split('/');require(len(parts) <= 3, 'RIG_OBJ_FACE', 'Invalid OBJ face tuple.')
-                indices = []
-                for part, length in zip(parts+['']*(3-len(parts)), [len(vertices), len(uv), len(normals)]):
-                    if not part:indices.append(None);continue
-                    index = int(part)
-                    require(index != 0, 'RIG_OBJ_INDEX', 'OBJ indices start at one.')
-                    index = index-1 if index > 0 else length+index
-                    require(0 <= index < length, 'RIG_OBJ_INDEX', 'OBJ face references an invalid vertex/UV/normal.');indices.append(index)
-                require(indices[0] is not None, 'RIG_OBJ_INDEX', 'OBJ face requires vertex positions.');face.append(tuple(indices))
+            face = _resolve_obj_face(values, len(vertices), len(uv), len(normals))
             bucket = groups.setdefault((current_group, current_material, current_object), [])
-            points = np.asarray([vertices[v[0]] for v in face], float)
-            if geometry_only and len(face) > 3:
-                # Apply ear clipping tolerances relative to the face's extent.
-                # Halve each bound before adding to keep the midpoint finite.
-                points -= points.min(axis=0) / 2 + points.max(axis=0) / 2
-                radius = np.abs(points).max()
-                require(radius > 0, 'RIG_OBJ_POLYGON', 'Degenerate polygon cannot be triangulated.')
-                points /= radius
-            triangles = triangulate_polygon(points)
+            triangles = _expand_obj_face(face, vertices, geometry_only)
             if geometry_only:
                 check_deadline()
-            for triangle in triangles:
-                bucket.append([face[i] for i in triangle])
+            bucket.extend(triangles)
             if geometry_only:
                 require(len(groups) <= 10000, 'RIG_LIMIT_NODES', 'OBJ groups exceed the native node limit.')
     meshes = []

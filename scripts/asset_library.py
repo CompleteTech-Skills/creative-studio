@@ -535,7 +535,7 @@ class AssetLibrary:
                 db.execute('INSERT INTO durability VALUES(1)')
 
     @contextmanager
-    def _connect(self, initial: bool = False) -> Iterator[sqlite3.Connection]:
+    def _connect(self, initial: bool = False, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
         info = _lstat(self.root, 'ROOT', 'Library directory is missing or unreadable')
         if ((info.st_dev, info.st_ino) != self._root_identity or not stat.S_ISDIR(info.st_mode) or
             stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400):
@@ -548,18 +548,19 @@ class AssetLibrary:
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('DATABASE', 'Library database must remain private to its owner.')
         # mode=rw prevents accidental recreation of a removed library database.
-        uri = sqlite_file_uri(self.database) + '?mode=rw'
+        uri = sqlite_file_uri(self.database) + ('?mode=ro' if read_only else '?mode=rw')
         try:
-            db = sqlite3.connect(uri, uri=True, timeout=5)
+            db = sqlite3.connect(uri, uri=True, timeout=0 if read_only else 5)
         except sqlite3.Error as exc:
             raise RigError('LIBRARY_DATABASE', 'Library database could not be opened: ' + _sqlite_reason(exc)) from None
         completed = False
         try:
             db.execute('PRAGMA trusted_schema=OFF')
             db.execute('PRAGMA foreign_keys=ON')
-            db.execute('PRAGMA busy_timeout=5000')
-            db.execute('PRAGMA journal_mode=DELETE')
-            db.execute('PRAGMA synchronous=FULL')
+            db.execute('PRAGMA busy_timeout=0' if read_only else 'PRAGMA busy_timeout=5000')
+            if not read_only:
+                db.execute('PRAGMA journal_mode=DELETE')
+                db.execute('PRAGMA synchronous=FULL')
             with db: yield db
             completed = True
         except sqlite3.Error:
