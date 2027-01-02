@@ -28,5 +28,5 @@ existing owners.
 Focused tests:
 
 ```bash
-python -m unittest discover -s tests -p 'test_lookdev_shot_evaluation.py' -v
+python -m unittest discover -s tests -p 'test_rig_lookdev_shot_evaluation.py' -v
 ```

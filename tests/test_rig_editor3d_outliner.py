@@ -1,12 +1,15 @@
 """Read-only Editor3D outliner contracts over a verified Scene3D snapshot."""
 from copy import deepcopy
+from pathlib import Path
+import sys
 import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
 
 from editor3d_contracts import contract_hash
 from editor3d_outliner import build_outliner, format_tree
 from rig_errors import RigError
-
-ROOT = __import__('pathlib').Path(__file__).resolve().parents[1]
 
 
 def example(name):
