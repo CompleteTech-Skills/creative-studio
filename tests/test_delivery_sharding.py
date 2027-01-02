@@ -145,6 +145,25 @@ class ShardedRegressionTests(unittest.TestCase):
                 self.assertEqual(report['unexpected_skips'], unexpected)
                 self.assertEqual(report['ok'], not unexpected)
 
+    def test_only_windows_allows_the_two_posix_storyboard_skips(self):
+        cases = list(gate._cases(gate.load_module('test_storyboard_sheet.py')))
+        names = {'test_fifo_inputs_do_not_block', 'test_replacement_with_symlink_is_rejected'}
+        skips = [{'test': case.id(), 'reason': 'requires POSIX'} for case in cases
+                 if case.id().split('.')[-1] in names]
+        self.assertEqual(len(skips), 2)
+        other = {'test': 'test_storyboard_sheet.StoryboardTest.test_invalid_records',
+                 'reason': 'unexpected'}
+        for system, skipped, unexpected in (('nt', skips, []), ('nt', skips + [other], [other]),
+                                            ('posix', skips, skips)):
+            summary = gate._merge_results([], {}, {}, {})
+            summary['skipped'] = skipped
+            with self.subTest(system=system, skipped=skipped), \
+                    patch.object(gate, 'os', SimpleNamespace(name=system, environ={})), \
+                    patch.object(gate, '_merge_results', return_value=summary):
+                report, _ = self.run_gate({}, workers=1)
+                self.assertEqual(report['unexpected_skips'], unexpected)
+                self.assertEqual(report['ok'], not unexpected)
+
     def test_only_windows_without_mkfifo_allows_fifo_skips(self):
         atlas_cases = list(gate._cases(gate.load_module('test_studio_qa_cli_integration.py')))
         style_cases = list(gate._cases(gate.load_module('test_style_catalog.py')))
