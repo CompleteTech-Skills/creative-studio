@@ -1,4 +1,5 @@
 from copy import deepcopy
+from fractions import Fraction
 import math
 import tempfile
 import unittest
@@ -711,6 +712,51 @@ class RigAnimationTests(unittest.TestCase):
         del clip['contacts'][0]['orientation']
         positional=retarget_animation(source,target,clip)['clip']
         self.assertNotIn('orientation',positional['contacts'][0])
+
+    def test_fractional_contact_handoff_and_final_frame(self):
+        clip = deepcopy(self.rig.clips['neutral'])
+        handoff = Fraction(3, 10)
+        clip['duration'] = Fraction(11, 10)
+        first = dict(schema_version=1, id='first', chain='arm', start=0, end=handoff,
+                     target=[0., 2., 0.], kind='hand')
+        held = dict(first, id='held', start=handoff, end=clip['duration'], target=[1., 1., 0.])
+        clip['contacts'] = [first, held]
+
+        for time, expected in ((math.nextafter(float(handoff), 0.), first),
+                               (float(handoff), held), (2., held)):
+            with self.subTest(time=time):
+                result = evaluate_animation(self.rig, clip, time)
+                self.assertEqual([row['id'] for row in result['contacts']], [expected['id']])
+                hand = evaluate_fk(self.rig.skeleton, result['pose'])['b2'][:3, 3]
+                np.testing.assert_allclose(hand, expected['target'], atol=1e-6)
+
+    def test_contact_intervals_must_be_valid_at_playback_precision(self):
+        clip = deepcopy(self.rig.clips['neutral'])
+        first = dict(schema_version=1, id='first', chain='arm', start=0, end=1,
+                     target=[0., 2., 0.], kind='hand')
+        second = dict(first, id='second', target=[1., 1., 0.])
+        handoff = Fraction(10**18 - 1, 10**18)
+        for end, start, code in ((handoff, handoff, 'RIG_CONTACT_INTERVAL'),
+                                 (np.float32(.3), .3, 'RIG_CONTACT_CONFLICT')):
+            first['end'], second['start'] = end, start
+            for contacts in ([first, second], [second, first]):
+                with self.subTest(end=end, first_id=contacts[0]['id']):
+                    clip['contacts'] = contacts
+                    with self.assertRaises(RigError) as caught:
+                        evaluate_animation(self.rig, clip, 1)
+                    self.assertEqual(caught.exception.report['code'], code)
+
+        clip['duration'] = np.float32(1.)
+        clip['contacts'] = [dict(first, end=1.000000001)]
+        with self.assertRaises(RigError) as caught:
+            validate_animation(self.rig, clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_CONTACT_INTERVAL')
+
+    def test_contact_ending_just_short_of_duration_is_not_held(self):
+        clip = deepcopy(self.rig.clips['neutral'])
+        clip['contacts'] = [dict(schema_version=1, id='release', chain='arm', start=0,
+                                 end=Fraction(10**18 - 1, 10**18), target=[0., 2., 0.], kind='hand')]
+        self.assertEqual(evaluate_animation(self.rig, clip, 1)['contacts'], [])
 
     def test_contact_reports_unsatisfied_orientation_after_limits(self):
         rig=self.rig

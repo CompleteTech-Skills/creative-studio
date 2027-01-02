@@ -1,4 +1,5 @@
 """Keep independent eyelid and validator-backed import tests in CI gates."""
+import ast
 from pathlib import Path
 import unittest
 
@@ -6,6 +7,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RigCICoverageTests(unittest.TestCase):
+    def test_merged_gate_keeps_animation_and_interoperability_suites(self):
+        tree = ast.parse((ROOT / 'scripts/test_rig_gate.py').read_text())
+        groups = next(ast.literal_eval(node.value) for node in tree.body
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == 'GROUPS'
+                              for target in node.targets))
+        for group, filename in (
+            ('animation-ik', 'test_rig_loop_trim.py'),
+            ('interoperability', 'test_rig_quantized_cubic_interpolation.py'),
+            ('interoperability', 'test_rig_material_extension_import_roundtrip.py'),
+            ('schema-math', 'test_rig_camera3d_lens_forward_oracle.py'),
+            ('schema-math', 'test_rig_camera3d_shifted_orthographic_rays.py'),
+            ('schema-math', 'test_rig_cinematics3d_masked_grade_composite.py'),
+            ('schema-math', 'test_rig_terrain_drainage_confluence_regression.py'),
+            ('schema-math', 'test_rig_robotics_sim_bridge_acceptance.py'),
+            ('schema-math', 'test_rig_editor3d_commands.py'),
+            ('schema-math', 'test_rig_vfx_volumetrics_acceptance.py'),
+            ('interoperability', 'test_rig_continuity_rig_comparison.py'),
+            ('interoperability', 'test_rig_continuity_landmark_distance_geometry.py'),
+            ('studio-pack', 'test_rig_studio_pack_measurements.py'),
+        ):
+            with self.subTest(group=group, filename=filename):
+                self.assertEqual(groups[group].count(filename), 1)
+
     def test_studio_pack_gate_runs_in_its_own_rig_job(self):
         workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
         studio_pack = workflow.split('  studio-pack:', 1)[1].split('  artifact-integrity:', 1)[0]

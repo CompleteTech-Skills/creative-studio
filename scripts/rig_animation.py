@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 from fractions import Fraction
 import math
+from numbers import Integral, Rational
 from pathlib import Path
 import numpy as np
 from rig_contracts import DEFAULT_LIMITS, validate_contract
@@ -25,9 +27,9 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
     for track in clip['tracks']:
         key = (track['target'], track['path'])
         require(key not in seen, 'RIG_ANIMATION_DUPLICATE', 'A clip cannot repeat a target/path channel.');seen.add(key)
-        times = np.array(track['times']);values = np.array(track['values'], dtype=float)
+        times = np.array(track['times'], dtype=float);values = np.array(track['values'], dtype=float)
         require(times.ndim == 1 and len(times) == len(values) and np.all(np.diff(times) > 0)
-                and times[0] >= 0 and times[-1] <= clip['duration']+1e-7,
+                and times[0] >= 0 and times[-1] <= float(clip['duration'])+1e-7,
                 'RIG_ANIMATION_TIME', 'Clip keys must have ordered times within its duration.')
         keys += len(times)
         if track['path'] == 'weights':
@@ -59,11 +61,20 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
     for contact in clip['contacts']:
         require(contact['chain'] in chains, 'RIG_CONTACT_CHAIN', 'Contact references a missing IK chain.')
         validate_chain(skeleton, chains[contact['chain']])
-        require(0 <= contact['start'] < contact['end'] <= clip['duration'], 'RIG_CONTACT_INTERVAL', 'Contact interval is invalid.')
-        for start, end in intervals.setdefault(contact['chain'], []):
-            require(max(start, contact['start']) >= min(end, contact['end']), 'RIG_CONTACT_CONFLICT', 'One limb cannot have overlapping contact targets.')
-        intervals[contact['chain']].append((contact['start'], contact['end']))
-    require(all(e['time'] <= clip['duration'] for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
+        # Rounding can collapse a short interval. Mixed NumPy comparisons can
+        # also hide an overlap that becomes visible at playback precision.
+        start, end = contact['start'], contact['end']
+        require(0 <= start < end <= clip['duration']
+                and 0 <= float(start) < float(end) <= float(clip['duration']),
+                'RIG_CONTACT_INTERVAL', 'Contact interval is invalid.')
+        previous = intervals.setdefault(contact['chain'], [])
+        for other_start, other_end in previous:
+            require((end <= other_start or other_end <= start)
+                    and (float(end) <= float(other_start) or float(other_end) <= float(start)),
+                    'RIG_CONTACT_CONFLICT', 'One limb cannot have overlapping contact targets.')
+        previous.append((start, end))
+    require(all(e['time'] <= clip['duration'] and float(e['time']) <= float(clip['duration'])
+                for e in clip['events']), 'RIG_EVENT_TIME', 'Animation event exceeds its clip duration.')
     return dict(tracks=len(seen), keyframes=keys, contacts=len(clip['contacts']))
 
 
@@ -195,13 +206,10 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     path, interpolation = track['path'], track['interpolation']
     aligned_rotation = (path == 'rotation' and interpolation == 'CUBICSPLINE'
                         and track.get('rotation_signs') != 'authored')
-    # Use the same precision for playback as for the segment safety check.
-    cubic_dtype = float if aligned_rotation else None
-    times = np.asarray(track['times'], dtype=float) if aligned_rotation else track['times']
-    values = np.asarray(track['values'], dtype=float)
-    require(math.isfinite(time), 'RIG_NONFINITE', 'Animation time must be finite.')
-    # NumPy scalar times can otherwise round both Hermite fractions to float32.
+    # Match JSON precision before comparing endpoints or choosing a key interval.
     time = float(time)
+    times = np.asarray(track['times'], dtype=float);values = np.asarray(track['values'], dtype=float)
+    require(math.isfinite(time), 'RIG_NONFINITE', 'Animation time must be finite.')
     if time <= times[0]:return values[0].copy()
     if time >= times[-1]:return values[-1].copy()
     right = int(np.searchsorted(times, time, side='right'));left = right-1
@@ -213,8 +221,8 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     # Renormalizing a held rotation can change which side of a half-turn
     # a joint limit sees. Preserve the same components as at the keys.
     if interpolation == 'CUBICSPLINE':
-        out_tangent = np.asarray(track['out_tangents'][left], dtype=cubic_dtype)
-        in_tangent = np.asarray(track['in_tangents'][right], dtype=cubic_dtype)
+        out_tangent = np.asarray(track['out_tangents'][left], dtype=float)
+        in_tangent = np.asarray(track['in_tangents'][right], dtype=float)
         if path == 'rotation':
             if aligned_rotation and _cubic_rotation_flip(track, left):
                 b = -b;in_tangent = -in_tangent
@@ -238,7 +246,38 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
 
 
 def contact_is_active(contact: dict, time: float, duration: float) -> bool:
-    return contact['start'] <= time < contact['end'] or (time == duration and contact['end'] == duration)
+    start, end = float(contact['start']), float(contact['end'])
+    time = float(time)
+    return start <= time < end or (time == end == float(duration) and contact['end'] == duration)
+
+
+def loop_seconds(value) -> Fraction:
+    """Keep exact times and recover common fractions after a JSON round trip."""
+    if isinstance(value, Integral):
+        return Fraction(int(value))
+    if isinstance(value, (Rational, Decimal)):
+        return Fraction(value)
+    seconds = float(value)
+    exact = Fraction(seconds)
+    # Recover e.g. 1/3 only if it maps to this very float. A tolerance here
+    # would wrap a sample one representable instant before the boundary.
+    simple = exact.limit_denominator()
+    return simple if float(simple) == seconds else exact
+
+
+def _loop_divmod(time, duration):
+    period = loop_seconds(duration)
+    if isinstance(time, (float, np.floating)):
+        sample = Fraction(float(time))
+        # When JSON changes an exact period, keep the sample's exact value too.
+        if isinstance(duration, (Rational, Decimal)) and period != loop_seconds(float(duration)):
+            return divmod(sample, period)
+        # A boundary can round either way. Compare the rounded multiple
+        # before simplifying the sample, without snapping adjacent floats.
+        cycles = round(sample / period)
+        if float(cycles * period) == float(time):
+            return cycles, Fraction(0)
+    return divmod(loop_seconds(time), period)
 
 
 def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=False,
@@ -246,9 +285,12 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     clip = rig.clips[clip] if isinstance(clip, str) else clip
     if not _validated:validate_animation(rig, clip)
     require(math.isfinite(time) and time >= 0, 'RIG_ANIMATION_TIME', 'Evaluation time must be finite and nonnegative.')
-    time = float(time)  # Wrap loops at the same precision as track sampling.
-    duration = clip['duration'];cycles = int(time//duration) if loop and clip['loop'] else 0
-    local_time = time % duration if loop and clip['loop'] else min(duration, time)
+    duration = clip['duration']
+    if loop and clip['loop']:
+        cycles, remainder = _loop_divmod(time, duration)
+        local_time = float(remainder)
+    else:
+        cycles, local_time = 0, min(float(duration), float(time))
     pose = neutral_pose(rig.skeleton, clip['id']+'-pose')
     meshes = rig.geometry.by_id();root_id = rig.skeleton['root']
     root_rest = next(b['rest']['translation'] for b in rig.skeleton['bones'] if b['id'] == root_id)
@@ -282,7 +324,7 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
                                 reachable=result.reachable, converged=result.converged))
     root_delta = np.array(pose['bones'].get(root_id, {}).get('translation', root_rest))-root_rest
     return dict(pose=pose, time=local_time, cycle=cycles, root_motion=root_delta.tolist(), contacts=reports,
-                constraints_applied=changes, events=[deepcopy(e) for e in clip['events'] if abs(e['time']-local_time) < 1e-7])
+                constraints_applied=changes, events=[deepcopy(e) for e in clip['events'] if abs(float(e['time'])-local_time) < 1e-7])
 
 
 def blend_poses(rig: RigAsset, base: dict, overlay: dict, weight: float, *, mask=None,
