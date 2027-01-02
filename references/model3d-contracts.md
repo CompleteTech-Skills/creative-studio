@@ -110,9 +110,12 @@ bounded ordered operation request and its pre/post topology metrics. They bound
 operation count, vertex/triangle budgets and voxel-grid work; grid dimensions and
 their product are checked before any geometry work. Referenced mesh paths must be
 portable and relative. Structural validation checks the reference shape, while
-full validation also checks the referenced file's byte count and SHA-256. These
-contracts do not execute repairs, infer report-to-spec semantics or register the
-schemas in the central Model3D registry.
+full validation also checks the referenced file's byte count and SHA-256 and,
+when a report names a non-null `spec`, parses the exact bounded verified spec
+bytes and checks operation order, completion claims and reported `post`
+vertex/triangle limits. See [mesh repair report validation](mesh-repair-validation.md).
+These checks do not execute repairs, independently measure mesh geometry or
+register the schemas in the central Model3D registry.
 
 ### Coordinates, timing and annotations
 

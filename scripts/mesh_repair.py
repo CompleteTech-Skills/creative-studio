@@ -17,10 +17,10 @@ def schemas():
 def capabilities():
     return dict(schema_version=1,
                 implemented=['mesh-repair-spec-validation', 'mesh-repair-report-validation',
-                             'portable-reference-structure-and-byte-checks'],
+                             'portable-reference-structure-and-byte-checks',
+                             'report-to-spec-semantics'],
                 schemas=sorted(schemas()),
-                unavailable=['mesh-repair-execution', 'report-to-spec-semantics',
-                             'central-schema-registration'],
+                unavailable=['mesh-repair-execution', 'central-schema-registration'],
                 network_calls=False)
 
 
