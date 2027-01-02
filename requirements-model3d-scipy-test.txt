@@ -1,0 +1,3 @@
+# Optional explicit SciPy convex-hull collider test environment.
+-r requirements-rig-test.txt
+scipy==1.18.1

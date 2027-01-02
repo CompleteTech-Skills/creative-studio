@@ -75,6 +75,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Validate versioned Animation3D documents and sample bone and morph channels at exact rational times. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
 | Validate NLA timeline and F-curve documents, including ordered keys and strip overlap rules. | Contract only | `nla_animation.py capabilities`, `validate --file FILE`, `nla_contracts.schemas()` | [NLA contracts](../references/3d-animation-contracts.md#nla-timeline-and-curves) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
+| Sample deterministic rest-relative breathing and body sway for explicitly selected torso bones, then bake editable native rig tracks. | Works | `animation3d_idle_motion` | [Idle motion](../references/animation3d-idle-motion.md) |
 
 ## 3D models, scenes, materials, cameras
 
@@ -82,6 +83,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | --- | --- | --- | --- |
 | Inspect providers and formats, check requests, lifecycle records, hashes and decoded geometry. Structural checks skip payloads and no provider runs. Corrupt required files fail full verification. | Works | `model3d_discovery_cli.py`, `model3d.py capabilities`, `model3d.py validate --file examples/model3d-contracts/robotic.json --root .` | [Discovery](../references/model3d/discovery.md), [validation](../references/model3d-contracts.md), [example](../examples/model3d-contracts/README.md) |
 | Create editable primitives, preserve local source bytes, convert units, axes and pivots, measure topology and verify GLB, glTF and OBJ exports in 18 fixture round trips. | Works | `model3d.py mesh capabilities`, `demonstrate_model3d_mesh.py --destination NEW_DIR` | [Meshes](../references/model3d/mesh-foundation.md), [primitives](../references/model3d-primitives.md) |
+| Validate bounded mesh-repair specs and diagnostic reports with portable file references and required hashes; `--structural-only` skips byte verification. Repair operations are described but not executed. | Contract only | `mesh_repair.py capabilities`, `mesh_repair.py validate --file FILE` | [Model3D contracts](../references/model3d-contracts.md) |
 | Read and write PLY meshes and point clouds in Python. | Works | `model3d_ply` | [PLY](../references/model3d/ply.md) |
 | Verify project dependencies, convert Blender and glTF transforms, edit hierarchies transactionally, import GLB/glTF and snapshot immutable nested prefabs. | Works | `scene3d_contracts.py`, `scene3d_edit.py` | [Documents](../references/scene3d-contracts.md), [service](../references/scene3d-service.md), [capture](../references/scene3d-capture.md) |
 | Compare two studio projects and report changed targets and downstream staleness; plan target order and available input and dependency hashes. Build execution is not available until a runner exists. | Works | `studio diff --old OLD --new NEW [--json]`; `studio build --file PROJECT --dry-run [--target NAME] [--jobs 1–64]` | No guide yet |
