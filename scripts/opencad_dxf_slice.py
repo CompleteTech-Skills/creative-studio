@@ -3,8 +3,10 @@
 Only shared vertex indices connect triangles; separate meshes and coincident but
 unshared vertices are never welded. A plane exactly on a face is ambiguous and
 is rejected. Point and edge tangencies contribute no contour. Intersections
-with open or branching contours are rejected. Arbitrary planes and SVG are not
-implemented. Native X and Z map to DXF X and Y, respectively.
+with open or branching contours are rejected. Native X and Z map to DXF X and
+Y, respectively, for the existing Y-height API. ``slice_plane`` adds an
+arbitrary plane interface with a caller-visible coordinate frame, and
+``svg_text`` writes those same closed rings in millimeter-sized SVG.
 """
 from __future__ import annotations
 
@@ -141,3 +143,95 @@ def dxf_text(rings):
             pairs.extend([(10, format(x, '.17g')), (20, format(y, '.17g'))])
     pairs.extend([(0, 'ENDSEC'), (0, 'EOF')])
     return ''.join(f'{code}\n{value}\n' for code, value in pairs)
+
+
+class PlaneFrame:
+    """Deterministic orthonormal mapping between world points and slice coordinates."""
+
+    def __init__(self, origin, normal):
+        self.origin = np.asarray(origin, dtype=float)
+        raw_normal = np.asarray(normal, dtype=float)
+        if (self.origin.shape != (3,) or raw_normal.shape != (3,)
+                or not np.isfinite(self.origin).all() or not np.isfinite(raw_normal).all()):
+            raise ValueError('plane origin and normal must be finite 3D vectors')
+        length = float(np.linalg.norm(raw_normal))
+        if not math.isfinite(length) or length == 0:
+            raise ValueError('plane normal must be nonzero')
+        self.normal = raw_normal / length
+        # Project +X into the plane, with +Z as the stable fallback when the
+        # normal is parallel to X. This keeps the legacy Y plane as X/Z.
+        reference = np.array((1., 0., 0.))
+        if abs(float(np.dot(reference, self.normal))) > 1 - 1e-12:
+            reference = np.array((0., 0., 1.))
+        u = reference - np.dot(reference, self.normal) * self.normal
+        self.u_axis = u / np.linalg.norm(u)
+        self.v_axis = np.cross(self.normal, self.u_axis)
+
+    def project(self, point):
+        """Map a world point to ``(u, v, signed distance)`` in meters."""
+        point = np.asarray(point, dtype=float)
+        if point.shape != (3,) or not np.isfinite(point).all():
+            raise ValueError('point must be a finite 3D vector')
+        delta = point - self.origin
+        return (float(np.dot(delta, self.u_axis)), float(np.dot(delta, self.v_axis)),
+                float(np.dot(delta, self.normal)))
+
+    def unproject(self, u, v):
+        """Map in-plane coordinates in meters back to a world point."""
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) for value in (u, v)):
+            raise ValueError('plane coordinates must be finite numbers')
+        return self.origin + float(u) * self.u_axis + float(v) * self.v_axis
+
+
+def slice_plane(geometry, origin, normal):
+    """Slice native Geometry by a plane and return ``(rings, frame)``.
+
+    Rings use deterministic local ``(u, v)`` coordinates in meters. The
+    original indexed stitching, on-plane ambiguity checks, and tangency behavior
+    are shared with :func:`slice_geometry`.
+    """
+    frame = PlaneFrame(origin, normal)
+    transformed = []
+    for mesh in geometry.meshes:
+        positions = np.asarray(mesh.positions)
+        if positions.ndim != 2 or positions.shape[1] != 3 or positions.dtype.kind not in 'iufb':
+            raise ValueError(f'invalid mesh geometry: {mesh.id}')
+        local = np.empty(positions.shape, dtype=float)
+        for index, point in enumerate(positions):
+            u, v, distance = frame.project(point)
+            local[index] = (u, distance, v)
+        transformed.append(type(mesh)(mesh.id, local, mesh.triangles))
+    # Geometry's constructor can carry extra defaults; the slicer only consumes
+    # meshes, so a tiny structural wrapper avoids altering native asset metadata.
+    class _GeometryView:
+        pass
+    view = _GeometryView()
+    view.meshes = transformed
+    return slice_geometry(view, 0.), frame
+
+
+def svg_text(rings):
+    """Return SVG for the same closed meter-coordinate rings used by DXF."""
+    if not rings:
+        return ('<svg xmlns="http://www.w3.org/2000/svg" width="0mm" height="0mm" '
+                'viewBox="0 0 0 0" fill-rule="evenodd"></svg>')
+    for ring in rings:
+        if len(ring) < 3 or any(len(p) != 2 or not all(math.isfinite(v) for v in p) for p in ring):
+            raise ValueError('SVG rings must contain at least three finite XY points')
+    xs = [point[0] for ring in rings for point in ring]
+    ys = [point[1] for ring in rings for point in ring]
+    left, right = min(xs), max(xs)
+    bottom, top = min(ys), max(ys)
+    width, height = right - left, top - bottom
+    if width <= 0 or height <= 0:
+        raise ValueError('SVG rings must have positive width and height')
+    paths = []
+    for ring in rings:
+        path = 'M ' + ' '.join(f'{x:.17g} {y:.17g}' if i == 0 else f'L {x:.17g} {y:.17g}'
+                               for i, (x, y) in enumerate(ring)) + ' Z'
+        paths.append(path)
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width * 1000:.17g}mm" '
+            f'height="{height * 1000:.17g}mm" viewBox="{left:.17g} {bottom:.17g} '
+            f'{width:.17g} {height:.17g}"><path d="{" ".join(paths)}" fill="black" '
+            'fill-rule="evenodd"/></svg>')

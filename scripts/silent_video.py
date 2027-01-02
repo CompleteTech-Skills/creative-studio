@@ -159,14 +159,7 @@ def _read_frame(root, relative, *, index=None):
     return data
 
 
-def _image_unchecked(data, expected=None):
-    # Pillow exposes 16-bit RGB/RGBA PNGs as 8-bit RGB/RGBA. Inspect the
-    # encoded IHDR before decoding so this boundary cannot silently discard
-    # precision (or round nonopaque 16-bit alpha up to opaque).
-    if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
-            data[8:16] != b'\x00\x00\x00\rIHDR' or
-            data[24] != 8 or data[25] not in (2, 6)):
-        raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
+def _reject_duplicate_ihdr(data):
     # Pillow lets a later IHDR replace the one checked above. Follow the chunk
     # lengths as Pillow does, and leave any other damage for it to report.
     offset, kind = 8, b''
@@ -175,6 +168,17 @@ def _image_unchecked(data, expected=None):
         if kind == b'IHDR' and offset != 8:
             raise ValueError('PNG frame has more than one IHDR header')
         offset += length + 12
+
+
+def _image_unchecked(data, expected=None):
+    # Pillow exposes 16-bit RGB/RGBA PNGs as 8-bit RGB/RGBA. Inspect the
+    # encoded IHDR before decoding so this boundary cannot silently discard
+    # precision (or round nonopaque 16-bit alpha up to opaque).
+    if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
+            data[8:16] != b'\x00\x00\x00\rIHDR' or
+            data[24] != 8 or data[25] not in (2, 6)):
+        raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
+    _reject_duplicate_ihdr(data)
     with Image.open(io.BytesIO(data)) as im:
         if im.format != 'PNG' or im.mode not in ('RGB', 'RGBA'):
             raise ValueError('only 8-bit RGB/RGBA PNG masters are currently encodable')
@@ -239,6 +243,21 @@ def _colors_match(colors, transform):
     with ImageCms.applyTransform(colors, transform) as converted:
         with ImageChops.difference(colors, converted) as difference:
             return all(high <= 2 for _, high in difference.getextrema())
+
+
+def _check_png_pixels(image, transforms, index):
+    """Check ICC transforms against every RGB pixel, including transparent ones."""
+    if not transforms:
+        return
+    for top in range(0, image.height, 64):
+        with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+            if rows.mode == 'RGBA':
+                with rows.convert('RGB') as colors:
+                    matches = all(_colors_match(colors, transform) for transform in transforms)
+            else:
+                matches = all(_colors_match(rows, transform) for transform in transforms)
+            if not matches:
+                raise _color_error(index, b'iCCP')
 
 
 def _icc_chunk_transforms(compressed):
@@ -316,15 +335,11 @@ def _source_image(data, index, expected=None):
     # naming the chunk. A profile can still change colors between grid probes.
     transforms = _check_png_color(data, index)
     image = _image(data, expected)
-    if transforms:
-        try:
-            for top in range(0, image.height, 64):
-                with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
-                    if not all(_colors_match(rows, transform) for transform in transforms):
-                        raise _color_error(index, b'iCCP')
-        except ValueError:
-            image.close()
-            raise
+    try:
+        _check_png_pixels(image, transforms, index)
+    except ValueError:
+        image.close()
+        raise
     return image
 
 
