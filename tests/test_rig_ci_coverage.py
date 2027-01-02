@@ -18,8 +18,12 @@ class RigCICoverageTests(unittest.TestCase):
             ('interoperability', 'test_rig_quantized_cubic_interpolation.py'),
             ('interoperability', 'test_rig_material_extension_import_roundtrip.py'),
             ('schema-math', 'test_rig_camera3d_lens_forward_oracle.py'),
+            ('schema-math', 'test_rig_camera3d_shifted_orthographic_rays.py'),
+            ('schema-math', 'test_rig_cinematics3d_masked_grade_composite.py'),
+            ('schema-math', 'test_rig_terrain_drainage_confluence_regression.py'),
             ('schema-math', 'test_rig_editor3d_commands.py'),
             ('schema-math', 'test_rig_vfx_volumetrics_acceptance.py'),
+            ('interoperability', 'test_rig_continuity_rig_comparison.py'),
             ('interoperability', 'test_rig_continuity_landmark_distance_geometry.py'),
             ('studio-pack', 'test_rig_studio_pack_measurements.py'),
         ):

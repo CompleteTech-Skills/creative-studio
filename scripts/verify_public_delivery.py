@@ -92,6 +92,11 @@ WINDOWS_NO_SYMLINK_PRIVILEGE = (
 WINDOWS_NO_FIFO = (
     'test_style_catalog.CatalogIntegrityTests.'
     'test_loader_rejects_named_pipes_without_blocking')
+WINDOWS_NO_FIFO_TESTS = (
+    WINDOWS_NO_FIFO,
+    'test_studio_qa_cli_integration.AtlasCliIntegration.'
+    'test_idle_fifo_returns_invalid_without_blocking',
+)
 
 
 def default_workers():
@@ -301,7 +306,7 @@ def run_tests(destination, *, scope='2d', workers=None, directory=TESTS,
         allowed.update(WINDOWS_POSIX_ONLY_PARTICLE_TESTS)
         allowed.add(WINDOWS_NO_SYMLINK_PRIVILEGE)
         if not hasattr(os, 'mkfifo'):
-            allowed.add(WINDOWS_NO_FIFO)
+            allowed.update(WINDOWS_NO_FIFO_TESTS)
     unexpected = [item for item in skipped if item['test'] not in allowed]
     return {'ok': summary['ok'] and not unexpected, 'scope': scope,
             'run': summary['run'], 'failures': len(summary['failures']),
