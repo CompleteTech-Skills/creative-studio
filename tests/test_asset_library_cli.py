@@ -1,4 +1,5 @@
 """Subprocess coverage for read-only local asset library discovery."""
+from contextlib import closing
 import json
 import shutil
 import time
@@ -8,10 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from asset_library import AssetLibrary, file_record
+from asset_library_cli import inspect_asset, list_assets
 from asset_library_contracts import seal
 from asset_library_versions import AssetVersions
+from rig_errors import RigError
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'scripts' / 'asset_library_cli.py'
@@ -71,7 +75,7 @@ class AssetLibraryCliTests(unittest.TestCase):
         self.assertIn('current_selection', rendered.lower())
 
     def test_inspect_distinguishes_metadata_read_from_payload_verification(self):
-        with sqlite3.connect(self.library.database) as db:
+        with closing(sqlite3.connect(self.library.database)) as db, db:
             digest = self.library.inspect(self.second, verify_payloads=False)['files'][0]['sha256']
             db.execute('UPDATE blobs SET payload=? WHERE sha256=?', (b'damaged payload', digest))
         metadata = self.run_cli('inspect', self.library.root, self.second['id'], self.second['version'], '--json')
@@ -102,7 +106,7 @@ class AssetLibraryCliTests(unittest.TestCase):
                 ('inspect', self.library.root, self.second['id'], self.second['version'], '--json')]
 
     def test_legacy_without_events_is_read_without_creating_a_table(self):
-        with sqlite3.connect(self.library.database) as db:
+        with closing(sqlite3.connect(self.library.database)) as db, db:
             db.execute('DROP TABLE asset_events')
             db.execute('DROP TABLE durability')
         shutil.rmtree(self.library.root / 'records')
@@ -115,7 +119,7 @@ class AssetLibraryCliTests(unittest.TestCase):
 
     def test_locked_library_never_waits_for_a_writer_or_changes_files(self):
         before = self._library_bytes()
-        with sqlite3.connect(self.library.database) as db:
+        with closing(sqlite3.connect(self.library.database)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             for args in self._commands():
                 with self.subTest(lock='reserved', command=args[0]):
@@ -136,7 +140,7 @@ class AssetLibraryCliTests(unittest.TestCase):
         self.assertEqual(self._library_bytes(), before)
 
     def test_unsealed_ready_is_rejected_without_repair(self):
-        with sqlite3.connect(self.library.database) as db:
+        with closing(sqlite3.connect(self.library.database)) as db, db:
             db.execute('DROP TABLE durability')
         before = self._library_bytes()
         for args in self._commands():
@@ -152,6 +156,53 @@ class AssetLibraryCliTests(unittest.TestCase):
         self.assertIn(self.second['id'], result.stdout)
         self.assertIn(self.second['version'], result.stdout)
         self.assertIn(self.second['sha256'], result.stdout)
+
+
+class AssetLibraryCliCleanupTests(unittest.TestCase):
+    def test_cli_tests_and_helpers_close_all_sqlite_connections_before_cleanup(self):
+        opened = []
+        open_connections = {}
+        leaked = []
+        real_connect = sqlite3.connect
+
+        class TrackedConnection(sqlite3.Connection):
+            def close(self):
+                open_connections.pop(id(self), None)
+                super().close()
+
+        def tracking_connect(*args, **kwargs):
+            kwargs.setdefault('factory', TrackedConnection)
+            connection = real_connect(*args, **kwargs)
+            opened.append(connection)
+            open_connections[id(connection)] = connection
+            return connection
+
+        original_cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def checking_cleanup(directory):
+            if open_connections:
+                leaked.append((directory.name, len(open_connections)))
+                for connection in list(open_connections.values()):
+                    connection.close()
+            return original_cleanup(directory)
+
+        with patch.object(sqlite3, 'connect', side_effect=tracking_connect), \
+             patch.object(tempfile.TemporaryDirectory, 'cleanup', checking_cleanup):
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(AssetLibraryCliTests)
+            result = unittest.TestResult()
+            suite.run(result)
+            temp = tempfile.TemporaryDirectory()
+            try:
+                root = Path(temp.name).resolve()
+                library = AssetLibrary(root / 'library', create=True)
+                list_assets(library.root)
+                with self.assertRaises(RigError):
+                    inspect_asset(library.root, 'missing-asset', '1.0.0')
+            finally:
+                temp.cleanup()
+        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+        self.assertTrue(opened)
+        self.assertEqual(leaked, [])
 
 
 if __name__ == '__main__':
