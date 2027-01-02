@@ -82,6 +82,7 @@ class WardrobeContractTests(unittest.TestCase):
         for filename in (
             Path(__file__).name,
             "test_rig_wardrobe_loadout.py",
+            "test_rig_terrain_drainage_confluence_regression.py",
             "test_rig_editor3d_commands.py",
             "test_rig_vfx_volume_fields.py",
             "test_rig_vfx_volumetrics_acceptance.py",
