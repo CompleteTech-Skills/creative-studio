@@ -15,7 +15,7 @@ import numpy as np
 from rig_animation import evaluate_track, validate_animation
 from rig_errors import RigError
 from rig_facial import VISEMES, create_morph_target
-from rig_lipsync import generate_lipsync
+from rig_lipsync import generate_lipsync, timed_cues_to_clip
 from rig_test_helpers import fixture
 
 
@@ -95,6 +95,40 @@ class LipSyncTests(unittest.TestCase):
             self.assertEqual(row[names['viseme_sil']], 1.)
             self.assertEqual(row[names['jawOpen']], 0.)
             self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
+
+    def test_pcm_endpoint_rounds_to_last_frame_in_float32(self):
+        rate = 191941
+        duration = self.wav(np.zeros(math.ceil(179 * rate / 60)), rate=rate)
+        self.assertGreater(duration, 179 / 60)
+        self.assertEqual(np.float32(duration), np.float32(179 / 60))
+        clip = generate_lipsync(self.rig, self.path, fps=60)
+        track, _ = self.tracks(clip)
+        self.assertEqual(track['times'][-1], duration)
+        self.assertTrue(np.all(np.diff(np.float32(track['times'])) > 0))
+
+    def assert_silence_at(self, track, names, times):
+        for time in times:
+            with self.subTest(time=time):
+                row = evaluate_track(track, time)
+                self.assertEqual(row[names['viseme_sil']], 1.)
+                self.assertEqual(row[names['jawOpen']], 0.)
+                self.assertTrue(all(row[names['viseme_' + v]] == 0 for v in VISEMES if v != 'sil'))
+
+    def test_explicit_silence_cue_keeps_silence_active(self):
+        clip = timed_cues_to_clip(self.rig, [{'start': .1, 'end': .5, 'viseme': 'sil'}], 1.)
+        validate_animation(self.rig, clip)
+        track, names = self.tracks(clip)
+        self.assert_silence_at(track, names, (.1, .125, .25, .48, .5))
+
+    def test_explicit_silence_between_frames_stops_neighboring_speech(self):
+        cues = [{'start': 0., 'end': .3, 'viseme': 'aa'},
+                {'start': .3, 'end': .32, 'viseme': 'sil'},
+                {'start': .32, 'end': 1., 'viseme': 'PP'}]
+        clip = timed_cues_to_clip(self.rig, cues, 1., fps=24)
+        track, names = self.tracks(clip)
+        self.assertGreater(evaluate_track(track, 7 / 24)[names['viseme_aa']], 0.)
+        self.assertGreater(evaluate_track(track, 8 / 24)[names['viseme_PP']], 0.)
+        self.assert_silence_at(track, names, (.3, .31, .32))
 
     def test_tone_bursts_stereo_decay_and_repeatability(self):
         rate = 8000
@@ -223,6 +257,13 @@ class LipSyncTests(unittest.TestCase):
         self.wav((np.sin(2 * math.pi * 300 * np.arange(4000) / 8000) * 25000).astype('<i2'))
         with self.assertRaises(RigError) as error:
             generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
+        track, names = self.tracks(generate_lipsync(self.rig, self.path, transcript='M'))
+        self.assertGreater(evaluate_track(track, .25)[names['viseme_PP']], 0.)
+        self.assertTrue(all(row[names['jawOpen']] == 0. for row in track['values']))
+        # At 25 fps the transition at .25 lies between keys and blends PP with jaw-open.
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path, transcript='M AA', fps=25)
         self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
         self.wav(np.zeros(1000))
         generate_lipsync(self.rig, self.path)

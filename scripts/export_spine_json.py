@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Export a verified decomposition as a Spine 4.1 setup pose.
+"""Export a verified decomposition as a Spine 4.1 setup pose and optional clip.
 
 Coordinates use the source canvas's bottom-left corner as the origin. Missing
 pivots fall back to the center of the visible crop and are listed as losses.
-Only observed component images are exported, without animation or effects.
+Only observed component images are exported; unsupported clip artwork and effects
+are listed in the loss report.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +21,8 @@ from asset_contracts import sha
 import atomic_publish
 from decomposition_package import _validated
 from decomposition_spec import safe_path
+from production_contracts import validate_structure
+from production_performance import evaluate_track
 
 
 def _pose(manifest, annotation):
@@ -94,7 +98,128 @@ def _pose(manifest, annotation):
             {'losses': losses, 'scope': 'Observed setup pose only; animation and layer effects are not exported.'})
 
 
-def export_spine_json(source, destination):
+def _clip_animation(clip, bindings, fps, components, root_name):
+    """Convert supported local production tracks to setup-relative Spine timelines."""
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0 or fps > 1000:
+        raise ValueError('fps must be a finite positive number')
+    if not isinstance(bindings, dict):
+        raise ValueError('clip bindings must explicitly map clip components to verified components')
+    known = {part['id'] for part in components}
+    if any(type(k) is not str or type(v) is not str or v not in known for k, v in bindings.items()):
+        raise ValueError('clip binding refers to an unknown decomposition component')
+    validate_structure(clip, 'clip')
+    tracks = clip['tracks']
+    authored = {cid for channel in ('body', 'face', 'gaze', 'mouth') for cid in tracks.get(channel, {})}
+    missing = authored - set(bindings)
+    if missing:
+        raise ValueError('clip components have no explicit binding: ' + ', '.join(sorted(missing)))
+    if len(set(bindings.values())) != len(bindings):
+        raise ValueError('clip bindings must be one-to-one')
+    if set(bindings) != authored:
+        raise ValueError('bindings must name exactly the clip components with authored tracks')
+    for prop, track in clip['root'].items():
+        if prop not in ('offset', 'facing'):
+            raise ValueError('unsupported root clip property: ' + prop)
+        if track['interpolation'] not in ('step', 'linear') or not track['keys'] or track['keys'][0]['frame'] != 0:
+            raise ValueError('root tracks must use supported interpolation and start at frame 0')
+        if prop == 'facing' and track['interpolation'] != 'step':
+            raise ValueError('root facing track must use step interpolation')
+        previous = -1
+        for key in track['keys']:
+            frame = key['frame']
+            if type(frame) is not int or frame < 0 or frame > clip['duration_frames'] or frame <= previous:
+                raise ValueError('root track frames must be strictly increasing and within the clip')
+            previous = frame
+            if prop == 'offset' and (not isinstance(key['value'], list) or len(key['value']) != 2 or
+                    any(type(v) not in (int, float) or not math.isfinite(v) for v in key['value'])):
+                raise ValueError('root offset keys must contain two finite numbers')
+    allowed = {'offset', 'rotation', 'visible', 'drawing'}
+    for channel in ('body', 'face', 'gaze', 'mouth'):
+        for cid, properties in tracks.get(channel, {}).items():
+            if not properties or set(properties) - allowed:
+                raise ValueError('unsupported or empty component track for ' + cid)
+            for prop, track in properties.items():
+                if (track['interpolation'] not in ('step', 'linear') or not track['keys'] or
+                        track['keys'][0]['frame'] != 0):
+                    raise ValueError('component tracks must use supported interpolation and start at frame 0')
+                if prop in ('visible', 'drawing') and track['interpolation'] != 'step':
+                    raise ValueError('visibility and drawing tracks must use step interpolation')
+                prior = -1
+                for key in track['keys']:
+                    frame, value = key['frame'], key['value']
+                    if type(frame) is not int or frame < 0 or frame > clip['duration_frames'] or frame <= prior:
+                        raise ValueError('track frames must be strictly increasing and within the clip')
+                    prior = frame
+                    if prop == 'offset' and (not isinstance(value, list) or len(value) != 2 or
+                            any(type(v) not in (int, float) or not math.isfinite(v) for v in value)):
+                        raise ValueError('offset keys must contain two finite numbers')
+                    if prop == 'rotation' and (type(value) not in (int, float) or not math.isfinite(value)):
+                        raise ValueError('rotation keys must be finite numbers')
+                    if prop == 'visible' and type(value) is not bool:
+                        raise ValueError('visibility keys must be boolean')
+                    if prop == 'drawing' and type(value) is not str:
+                        raise ValueError('drawing keys must be strings')
+    anim_bones, anim_slots, losses = {}, {}, []
+    def time(frame):
+        return frame / fps
+    def add_curve(key, track):
+        if track['interpolation'] == 'step': key['curve'] = 'stepped'
+    if 'offset' in clip['root']:
+        track = clip['root']['offset']; keys = []
+        for item in track['keys']:
+            keys.append({'time': time(item['frame']), 'x': item['value'][0], 'y': -item['value'][1]})
+            add_curve(keys[-1], track)
+        anim_bones[root_name] = {'translate': keys}
+    if 'facing' in clip['root']:
+        losses.append({'kind': 'unsupported-facing',
+            'detail': 'Facing changes require alternate reviewed artwork and are not represented by bone timelines.'})
+    for channel in ('body', 'face', 'gaze', 'mouth'):
+        for clip_id, properties in tracks.get(channel, {}).items():
+            target = bindings[clip_id]
+            for prop in ('offset', 'rotation'):
+                track = properties.get(prop)
+                if track is None: continue
+                name = 'translate' if prop == 'offset' else 'rotate'
+                keys = []
+                for item in track['keys']:
+                    key = {'time': time(item['frame'])}
+                    if prop == 'offset':
+                        key.update(x=item['value'][0], y=-item['value'][1])
+                    else:
+                        key['value'] = -item['value']
+                    add_curve(key, track); keys.append(key)
+                anim_bones.setdefault(target, {})[name] = keys
+            visibility = properties.get('visible')
+            drawing_track = properties.get('drawing')
+            if visibility or drawing_track:
+                frames = sorted({key['frame'] for track in (visibility, drawing_track) if track
+                                 for key in track['keys']})
+                keys = []
+                for frame in frames:
+                    visible = evaluate_track(visibility, frame, True)
+                    drawing = evaluate_track(drawing_track, frame, target)
+                    if drawing not in (target, 'default'):
+                        losses.append({'component': target, 'kind': 'unsupported-drawing-substitution',
+                            'detail': 'Clip drawing ' + str(drawing) + ' has no verified exported attachment.'})
+                    key = {'time': time(frame), 'name': target if visible else None}
+                    step = any(track and track['interpolation'] == 'step' and
+                               any(k['frame'] == frame for k in track['keys'])
+                               for track in (visibility, drawing_track))
+                    if step: key['curve'] = 'stepped'
+                    keys.append(key)
+                anim_slots.setdefault(target, {})['attachment'] = keys
+    for override in clip.get('full_frames', []):
+        losses.append({'kind': 'missing-artwork', 'detail':
+            'Full-frame drawing override at frames ' + str(override['start_frame']) + '-' + str(override['end_frame']) +
+            ' references clip artwork that was not supplied as a verified decomposition component.'})
+    if clip.get('contacts') or clip.get('events'):
+        losses.append({'kind': 'unsupported-events-or-contacts',
+            'detail': 'Production contacts and events are not represented by Spine bone or slot timelines.'})
+    result = {'bones': anim_bones, 'slots': anim_slots}
+    return result, losses
+
+
+def export_spine_json(source, destination, clip=None, bindings=None, fps=None):
     """Validate and export to a new directory, returning the output path."""
     source = Path(source).resolve()
     destination = Path(destination).absolute()
@@ -109,6 +234,19 @@ def export_spine_json(source, destination):
         raise ValueError('source annotation changed during export')
     annotation = json.loads(annotation_bytes)
     skeleton, losses = _pose(manifest, annotation)
+    if clip is not None:
+        if isinstance(clip, (str, Path)):
+            clip = json.loads(Path(clip).read_text(encoding='utf-8'))
+        if fps is None:
+            raise ValueError('fps is required when exporting a production clip')
+        parts = manifest['components']
+        root_name = skeleton['bones'][0]['name']
+        animation, clip_losses = _clip_animation(clip, bindings, fps, parts, root_name)
+        skeleton['animations'] = {clip['id']: animation}
+        losses['losses'].extend(clip_losses)
+        losses['scope'] = 'Observed setup pose and supported production clip tracks; unsupported effects and drawing substitutions are listed.'
+    elif bindings is not None or fps is not None:
+        raise ValueError('bindings and fps require a clip')
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.spine-export-', dir=destination.parent))
     try:
@@ -135,8 +273,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', help='verified decomposition directory')
     parser.add_argument('destination', help='new output directory')
+    parser.add_argument('--clip', help='local validated production clip JSON file')
+    parser.add_argument('--fps', type=float, help='explicit output frame rate for clip export')
+    parser.add_argument('--bindings', help='JSON object mapping clip component IDs to decomposition component IDs')
     args = parser.parse_args()
-    export_spine_json(args.source, args.destination)
+    bindings = None
+    if args.bindings:
+        bindings = json.loads(Path(args.bindings).read_text(encoding='utf-8'))
+    export_spine_json(args.source, args.destination, clip=args.clip, bindings=bindings, fps=args.fps)
 
 
 if __name__ == '__main__':

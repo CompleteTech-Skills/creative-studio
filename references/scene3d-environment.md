@@ -116,6 +116,26 @@ existing vertices, persists as a separate mesh asset, and stays in the hash-boun
 asset dependency closure. Maximum four LOD levels and the aggregate triangle
 budget include all coarse meshes.
 
+Terrain scatter keeps the existing editable trunk-and-crown trees when
+`scatter_primitive` is omitted. To scatter another editable primitive, set
+`scatter_primitive` to an object with a `kind` and `dimensions`, using the same
+primitive kinds and dimension names as the `primitive` generator. For example,
+this places seeded cylinder props on the heightfield:
+
+```json
+{"id":"terrain-props","version":1,"seed":17,"generator":"terrain","budget":80,"parameters":{"width":12,"depth":12,"resolution":8,"scatter_count":12,"spacing":1.5,"scatter_slope":25,"exclusions":[[-2,-2,2,2]],"scatter_primitive":{"kind":"cylinder","dimensions":{"radius":0.3,"height":1.2,"segments":8}}}}
+```
+
+The primitive is built and validated once from its bounded dimensions. Placement
+clearance comes from its actual local XZ bounds, and its lowest local Y point is
+offset to the sampled terrain surface. The scatter solver checks slope at the
+candidate origin and the corners of a conservative square covering the prop's
+XZ bounds; spacing, exclusions, seed and retry limits also account for the full
+prop footprint. Each prop has a stable recipe-derived child ID. Node and
+aggregate triangle budgets are checked before multiplying the mesh across the
+requested scatter count; an invalid primitive, impossible layout or exhausted
+budget rejects the recipe before any project is published.
+
 Set `parameters.planar_uv` to `true` to map the whole ground footprint into
 one texture tile. Native U increases with +X and V with +Z, with both axes
 spanning [0, 1]. The stored OBJ uses bottom-left V, which the native importer

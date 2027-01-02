@@ -1,6 +1,7 @@
 """Transactional local rig runs, immutable revisions and bounded resumable steps."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 import shutil
@@ -9,10 +10,46 @@ import uuid
 
 from atomic_publish import _rename_no_replace
 
+import rig_errors
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
-from rig_errors import (VERSION, RigError, atomic_bytes, atomic_json, job_lock,
-                        object_hash, read_json, require, safe_path, sha256, slug, timestamp, normalize_root)
-from rig_models import RigAsset, load_rig, rig_signature, save_geometry, save_weights
+from rig_errors import (VERSION, RigError, atomic_bytes, atomic_json, decode_json, encode_json, job_lock,
+                        object_hash, read_json, read_json_bytes, require, safe_path, sha256, slug, timestamp, normalize_root)
+from rig_models import RigAsset, load_rig, rig_signature, save_geometry, save_weights, with_rotation_signs
+
+
+class _StepStage:
+    def __init__(self, root: Path, manifest: Path):
+        self.root = root
+        self.manifest = manifest
+        self.revisions: dict[str, dict] = {}
+
+
+_step_stage = ContextVar('rig_step_stage', default=None)
+
+
+def _active_stage(root: Path) -> _StepStage | None:
+    stage = _step_stage.get()
+    if stage is not None and stage.root == normalize_root(root):
+        return stage
+    return None
+
+
+def _manifest_target(root):
+    stage = _active_stage(root)
+    return stage.manifest if stage is not None else root/'rig.json'
+
+
+def write_rig_manifest(root, manifest):
+    """Stage a manifest when its run is inside a job step."""
+    atomic_json(_manifest_target(Path(root)), manifest)
+
+
+def _job_bytes(job):
+    payload = encode_json(validate_contract(job, 'RigJob'))
+    limit = rig_errors.MAX_JSON_BYTES
+    require(len(payload) <= limit, 'RIG_LIMIT_JSON', 'The job record exceeds the JSON byte limit.',
+            asset='job.json', expected=limit, observed=len(payload))
+    return payload
 
 
 def provenance(operation, inputs=None, ancestry=None):
@@ -25,9 +62,13 @@ def next_version(version):
 
 
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
-    """Write immutable blobs first and atomically promote the one active manifest last."""
+    """Write immutable blobs and validate the manifest before staging or promotion."""
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
-    root = Path(rig.root);old = read_json(root/'rig.json') if (root/'rig.json').exists() else None
+    root = Path(rig.root)
+    stage = _active_stage(root)
+    destination = stage.manifest if stage is not None else root/'rig.json'
+    old_path = destination if destination.exists() else root/'rig.json'
+    old = read_json(old_path) if old_path.exists() else None
     manifest = deepcopy(rig.manifest)
     if old and bump:
         manifest['version'] = next_version(old['version']);manifest['revision'] = old['revision']+1
@@ -40,23 +81,35 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
             manifest['geometry']['data']['sha256']!=old['geometry']['data']['sha256'] else old['geometry']['version'])
     manifest['skins'] = [save_weights(root, w, manifest['version']) for _, w in sorted(rig.weights.items())]
     manifest['animations'] = []
+    previous_clips = {d['id']: d for d in old['animations']} if old else {}
     for key, clip in sorted(rig.clips.items()):
         require(key == clip['id'], 'RIG_ANIMATION_ID', 'Clip dictionary key differs from its identifier.')
         validate_contract(clip, 'AnimationClip')
-        digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
+        # Bind the interpolation policy to the clip digest without editing caller data.
+        clip = with_rotation_signs(clip, 'aligned')
+        digest = object_hash(clip)
+        previous = previous_clips.get(key)
+        if previous:
+            path = safe_path(root, previous['path'], exists=True)
+            if (sha256(path) == previous['sha256'] and
+                    object_hash(with_rotation_signs(read_json(path), 'authored')) == digest):
+                manifest['animations'].append(deepcopy(previous))
+                continue
+        name = f'animations/{slug(key)}-{digest}.json'
         target = safe_path(root, name)
         if not target.exists():atomic_json(target, clip)
         manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))
     validate_contract(manifest, 'Rig')
-    if old:
-        snapshot = f'rig/revisions/{old["revision"]:06d}-{rig_signature(old)}.json'
-        target = safe_path(root, snapshot)
-        if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
-        else:atomic_json(target, old)
-    atomic_json(root/'rig.json', manifest)
-    rig.manifest = manifest
-    if (root/'job.json').exists():
-        job=read_json(root/'job.json')
+    # Load the exact candidate bytes against the same files and budgets as a
+    # normal reopen, before replacing the active manifest.
+    with tempfile.TemporaryDirectory(prefix='.rig-candidate-', dir=root) as temporary:
+        candidate = Path(temporary) / 'rig.json'
+        atomic_json(candidate, manifest)
+        load_rig(root, _manifest_path=f'{candidate.parent.name}/{candidate.name}')
+    job_path = root/'job.json'
+    job_payload = None
+    if destination == root/'rig.json' and job_path.exists():
+        job=read_json(job_path)
         if not any(s['status']=='running' for s in job['steps'].values()):
             job['rig_sha256']=rig_signature(manifest);job['limits']=manifest['limits']
             job['status']=('animation-ready' if rig.clips and rig.weights else 'weights-generated' if rig.weights
@@ -65,7 +118,27 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
             for step in job['steps'].values():
                 if step['output_sha256']!=job['rig_sha256'] and step['status']=='succeeded':step['status']='stale'
             job['history'].append(dict(operation=operation,at=timestamp(),signature=job['rig_sha256']))
-            job['history']=job['history'][-10000:];atomic_json(root/'job.json',validate_contract(job,'RigJob'))
+            job['history']=job['history'][-10000:]
+            job_payload = _job_bytes(job)
+    revision_snapshot = None
+    if old:
+        snapshot = f'rig/revisions/{old["revision"]:06d}-{rig_signature(old)}.json'
+        target = safe_path(root, snapshot)
+        if target.exists():
+            require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
+        elif stage is not None:
+            if snapshot in stage.revisions:
+                require(stage.revisions[snapshot] == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
+            else:
+                revision_snapshot = (snapshot, old)
+        else:
+            atomic_json(target, old)
+    atomic_json(destination, manifest)
+    if revision_snapshot is not None:
+        stage.revisions[revision_snapshot[0]] = revision_snapshot[1]
+    rig.manifest = manifest
+    if job_payload is not None:
+        atomic_bytes(job_path, job_payload)
     return manifest
 
 
@@ -131,7 +204,7 @@ def create_run(model, root, *, identifier=None, scale=1., limits=None, fixture=F
                 job = dict(schema_version=1, kind='hatch-3d-rig-job', id=identifier, status='imported',
                            rig_sha256=rig_signature(rig.manifest), steps={}, limits=limits,
                            history=[dict(operation='import', at=timestamp(), signature=rig_signature(rig.manifest))])
-                atomic_json(stage/'job.json', validate_contract(job, 'RigJob'))
+                atomic_bytes(stage/'job.json', _job_bytes(job))
                 # Reopen the complete staged run before the only publication.
                 load_rig(stage)
                 try:
@@ -150,7 +223,11 @@ def run_step(root, name, parameters, action, *, status, retry=False, admit=None)
     """Single writer, content/parameter/code cache and preserved failure diagnostics."""
     root=Path(root).absolute()
     with job_lock(root):
-        rig=load_rig(root);job=validate_contract(read_json(root/'job.json'), 'RigJob')
+        rig = load_rig(root)
+        root = rig.root
+        job_path = root/'job.json'
+        previous_job = read_json_bytes(job_path)
+        job = validate_contract(decode_json(previous_job), 'RigJob')
         current=rig_signature(rig.manifest);param_hash=object_hash(parameters);code_hash=code_signature()
         previous=job['steps'].get(name)
         same=previous and previous['parameters_sha256']==param_hash and previous['code_sha256']==code_hash
@@ -165,30 +242,68 @@ def run_step(root, name, parameters, action, *, status, retry=False, admit=None)
         step=dict(status='running', input_sha256=current, output_sha256=None, parameters=deepcopy(parameters),
                   parameters_sha256=param_hash, code_sha256=code_hash, attempts=attempts+1,
                   token=str(uuid.uuid4()), started_at=timestamp(), finished_at=None, error=None, artifacts=[])
-        job['steps'][name]=step;atomic_json(root/'job.json', validate_contract(job, 'RigJob'))
-        try:
-            result=action(rig) or {}
-            active=load_rig(root);step['output_sha256']=rig_signature(active.manifest)
-            for name_ in result.get('artifact_paths', []):
-                path=safe_path(root, name_, exists=True);step['artifacts'].append(dict(path=name_, sha256=sha256(path)))
-            step['status']='succeeded';job['status']=result.get('job_status', status)
-            job['rig_sha256']=step['output_sha256'];job['limits']=active.manifest['limits']
-            # Only steps bound to earlier active inputs become stale; immutable artifacts remain.
-            if step['output_sha256'] != current:
-                for key, other in job['steps'].items():
-                    if key != name and other['status']=='succeeded':other['status']='stale'
-            return dict(status='succeeded', step=name, rig_sha256=step['output_sha256'], **result)
-        except Exception as exc:
-            error=exc.report if isinstance(exc, RigError) else RigError('RIG_STEP_FAILED', str(exc), stage=name,
-                retryable=True, preserved=str(root)).report
-            step['status']='failed';step['error']=error;job['status']='failed'
-            if isinstance(exc, RigError):raise
-            raise RigError(**{k:v for k,v in error.items() if k not in ('expected','observed')}) from exc
-        finally:
-            step['finished_at']=timestamp()
-            job['history'].append(dict(operation=name, status=step['status'], at=step['finished_at'], token=step['token']))
-            job['history']=job['history'][-10000:]
-            atomic_json(root/'job.json', validate_contract(job, 'RigJob'))
+        job['steps'][name] = step
+        with tempfile.TemporaryDirectory(prefix='.rig-step-', dir=root) as temporary:
+            staged = Path(temporary)/'rig.json'
+            stage = _StepStage(root, staged)
+            atomic_bytes(job_path, _job_bytes(job))
+            token = _step_stage.set(stage)
+            active = None
+            promote = False
+            try:
+                try:
+                    result=action(rig) or {}
+                finally:
+                    # A numerical validation failure can still stage a report
+                    # reference that must survive if the failed job fits.
+                    if staged.exists():
+                        active = load_rig(root, _manifest_path=staged.relative_to(root).as_posix())
+                        promote = True
+                if active is None:
+                    active = load_rig(root)
+                step['output_sha256']=rig_signature(active.manifest)
+                for name_ in result.get('artifact_paths', []):
+                    path=safe_path(root, name_, exists=True);step['artifacts'].append(dict(path=name_, sha256=sha256(path)))
+                step['status']='succeeded';job['status']=result.get('job_status', status)
+                return dict(status='succeeded', step=name, rig_sha256=step['output_sha256'], **result)
+            except Exception as exc:
+                error=exc.report if isinstance(exc, RigError) else RigError('RIG_STEP_FAILED', str(exc), stage=name,
+                    retryable=True, preserved=str(root)).report
+                step['status']='failed';step['error']=error;job['status']='failed'
+                if isinstance(exc, RigError):raise
+                raise RigError(**{k:v for k,v in error.items() if k not in ('expected','observed')}) from exc
+            finally:
+                _step_stage.reset(token)
+                if active is not None:
+                    job['rig_sha256'] = step['output_sha256'] or rig_signature(active.manifest)
+                    job['limits'] = active.manifest['limits']
+                    # Only steps bound to earlier active inputs become stale; immutable artifacts remain.
+                    if job['rig_sha256'] != current:
+                        for key, other in job['steps'].items():
+                            if key != name and other['status']=='succeeded':other['status']='stale'
+                step['finished_at']=timestamp()
+                job['history'].append(dict(operation=name, status=step['status'], at=step['finished_at'], token=step['token']))
+                job['history']=job['history'][-10000:]
+                # A completed record can outgrow the running record. Keep the
+                # old manifest and restore the exact old job if it cannot fit.
+                try:
+                    payload = _job_bytes(job)
+                    if promote:
+                        for snapshot, old in stage.revisions.items():
+                            target = safe_path(root, snapshot)
+                            if target.exists():
+                                require(read_json(target) == old, 'RIG_REVISION_COLLISION',
+                                        'Immutable revision was modified.')
+                except ValueError:
+                    atomic_bytes(job_path, previous_job)
+                    raise
+                if promote:
+                    for snapshot, old in stage.revisions.items():
+                        target = safe_path(root, snapshot)
+                        if not target.exists():
+                            atomic_json(target, old)
+                    staged.replace(root/'rig.json')
+                atomic_bytes(job_path, payload)
 
 
 def configure_limits(rig, changes):

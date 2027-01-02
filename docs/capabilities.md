@@ -73,8 +73,10 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Render rigs, export animated GLB and reopen Blender files. [Evidence](../examples/rig-3d/acceptance.json) covers three procedural characters with six motions each, a mechanical fixture and two retargets. Art approval is pending. | Works | `rig.py render`, `export`, `demo` | [Acceptance](../references/3d-rigging-acceptance.md) |
 | Render transparent 3D frames into a 2D run for normal extraction and review. | Works | `rig_2d_bridge.py` | [Import](../references/rig-2d-bridge.md) |
 | Validate versioned Animation3D documents and sample bone and morph channels at exact rational times. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
+| Coordinate one or mutual gaze between independently moving native rig actors at an exact scene time, using explicit partner bone or socket targets. | Works | `animation3d_partner_gaze` | [Partner gaze](../references/animation3d-partner-gaze.md) |
 | Validate NLA timeline and F-curve documents, including ordered keys and strip overlap rules. | Contract only | `nla_animation.py capabilities`, `validate --file FILE`, `nla_contracts.schemas()` | [NLA contracts](../references/3d-animation-contracts.md#nla-timeline-and-curves) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
+| Sample deterministic rest-relative breathing and body sway for explicitly selected torso bones, then bake editable native rig tracks. | Works | `animation3d_idle_motion` | [Idle motion](../references/animation3d-idle-motion.md) |
 
 ## 3D models, scenes, materials, cameras
 
@@ -82,6 +84,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | --- | --- | --- | --- |
 | Inspect providers and formats, check requests, lifecycle records, hashes and decoded geometry. Structural checks skip payloads and no provider runs. Corrupt required files fail full verification. | Works | `model3d_discovery_cli.py`, `model3d.py capabilities`, `model3d.py validate --file examples/model3d-contracts/robotic.json --root .` | [Discovery](../references/model3d/discovery.md), [validation](../references/model3d-contracts.md), [example](../examples/model3d-contracts/README.md) |
 | Create editable primitives, preserve local source bytes, convert units, axes and pivots, measure topology and verify GLB, glTF and OBJ exports in 18 fixture round trips. | Works | `model3d.py mesh capabilities`, `demonstrate_model3d_mesh.py --destination NEW_DIR` | [Meshes](../references/model3d/mesh-foundation.md), [primitives](../references/model3d-primitives.md) |
+| Validate bounded mesh-repair specs and diagnostic reports with portable file references and required hashes; `--structural-only` skips byte verification. Repair operations are described but not executed. | Contract only | `mesh_repair.py capabilities`, `mesh_repair.py validate --file FILE` | [Model3D contracts](../references/model3d-contracts.md) |
 | Read and write PLY meshes and point clouds in Python. | Works | `model3d_ply` | [PLY](../references/model3d/ply.md) |
 | Verify project dependencies, convert Blender and glTF transforms, edit hierarchies transactionally, import GLB/glTF and snapshot immutable nested prefabs. | Works | `scene3d_contracts.py`, `scene3d_edit.py` | [Documents](../references/scene3d-contracts.md), [service](../references/scene3d-service.md), [capture](../references/scene3d-capture.md) |
 | Compare two studio projects and report changed targets and downstream staleness; plan target order and available input and dependency hashes. Build execution is not available until a runner exists. | Works | `studio diff --old OLD --new NEW [--json]`; `studio build --file PROJECT --dry-run [--target NAME] [--jobs 1–64]` | No guide yet |
@@ -92,6 +95,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Check physical material values, estimates and sources without a preset library or rendering. | Contract only | `pbr_library_contracts.py validate --file PRESET` | [PBR presets](../references/pbr-material-presets.md) |
 | Build Blender shaders and evaluate animated material and light parameters. | Works | `lookdev_blender`, `lookdev_tracks` | [Shaders](../references/lookdev-blender.md), [parameters](../references/lookdev-contracts.md) |
 | Process textures and UVs and generate seeded hair-card maps. | Works | `lookdev_textures`, `groom_textures.py` | [Texture operations](../references/lookdev-textures.md) |
+| Build bounded, deterministic eight-bit PNG mip derivative sets from exact texture source bytes. | Works | `lookdev_mip_assets.build_mip_assets` | [Compressed mip assets](../references/lookdev-mip-assets.md) |
 | Size and power studio lights from subject bounds. | Works | `lookdev_gaffer_presets` | [Lights](../references/lookdev-gaffer.md) |
 | Rotate scene-linear equirectangular HDR images and adjust their exposure in memory. | Works | `lookdev_hdri_gen.transform` | [HDRI yaw and exposure](../references/lookdev-hdri.md#python) |
 | Apply style recipes and grade colors with 3D lookup tables. | Works | `lookdev_styles`, `lookdev_cube_lut` | [Styles](../references/lookdev-styles.md), [LUTs](../references/lookdev-cube-lut.md) |
@@ -101,6 +105,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Describe cinematic effect stacks, immutable references and allowed operations without executing effects. | Contract only | `cinematics3d_contracts.py --validate FILE` | [Effects](../references/cinematics3d-contracts.md) |
 | Meter straight scene-linear cinematic RGBA frames and produce smoothed shot exposure stops. | Works | `cinematics3d_autoexposure.AutoExposure` | [Exposure metering](../references/cinematics3d-contracts.md#shot-level-exposure-meter) |
 | Validate Render3D requests and freeze rig or Scene3D dependencies with project, scene, shot and camera IDs. | Works | `render3d.py snapshot-rig`, `snapshot-scene` | [Snapshots](../references/render3d-contracts.md) |
+| Preview a saved Render3D pass with explicit display mappings and bounded PNG output. | Works | `render3d.py preview` | [Preview](../references/render3d-preview.md) |
 | Independently verify supplied PNG or EXR outputs. | Works | `render3d_verify` | [Verification](../references/render3d-verification.md) |
 | Compare supplied RGBA arrays across explicitly tagged CPU and GPU devices with RMSE, SSIM and silhouette admission thresholds; synthetic comparisons do not prove real GPU rendering. | Works | `render3d_determinism` | [Verification](../references/render3d-verification.md) |
 | Edit a complete 3D scene interactively. | Planned | None | [Scene scope](../references/scene3d-service.md) |
