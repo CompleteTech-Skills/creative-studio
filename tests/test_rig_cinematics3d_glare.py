@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from cinematics3d_contracts import default_effect
-from cinematics3d_glare import apply_effect
+from cinematics3d_glare import MAX_FILTER_SAMPLES, MAX_PIXELS, RAY_RADIUS, apply_effect
 
 
 def effect(**params):
@@ -93,6 +93,36 @@ class GlareTests(unittest.TestCase):
         self.assertLess(result[3, 3, 2], 0)
         self.assertLess(result[3, 2, 0], 0)
         np.testing.assert_array_equal(result[..., 3], image[..., 3])
+
+    def test_hd_frame_and_work_budget_boundaries_match_kernel_taps(self):
+        image = np.zeros((720, 1280, 4), dtype=np.float32)
+        image[..., 3] = 1.0
+        image[360, 640, :3] = 9.0
+        result = apply_effect(image, default_effect('glare', 'glare'), alpha='straight')
+        self.assertEqual(result.shape, (720, 1280, 4))
+        self.assertAlmostEqual(result[360, 641, 0], 8.0 / (1 + 2 * RAY_RADIUS * 4))
+        np.testing.assert_array_equal(result[..., 3], image[..., 3])
+
+        # MAX_PIXELS is reachable at 2 streaks without exceeding the work budget.
+        bypass_two = effect(threshold=1, streaks=2)
+        bypass_two['enabled'] = False
+        max_pixel_frame = np.zeros((1, MAX_PIXELS, 4), dtype=np.float32)
+        max_pixel_frame[..., 3] = 1.0
+        max_pixel_out = apply_effect(max_pixel_frame, bypass_two, alpha='straight')
+        self.assertEqual(max_pixel_out.shape, (1, MAX_PIXELS, 4))
+
+        # Exact boundary at max streak count (16) uses 1 + 2 * RAY_RADIUS * streaks taps per pixel.
+        taps_per_pixel = 1 + 2 * RAY_RADIUS * 16
+        max_width = MAX_FILTER_SAMPLES // taps_per_pixel
+        bypass_max = effect(threshold=1, streaks=16)
+        bypass_max['enabled'] = False
+        at_limit = np.zeros((1, max_width, 4), dtype=np.float32)
+        at_limit[..., 3] = 1.0
+        self.assertEqual(apply_effect(at_limit, bypass_max, alpha='straight').shape, (1, max_width, 4))
+        over_limit = np.zeros((1, max_width + 1, 4), dtype=np.float32)
+        over_limit[..., 3] = 1.0
+        with self.assertRaisesRegex(ValueError, 'work budget'):
+            apply_effect(over_limit, bypass_max, alpha='straight')
 
     def test_large_sampling_request_fails_before_filter_allocation(self):
         image = frame(1000, 1000)

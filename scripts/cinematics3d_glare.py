@@ -39,7 +39,7 @@ def _shift_add(destination, source, dx, dy, weight):
 def _streak(light, streaks):
     height, width, channels = light.shape
     result = np.zeros_like(light)
-    weight = 1.0 / (1 + 8 * streaks)
+    weight = 1.0 / (1 + 2 * RAY_RADIUS * streaks)
     result += light * weight
     for direction in range(streaks):
         angle = math.pi * direction / streaks
@@ -69,9 +69,9 @@ def apply_effect(frame, effect, *, alpha):
     streaks = params['streaks']
     if type(streaks) is not int or not 2 <= streaks <= 16:
         raise ValueError('Streak count must be an integer from 2 to 16')
-    # Check the operation's maximum number of channel samples before making a
+    # Check the operation's maximum number of filter samples before making a
     # float64 copy or any filter buffers.
-    if height * width * streaks * (1 + 8 * RAY_RADIUS) > MAX_FILTER_SAMPLES:
+    if height * width * (1 + 2 * RAY_RADIUS * streaks) > MAX_FILTER_SAMPLES:
         raise ValueError('Glare exceeds work budget')
     if (not np.isfinite(frame).all() or np.any(frame[..., 3] < 0)
             or np.any(frame[..., 3] > 1)):
