@@ -165,6 +165,10 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
+    def test_reference_map_links_rig_comparison_guide(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/continuity-rig-comparison.md', local_links(reference_map))
+
     def test_reference_map_links_foreground_compositor_and_vector_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
