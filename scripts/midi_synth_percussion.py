@@ -40,12 +40,12 @@ def _string_excitation(size, seed):
 class PluckedString:
     """A Karplus-Strong string with patch envelope, velocity and ring decay.
 
-    ``ring_s`` is both the natural string decay time and the held duration for
-    the patch envelope; the envelope's release then follows it. The string
-    ring decay and patch envelope multiply before velocity is applied.
+    ``ring_s`` controls natural decay. The patch envelope holds for ``held_s``,
+    defaulting to ``ring_s``, and then releases. The string decay and patch
+    envelope multiply before velocity is applied.
     """
 
-    def __init__(self, patch, pitch, sample_rate, seed=0, velocity=127):
+    def __init__(self, patch, pitch, sample_rate, seed=0, velocity=127, held_s=None):
         settings = patch['karplus_strong']
         frequency = note_frequency_hz(pitch, patch['a4_hz'])
         brightness = settings['brightness']
@@ -73,7 +73,7 @@ class PluckedString:
             # Its initial input contributes 1 / (1 + a) at DC.
             self._previous_input = (1 + self._allpass) * self._buffer.pop()
         self._position = 0
-        self._ring_s = settings['ring_s']
+        self._held_s = settings['ring_s'] if held_s is None else held_s
         self._sample_rate = sample_rate
         self._envelope = patch['envelope']
         self._velocity_gain = velocity_gain(velocity, patch['velocity_sensitivity'])
@@ -94,7 +94,7 @@ class PluckedString:
             self._previous_output = next_value
             self._buffer[self._position] = filtered * self._loop_gain
             self._position = (self._position + 1) % size
-            patch_envelope = envelope_gain(self._envelope, self._ring_s,
+            patch_envelope = envelope_gain(self._envelope, self._held_s,
                                            self._age / self._sample_rate)
             result.append(next_value * patch_envelope * self._velocity_gain)
             self._age += 1
