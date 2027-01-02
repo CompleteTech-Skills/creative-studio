@@ -14,6 +14,14 @@ class OfflineBundleGateTests(unittest.TestCase):
         self.assertIn(filename, GROUPS['operations-archive'])
 
     def test_main_gate_suites_survive_merge(self):
-        self.assertIn('test_rig_continuity_landmark_distance_geometry.py', GROUPS['interoperability'])
-        self.assertIn('test_rig_studio_pack_measurements.py', GROUPS['studio-pack'])
-        self.assertIn('test_rig_offline_bundle_gate.py', GROUPS['operations-archive'])
+        self.assertEqual(GROUPS['interoperability'].count('test_rig_continuity_rig_comparison.py'), 1)
+        self.assertEqual(GROUPS['interoperability'].count('test_rig_continuity_landmark_distance_geometry.py'), 1)
+        self.assertEqual(GROUPS['schema-math'].count('test_rig_terrain_drainage_confluence_regression.py'), 1)
+        self.assertEqual(GROUPS['schema-math'].count('test_rig_camera3d_shifted_orthographic_rays.py'), 1)
+        self.assertEqual(GROUPS['schema-math'].count('test_rig_cinematics3d_masked_grade_composite.py'), 1)
+        self.assertEqual(GROUPS['studio-pack'].count('test_rig_studio_pack_measurements.py'), 1)
+        self.assertEqual(GROUPS['operations-archive'].count('test_rig_offline_bundle_gate.py'), 1)
+        self.assertEqual(GROUPS['operations-archive'].count('test_rig_studio_offline_bundle.py'), 1)
+        for gate, files in GROUPS.items():
+            with self.subTest(gate=gate):
+                self.assertEqual(len(files), len(set(files)))
