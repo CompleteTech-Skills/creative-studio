@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -37,6 +38,49 @@ class MaskRunTests(unittest.TestCase):
                     decoded = decode_mask({'runs': actual}, size)
                     self.assertEqual(decoded.mode, 'L')
                     self.assertEqual(decoded.tobytes(), mask.tobytes())
+
+    def test_many_duplicate_seeds_select_polygon_split_regions_with_bounded_mask_reads(self):
+        size = (7, 3)
+        image = Image.new('RGBA', size, (0, 0, 0, 255))
+        # The matching row is one connected region until the polygon clips its
+        # middle pixel away, leaving two separately selectable components.
+        for x in range(5):
+            image.putpixel((x, 0), (100, 120, 140, 255))
+        values = ['#64788C']
+        within = [[[0, 0], [1, 0], [1, 1], [0, 1]],
+                  [[3, 0], [4, 0], [4, 1], [3, 1]]]
+
+        def decode_and_count(seeds):
+            original_tobytes = Image.Image.tobytes
+            full_mask_reads = []
+
+            def counted_tobytes(mask, *args, **kwargs):
+                if mask.size == size and mask.mode == 'L':
+                    full_mask_reads.append(mask.size)
+                return original_tobytes(mask, *args, **kwargs)
+
+            selection = {'values': values, 'within': within, 'seeds': seeds}
+            with patch.object(Image.Image, 'tobytes', counted_tobytes):
+                result = decode_mask({'colors': selection}, size, image=image)
+            expected = ([(0, 0), (1, 0)] if len(set(map(tuple, seeds))) == 1 else
+                        [(0, 0), (1, 0), (3, 0), (4, 0)])
+            self.assertEqual(result.tobytes(), bytes(
+                255 if (x, y) in expected else 0 for y in range(3) for x in range(7)))
+            return len(full_mask_reads)
+
+        one_seed_reads = decode_and_count([[0, 0]])
+        many_seed_reads = decode_and_count([[0, 0], [4, 0]] * 512)
+        self.assertLessEqual(one_seed_reads, 2)
+        self.assertEqual(many_seed_reads, one_seed_reads)
+
+    def test_seed_limit_and_out_of_canvas_points_keep_existing_errors(self):
+        size = (2, 1)
+        image = Image.new('RGBA', size, (100, 120, 140, 255))
+        colors = {'values': ['#64788C']}
+        with self.assertRaisesRegex(ValueError, 'color seeds require 1..1024 source pixel points'):
+            decode_mask({'colors': {**colors, 'seeds': [[0, 0]] * 1025}}, size, image=image)
+        with self.assertRaisesRegex(ValueError, 'color seeds must be integer pixel coordinates inside canvas'):
+            decode_mask({'colors': {**colors, 'seeds': [[2, 0]]}}, size, image=image)
 
 
 if __name__ == '__main__':

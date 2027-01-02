@@ -14,6 +14,8 @@ from rig_models import Geometry, Mesh, RigAsset, SkinWeights, load_geometry, loa
 from rig_skeleton import evaluate_fk, neutral_pose, rotate_bone, skeleton_from_heads
 from rig_skinning import (copy_weights, edit_weights, evaluate_deformation, generate_skin_weights,
                           smooth_weights, validate_skin)
+from rig_geometry import deformation_metrics
+from rig_deformation_review import inspect_deformation
 
 
 def test_geometry():
@@ -52,6 +54,91 @@ def pruning_fixture():
 
 
 class RigSkinningTests(unittest.TestCase):
+    def test_deformation_inspection_reports_ranked_edge_and_triangle_examples(self):
+        rig = bound_fixture()
+        # Put the stationary elbow-side endpoint across the moving endpoint's
+        # bend path so this fixture contains both compression and stretch.
+        rig.geometry.meshes[0].positions[0] = [1.1, 1.1, 0.]
+        pose = rotate_bone(rig.skeleton, neutral_pose(rig.skeleton), 'b1',
+                           axis_angle([0, 0, 1], math.pi / 2))
+        result = inspect_deformation(rig, pose, limit=1)
+
+        self.assertEqual(result['schema_version'], 1)
+        self.assertLessEqual(len(result['edges']), 3)
+        self.assertLessEqual(len(result['triangles']), 1)
+        self.assertGreater(result['totals']['stretched_edges'], 0)
+        self.assertGreater(result['totals']['compressed_edges'], 0)
+        stretched = [row for row in result['edges'] if row['ratio'] > 1]
+        self.assertTrue(stretched)
+        example = stretched[0]
+        self.assertEqual(example['mesh_id'], 'strip')
+        self.assertEqual(len(example['vertices']), 2)
+        self.assertGreater(example['posed_length_m'], example['rest_length_m'])
+        self.assertTrue(example['influences'])
+        for endpoint in example['influences']:
+            self.assertIn('vertex', endpoint)
+            self.assertIn('joints', endpoint)
+            self.assertIn('locked', endpoint)
+            self.assertTrue(all({'joint_id', 'weight'} <= set(row) for row in endpoint['joints']))
+
+        deformed = evaluate_deformation(rig, pose)['strip']['positions']
+        aggregate = deformation_metrics(rig.geometry.meshes[0], deformed)
+        self.assertAlmostEqual(result['totals']['max_edge_stretch'], aggregate['max_edge_stretch'])
+        self.assertAlmostEqual(result['totals']['min_edge_ratio'], aggregate['min_edge_ratio'])
+        self.assertEqual(result['totals']['collapsed_triangles'],
+                         aggregate['newly_degenerate_triangles'])
+
+    def test_deformation_inspection_translation_coincident_vertices_and_mesh_scope(self):
+        rig = bound_fixture()
+        pose = deepcopy(neutral_pose(rig.skeleton))
+        pose['bones'].setdefault('b0', {})['translation'] = [2., -1., .5]
+        result = inspect_deformation(rig, pose, limit=10)
+        self.assertEqual(result['totals']['stretched_edges'], 0)
+        self.assertEqual(result['totals']['compressed_edges'], 0)
+        self.assertEqual(result['totals']['collapsed_triangles'], 0)
+
+        mesh_a = Mesh('a', np.array([[0., 0, 0], [0., 0, 0], [0., 1, 0]]),
+                      np.array([[0, 1, 2]]))
+        mesh_b = Mesh('b', np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0]]),
+                      np.array([[0, 1, 2]]))
+        # Local vertex indices intentionally overlap across meshes.
+        geometry = Geometry([mesh_a, mesh_b], [dict(name='fixture')])
+        weights = generate_skin_weights(geometry, rig.skeleton, method='rigid')
+        scoped_rig = RigAsset({'skeleton': rig.skeleton}, geometry, weights)
+        scoped = inspect_deformation(scoped_rig, neutral_pose(rig.skeleton), limit=20)
+        self.assertEqual(scoped['totals']['coincident_rest_edges'], 1)
+        self.assertEqual(scoped['totals']['stretched_edges'], 0)
+        self.assertEqual(scoped['totals']['compressed_edges'], 0)
+        self.assertFalse(any(row['mesh_id'] == 'a' and set(row['vertices']) == {0, 1}
+                             for row in scoped['edges']))
+
+    def test_deformation_inspection_finds_collapsed_triangle_and_is_deterministic(self):
+        rig = bound_fixture()
+        mesh = Mesh('elbow', np.array([[0., 0., 0.], [1., 0., 0.], [0., 2., 0.]]),
+                    np.array([[0, 1, 2]]))
+        geometry = Geometry([mesh], [dict(name='fixture')])
+        skin = SkinWeights('elbow', ['b0', 'b1'],
+                           np.array([[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0]], dtype=np.uint16),
+                           np.array([[1., 0, 0, 0], [1., 0, 0, 0], [1., 0, 0, 0]]),
+                           np.array([np.linalg.inv(evaluate_fk(rig.skeleton)['b0']),
+                                     np.linalg.inv(evaluate_fk(rig.skeleton)['b1'])]))
+        # The last vertex is fully bound to b1; a half-turn brings it onto
+        # vertex zero and collapses the rest triangle exactly.
+        skin.indices[2, 0] = 1
+        collapsing_rig = RigAsset({'skeleton': rig.skeleton}, geometry, {'elbow': skin})
+        pose = rotate_bone(rig.skeleton, neutral_pose(rig.skeleton), 'b1',
+                           axis_angle([0, 0, 1], math.pi))
+        first = inspect_deformation(collapsing_rig, pose, limit=1)
+        second = inspect_deformation(collapsing_rig, pose, limit=1)
+        self.assertEqual(first, second)
+        self.assertEqual(first['totals']['collapsed_triangles'], 1)
+        self.assertEqual(first['triangles'][0]['vertices'], [0, 1, 2])
+        self.assertAlmostEqual(first['triangles'][0]['rest_area_m2'], 1.)
+        self.assertLess(first['triangles'][0]['posed_area_m2'], 1e-10)
+        self.assertEqual(first['example_limit'], 1)
+        with self.assertRaises(RigError):
+            inspect_deformation(collapsing_rig, pose, limit=-1)
+
     def test_known_pivot_rotation_moves_real_vertices(self):
         rig = bound_fixture()
         pose = rotate_bone(rig.skeleton, neutral_pose(rig.skeleton), 'b1', axis_angle([0, 0, 1], math.pi/2))

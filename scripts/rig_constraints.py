@@ -12,6 +12,11 @@ from rig_math import (IDENTITY_Q, axis_angle, decompose, qangle, qbetween, qinve
 from rig_skeleton import evaluate_fk, hierarchy_order
 
 
+_AIM_COINCIDENCE_THRESHOLD = 1e-8
+_CHANGE_RELATIVE_TOLERANCE = 1e-5
+_CHANGE_ABSOLUTE_TOLERANCE = 1e-8
+
+
 def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
     bones = {b['id']: b for b in skeleton['bones']}
     graph = {name: ([b['parent']] if b['parent'] else []) for name, b in bones.items()}
@@ -107,6 +112,37 @@ def _at_swing_limit(rotation: np.ndarray, maximum: float) -> np.ndarray:
     return axis_angle(axis / math.hypot(*axis), maximum)
 
 
+def _apply_world_constraint(skeleton: dict, result: dict, bone: dict, constraint: dict,
+                            values: dict, frame_diagnostics) -> None:
+    """Apply a copy or aim operation using the currently constrained world pose."""
+    world = evaluate_fk(skeleton, result)
+    parent_world = world[bone['parent']] if bone['parent'] else np.eye(4)
+    with frame_diagnostics(bone['id']):
+        current = decompose(world[bone['id']])
+    factor = constraint.get('influence', 1.)
+    kind = constraint['type']
+    if kind == 'copy-position':
+        target = world[constraint['target']][:3, 3]
+        location = np.asarray(current['translation'])*(1-factor) + target*factor
+        values['translation'] = transform_points(np.linalg.inv(parent_world), np.array([location]))[0].tolist()
+        return
+
+    if kind == 'copy-rotation':
+        with frame_diagnostics(constraint['target']):
+            desired = decompose(world[constraint['target']])['rotation']
+    else:
+        target = world[constraint['target']][:3, 3] if 'target' in constraint else vector(constraint['point'])
+        direction = target-world[bone['id']][:3, 3]
+        require(np.linalg.norm(direction) > _AIM_COINCIDENCE_THRESHOLD,
+                'RIG_AIM_TARGET', 'Aim target coincides with the bone head.')
+        current_axis = world[bone['id']][:3, :3] @ unit(constraint.get('axis', [0, 1, 0]))
+        desired = qmul(qbetween(current_axis, direction), current['rotation'])
+    desired = slerp(current['rotation'], desired, factor)
+    with frame_diagnostics(bone['parent']):
+        parent_q = decompose(parent_world)['rotation']
+    values['rotation'] = quaternion(qmul(qinverse(parent_q), desired)).tolist()
+
+
 def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False,
                       frame_diagnostics=nullcontext) -> tuple[dict, list[dict]]:
     """Apply a batch, with optional diagnostic contexts for world frame reads.
@@ -180,31 +216,10 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
             axes = c.get('axes', [0, 1, 2]);v[axes] = np.clip(v[axes], c['minimum'], c['maximum'])
             values['translation'] = (v+vector(bone['rest']['translation'])).tolist()
         else:
-            world = evaluate_fk(skeleton, result)
-            parent_world = world[bone['parent']] if bone['parent'] else np.eye(4)
-            with frame_diagnostics(bone['id']):
-                current = decompose(world[bone['id']])
-            factor = c.get('influence', 1.)
-            if kind == 'copy-position':
-                target = world[c['target']][:3, 3]
-                location = current['translation']*(1-factor) + target*factor if isinstance(current['translation'], np.ndarray) else np.array(current['translation'])*(1-factor)+target*factor
-                values['translation'] = transform_points(np.linalg.inv(parent_world), np.array([location]))[0].tolist()
-            else:
-                if kind == 'copy-rotation':
-                    with frame_diagnostics(c['target']):
-                        desired = decompose(world[c['target']])['rotation']
-                else:
-                    target = world[c['target']][:3, 3] if 'target' in c else vector(c['point'])
-                    direction = target-world[bone['id']][:3, 3]
-                    require(np.linalg.norm(direction) > 1e-8, 'RIG_AIM_TARGET', 'Aim target coincides with the bone head.')
-                    current_axis = world[bone['id']][:3, :3] @ unit(axis)
-                    desired = qmul(qbetween(current_axis, direction), current['rotation'])
-                desired = slerp(current['rotation'], desired, factor)
-                with frame_diagnostics(bone['parent']):
-                    parent_q = decompose(parent_world)['rotation']
-                values['rotation'] = quaternion(qmul(qinverse(parent_q), desired)).tolist()
+            _apply_world_constraint(skeleton, result, bone, c, values, frame_diagnostics)
         changed = any(not np.allclose(value, before.get(key, bone['rest'][key]),
-                                      rtol=0 if kind == 'scale' else 1e-5, atol=1e-8)
+                                      rtol=0 if kind == 'scale' else _CHANGE_RELATIVE_TOLERANCE,
+                                      atol=_CHANGE_ABSOLUTE_TOLERANCE)
                       for key, value in values.items())
         if changed or c['id'] in lock_changes:changes.append(dict(constraint=c['id'], bone=bone['id'], type=kind))
     return result, changes
