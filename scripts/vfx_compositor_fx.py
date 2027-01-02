@@ -1,4 +1,4 @@
-"""In-memory scene-linear RGB heat distortion and distance haze.
+"""In-memory scene-linear RGB heat distortion, caustics and aerial haze.
 
 RGB is an H x W x 3 float32 array; depth is registered nonnegative camera
 distance with shape H x W. Optional masks are H x W coverage in [0, 1].
@@ -8,6 +8,11 @@ time-varying curl field, with displacement reduced by 1/(1 + depth). The
 frequency is in radians per pixel and amplitude is in pixels. Haze uses
 T = exp(-density * depth), composited toward a constant linear scatter color;
 mask coverage scales the optical depth. Neither operation clips HDR values.
+For projected caustics, world_matrix maps homogeneous (pixel-center x,
+pixel-center y, registered camera distance, 1) coordinates to world space.
+The mapping must be finite, invertible and affine; its calibration must already
+encode an orthographic or affine pixel-to-world projection. Pinhole intrinsics
+are not inferred. Haze can apply an optional registered world-height falloff.
 No input is mutated. NumPy is imported only when an operation is called.
 """
 import math
@@ -74,12 +79,86 @@ def apply_heat_haze(rgb, depth, mask=None, time_s=0, amplitude_px=0, freq=0.1):
     return result
 
 
-def apply_aerial_haze(rgb, depth, scatter_rgb, density, mask=None):
-    """Return exponential distance extinction toward a constant scatter color."""
+def apply_caustics_overlay(rgb, depth, world_matrix, scale, intensity, mask=None):
+    """Project and add a deterministic world-anchored caustic light pattern.
+
+    ``world_matrix`` maps (pixel-center x, pixel-center y, registered camera
+    distance, 1) to world coordinates. The depth calibration must use an
+    orthographic or affine pixel-to-world projection; perspective camera
+    intrinsics are not part of this interface. ``scale`` is radians per world unit
+    (scale / 2π cycles per unit along the first band’s x direction), and
+    ``intensity`` is a nonnegative linear-light additive strength.
+    """
+    import numpy as np
+
+    rgb, depth, mask = _inputs(rgb, depth, mask)
+    scale = _number(scale, 'scale', 1e-12, 1e6)
+    intensity = _number(intensity, 'intensity', 0, 1e6)
+    try:
+        transform = np.asarray(world_matrix, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('world_matrix must be a finite invertible affine 4x4 matrix') from exc
+    if (transform.shape != (4, 4) or not np.isfinite(transform).all()
+            or not np.array_equal(transform[3], np.array([0., 0., 0., 1.]))):
+        raise ValueError('world_matrix must be a finite invertible affine 4x4 matrix')
+    linear = transform[:3, :3]
+    if abs(float(np.linalg.det(linear))) <= np.finfo(np.float64).eps:
+        raise ValueError('world_matrix must be a finite invertible affine 4x4 matrix')
+    if intensity == 0 or (mask is not None and not mask.any()):
+        return rgb.copy()
+    h, w = depth.shape
+    y, x = np.indices((h, w), dtype=np.float64)
+    # Pixel centers are integer coordinates; translation in the transform
+    # therefore moves the pattern with the represented world surface.
+    points = np.stack((x, y, depth, np.ones_like(depth)), axis=-1)
+    world = points @ transform.T
+    wx, wy, wz = world[..., 0], world[..., 1], world[..., 2]
+    # Interference bands provide a stable procedural caustic projection. The
+    # bounded modulation avoids overflow before additive compositing.
+    phase = scale * (wx + 0.37 * wy + 0.19 * wz)
+    bands = np.sin(phase) * np.sin(scale * (0.23 * wx - wy + 0.41 * wz))
+    caustic = np.square(np.maximum(0.0, bands))
+    if mask is not None:
+        caustic *= mask
+    with np.errstate(over='ignore', invalid='ignore'):
+        result = rgb.astype(np.float64) + (intensity * caustic)[..., None]
+    limit = np.finfo(np.float32).max
+    if not np.isfinite(result).all() or (np.abs(result) > limit).any():
+        raise ValueError('caustics parameters produce values outside finite float32 range')
+    result = result.astype(np.float32)
+    if mask is not None:
+        result[mask == 0] = rgb[mask == 0]
+    return result
+
+
+def apply_aerial_haze(rgb, depth, scatter_rgb, density, mask=None,
+                      height_falloff=0.0, height=None):
+    """Return distance extinction, optionally reduced by registered height.
+
+    ``height`` is a registered H x W world-height array above a world datum.
+    Positive height attenuates the density by exp(-height_falloff * height).
+    """
     import numpy as np
 
     rgb, depth, mask = _inputs(rgb, depth, mask)
     density = _number(density, 'density', 0, 1e6)
+    height_falloff = _number(height_falloff, 'height_falloff', 0, 1e6)
+    if height_falloff:
+        if height is None:
+            raise ValueError('height is required when height_falloff is nonzero')
+        try:
+            height = np.asarray(height, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('height must be finite and registered to rgb') from exc
+        if height.shape != depth.shape or not np.isfinite(height).all():
+            raise ValueError('height must be finite and registered to rgb')
+    elif height is not None:
+        try:
+            height = np.asarray(height, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('height must be finite and registered to rgb') from exc
+        if height.shape != depth.shape or not np.isfinite(height).all():
+            raise ValueError('height must be finite and registered to rgb')
     try:
         scatter = np.asarray(scatter_rgb, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -92,7 +171,10 @@ def apply_aerial_haze(rgb, depth, scatter_rgb, density, mask=None):
     # complete extinction and is well-defined in the exponential.
     with np.errstate(over='ignore'):
         covered_depth = depth if mask is None else depth * mask
-        optical_depth = covered_depth * density
+        local_density = density
+        if height_falloff:
+            local_density = density * np.exp(-height_falloff * np.maximum(height, 0.0))
+        optical_depth = covered_depth * local_density
     transmittance = np.exp(-optical_depth)[..., None]
     scatter_weight = -np.expm1(-optical_depth)[..., None]
     result = (rgb.astype(np.float64) * transmittance + scatter * scatter_weight).astype(np.float32)

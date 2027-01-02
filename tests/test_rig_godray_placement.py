@@ -13,6 +13,7 @@ class SchemaMathGateTests(unittest.TestCase):
     def test_schema_math_registers_merged_suites_once(self):
         from test_rig_gate import GROUPS
         for suite in ('test_rig_godray_placement.py',
+                      'test_rig_camera3d_shifted_orthographic_rays.py',
                       'test_rig_cinematics3d_masked_grade_composite.py',
                       'test_rig_terrain_drainage_confluence_regression.py',
                       'test_rig_editor3d_commands.py',

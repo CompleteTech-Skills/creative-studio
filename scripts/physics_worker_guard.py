@@ -34,8 +34,9 @@ if os.name == 'posix':
     import fcntl
 
     # Fork must see both the descriptor and its registration, or neither. The
-    # host tracks both slot locks and both pipe writers. The launcher gets
-    # the worker lock via pass_fds and has its own registry when it forks.
+    # host tracks slot locks, pipe writers and prepared workspace descriptors.
+    # The launcher gets the worker lock via pass_fds and has its own registry
+    # when it forks.
     _fork_lock = threading.Lock()
     _host_fds = set()
 
@@ -133,7 +134,20 @@ def _above_stdio(fd):
     return moved
 
 
-def _close_host_fd(fd):
+def open_host_fd(path, flags, mode=0o600, *, dir_fd=None):
+    """Open a POSIX descriptor that even a fork without exec must drop."""
+    with _fork_lock:
+        fd = os.open(path, flags, mode, dir_fd=dir_fd)
+        try:
+            fd = _above_stdio(fd)
+            _host_fds.add(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+
+def close_host_fd(fd):
     with _fork_lock:
         _host_fds.remove(fd)
         os.close(fd)
@@ -226,7 +240,7 @@ def command_lock(path, **options):
     try:
         yield
     finally:
-        _close_host_fd(lock)
+        close_host_fd(lock)
 
 
 def hold_worker_lock(path, **options):
@@ -242,7 +256,7 @@ def drop_worker_lock(lock, path, *, timeout=2, **options):
     """
     if lock is None:
         return
-    _close_host_fd(lock)
+    close_host_fd(lock)
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -254,7 +268,7 @@ def drop_worker_lock(lock, path, *, timeout=2, **options):
                 return
             time.sleep(.002)
         else:
-            _close_host_fd(probe)
+            close_host_fd(probe)
             return
 
 
@@ -283,7 +297,7 @@ def _posix_worker(command, lock, stop, check_launch, options):
                      str(int('LC_CTYPE' in (options.get('env') or os.environ))), *command],
                     pass_fds=(watched, failed, lock), start_new_session=True, **options)
             finally:
-                _close_host_fd(failed)
+                close_host_fd(failed)
         finally:
             os.close(watched)
         if check_launch is not None:
@@ -307,7 +321,7 @@ def _posix_worker(command, lock, stop, check_launch, options):
                 stop(process)
         finally:
             # Also ends a worker whose Popen was interrupted before it returned.
-            _close_host_fd(alive)
+            close_host_fd(alive)
 
 
 def _group_has_live_members(group):

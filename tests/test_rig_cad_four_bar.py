@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from cad_kinematics_couplers import FourBarError, solve_four_bar
+from cad_kinematics_couplers import (CouplerError, FourBarError,
+                                     evaluate_angular_couplers, solve_four_bar)
+from cad_kinematics_contracts import validate_contract
+from rig_contracts import COORDINATES
 
 
 class FourBarTests(unittest.TestCase):
@@ -228,6 +231,115 @@ class FourBarTests(unittest.TestCase):
                      ((0, 0), (1, 0), 1, 1, 1, 0, 'left')]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 solve_four_bar(*args)
+
+
+class AngularCouplerTests(unittest.TestCase):
+    def assembly(self, joints, couplers):
+        evidence = {'source': 'procedural-fixture', 'reference': 'fixture', 'confidence': 1.0}
+        links = [{'id': name, 'name': name, 'part_id': name,
+                  'source': {'format': 'STEP', 'sha256': 'a' * 64},
+                  'mass_kg': 1, 'center_of_mass_m': [0, 0, 0]}
+                 for name in ['base'] + [f'link{i}' for i in range(len(joints))]]
+        joint_records = [{'schema_version': 1, 'kind': 'cad-joint', 'id': name,
+                          'type': 'revolute', 'parent': 'base', 'child': f'link{i}',
+                          'origin_m': [0, 0, 0], 'axis': [0, 0, 1],
+                          'limits': {'angular_rad': limits}, 'evidence': evidence}
+                         for i, (name, limits) in enumerate(joints)]
+        records = [{'schema_version': 1, 'kind': 'cad-coupler', 'id': ident, 'type': kind,
+                    'driver': driver, 'driven': driven, 'ratio': ratio, 'evidence': evidence}
+                   for ident, kind, driver, driven, ratio in couplers]
+        return {'schema_version': 1, 'kind': 'cad-assembly', 'id': 'fixture', 'name': 'Fixture',
+                'coordinate_system': COORDINATES, 'links': links, 'joints': joint_records,
+                'couplers': records,
+                'review': {'status': 'pending', 'evidence': [], 'uncertainties': []}}
+
+    def test_signed_gear_belt_branching_and_shuffled_order(self):
+        a = self.assembly([('input', [-20, 20]), ('reverse', [-20, 20]),
+                           ('belt', [-20, 20]), ('branch', [-20, 20])],
+                          [('belt-link', 'belt', 'reverse', 'belt', 0.5),
+                           ('branch-link', 'gear', 'input', 'branch', -3),
+                           ('reverse-link', 'gear', 'input', 'reverse', -2)])
+        validate_contract(a, 'cad-assembly')
+        expected = {'input': [0.5, -0.25], 'reverse': [-1, 0.5],
+                    'belt': [-0.5, 0.25], 'branch': [-1.5, 0.75]}
+        self.assertEqual(evaluate_angular_couplers(a, {'input': [0.5, -0.25]}), expected)
+        a['couplers'].reverse()
+        self.assertEqual(evaluate_angular_couplers(a, {'input': [0.5, -0.25]}), expected)
+
+    def test_explicit_phase_is_separate_and_two_stage_matches_demo(self):
+        from demonstrate_cad_assemblies import two_stage_gear_layout
+        from opencad_gears import spur_pair
+        teeth, angles = (12, 36, 15, 30), [-0.4, 0, 0.7]
+        layout = two_stage_gear_layout(0.002, teeth, angles, plane_spacing_m=0.01)
+        p1 = spur_pair(0.002, teeth[0], teeth[1])
+        p2 = spur_pair(0.002, teeth[2], teeth[3])
+        a = self.assembly([('input', [-20, 20]), ('middle', [-20, 20]),
+                           ('output', [-20, 20])],
+                          [('stage2', 'gear', 'middle', 'output', p2['ratio']),
+                           ('stage1', 'gear', 'input', 'middle', p1['ratio'])])
+        phases = {'stage1': p1['phase_rad'], 'stage2': p2['phase_rad']}
+        result = evaluate_angular_couplers(a, {'input': angles}, phase_offsets=phases)
+        for i, sample in enumerate(layout['rotations_rad']):
+            self.assertAlmostEqual(result['middle'][i], sample[1])
+            self.assertAlmostEqual(result['output'][i], sample[3])
+        self.assertNotIn('phase', a['couplers'][0])
+
+    def test_exact_limit_and_out_of_range_diagnostic(self):
+        a = self.assembly([('driver', [-5, 5]), ('driven', [-2, 2])],
+                          [('mesh', 'gear', 'driver', 'driven', -2)])
+        self.assertEqual(evaluate_angular_couplers(a, {'driver': [1]}),
+                         {'driver': [1], 'driven': [-2]})
+        with self.assertRaises(CouplerError) as caught:
+            evaluate_angular_couplers(a, {'driver': [0, 1, 1.1]})
+        self.assertEqual(caught.exception.code, 'angular_limit')
+        self.assertEqual(caught.exception.joint_id, 'driven')
+        self.assertEqual(caught.exception.sample_index, 2)
+
+    def test_supplied_joint_limits_with_and_without_couplers(self):
+        for couplers in ([], [('mesh', 'gear', 'input', 'branch', 0.5)]):
+            a = self.assembly([('input', [-20, 20]), ('branch', [-20, 20])], couplers)
+            with self.subTest(couplers=couplers):
+                self.assertEqual(evaluate_angular_couplers(a, {'input': [-20, 20]})['input'],
+                                 [-20, 20])
+                for angle in (-30, 30):
+                    with self.subTest(angle=angle):
+                        with self.assertRaises(CouplerError) as caught:
+                            evaluate_angular_couplers(a, {'input': [0, angle]})
+                        self.assertEqual((caught.exception.code, caught.exception.joint_id,
+                                          caught.exception.sample_index), ('angular_limit', 'input', 1))
+
+    def test_validated_piston_aim_is_unsupported(self):
+        a = self.assembly([('driver', [-2, 2]), ('driven', [-2, 2])],
+                          [('piston', 'gear', 'driver', 'driven', 1)])
+        a['joints'][0]['type'] = 'prismatic'
+        a['joints'][0]['limits'] = {'linear_m': [-2, 2]}
+        a['couplers'][0]['type'] = 'piston-aim'
+        del a['couplers'][0]['ratio']
+        validate_contract(a, 'cad-assembly')
+        with self.assertRaises(CouplerError) as caught:
+            evaluate_angular_couplers(a, {'driver': [0]})
+        self.assertEqual(caught.exception.code, 'unsupported_type')
+
+    def test_cycles_conflicting_drivers_missing_inputs_and_bound(self):
+        a = self.assembly([('a', [-100, 100]), ('b', [-100, 100]), ('c', [-100, 100])],
+                          [('ab', 'gear', 'a', 'b', -1), ('bc', 'belt', 'b', 'c', 2)])
+        with self.assertRaises(CouplerError) as caught:
+            evaluate_angular_couplers(a, {'a': [0], 'b': [0]})
+        self.assertEqual(caught.exception.code, 'conflicting_driver')
+        with self.assertRaises(CouplerError) as caught:
+            evaluate_angular_couplers(a, {'b': [0]})
+        self.assertEqual(caught.exception.code, 'missing_input')
+        cycle = self.assembly([('a', [-10, 10]), ('b', [-10, 10])],
+                              [('ab', 'gear', 'a', 'b', -1), ('ba', 'gear', 'b', 'a', -1)])
+        with self.assertRaises(CouplerError) as caught:
+            evaluate_angular_couplers(cycle, {'a': [0]})
+        self.assertEqual(caught.exception.code, 'cycle')
+        with self.assertRaises(CouplerError):
+            evaluate_angular_couplers(a, {'a': [0] * 10001}, max_samples=10000)
+        with self.assertRaises(CouplerError):
+            evaluate_angular_couplers(a, {'a': [0]}, max_samples=1)
+        with self.assertRaises(CouplerError):
+            evaluate_angular_couplers(a, {'a': [0]}, phase_offsets={'unknown': 0.5})
 
 
 if __name__ == '__main__':
