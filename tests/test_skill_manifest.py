@@ -205,6 +205,18 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertEqual(links.count('references/' + guide), 1)
         self.assertIn('python scripts/pbr_library_contracts.py validate --file', entries[0])
 
+    def test_foundations_keep_model_and_material_commands_with_their_guides(self):
+        foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        for label, command, guide in (
+            ('Models', 'model3d_optimization.py --help', 'model3d/optimization.md'),
+            ('Materials', 'pbr_library_contracts.py validate --file FILE', 'pbr-material-presets.md'),
+        ):
+            with self.subTest(label=label):
+                entries = [line for line in foundations.splitlines() if re.match(rf'- \*\*{label}:?\*\*', line)]
+                self.assertEqual(len(entries), 1)
+                self.assertIn(f'`python scripts/{command}`', entries[0])
+                self.assertIn('references/' + guide, local_links(entries[0]))
+
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
         self.assertIn('references/model3d/ply.md', local_links(models))

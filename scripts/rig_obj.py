@@ -107,6 +107,7 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
     current_object = None
     object_index = 0
     group_members = {}
+    has_vertex_payload = False
 
     def check_deadline():
         require(monotonic() < deadline, 'RIG_OBJ_TIMEOUT',
@@ -155,7 +156,11 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
             record = line.partition('#')[0].lstrip()
             fields = record.split()
         else:
+            # ZBrush stores vertex colors in #MRGB comments. Report them to
+            # consumers that require position-only vertices.
             fields = shlex.split(line, comments=True)
+            if not fields and line.split(maxsplit=1)[:1] == ['#MRGB']:
+                has_vertex_payload = True
         if not fields:continue
         key, values = fields[0], fields[1:]
         if geometry_only:
@@ -170,6 +175,8 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
                 require(values in (['off'], ['0']), 'RIG_OBJ_RECORD',
                         'Provide explicit normals and disable smoothing groups.')
         if key == 'v':
+            if len(values) > 3:
+                has_vertex_payload = True
             vertices.append(numbers(values, 3));require(len(vertices) <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'OBJ vertex budget exceeded.')
         elif key == 'vt':uv.append(numbers(values, 2))
         elif key == 'vn':normals.append(numbers(values, 3))
@@ -258,6 +265,8 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
     report.update(import_format='.obj', scale_conversion=scale, preserved_existing_rig=False, preserved_animation_clips=0,
                   source_sha256=hashlib.sha256(entry_bytes).hexdigest(), warnings=['OBJ imports geometry/materials only; skeletons and animations are not present in this format.',
                     'Planar simple polygons are ear-clipped; OBJ bottom-left UVs are converted to glTF top-left UVs.'])
+    if has_vertex_payload:
+        report['obj_has_vertex_payload'] = True
     return ImportedModel(geometry, list(dict.fromkeys(dependencies)), report=report)
 
 
