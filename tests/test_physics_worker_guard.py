@@ -242,7 +242,8 @@ class PosixWorkerTests(WorkerGuardCase):
         return command
 
     def workspaces(self):
-        return [path.name for path in self.temp.iterdir() if not path.name.startswith('hatch-physics-workers-')]
+        return [path.name for path in self.temp.iterdir()
+                if not path.name.startswith('hatch-physics-workers-')]
 
     def test_termination_signals_clean_up_and_stay_visible_in_the_exit_code(self):
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
@@ -268,13 +269,15 @@ import physics_backends as physics
 import physics_worker_guard as guard
 
 destination, phase, signame = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-mkdir, mkdtemp, resolve = os.mkdir, tempfile.mkdtemp, Path.resolve
+mkdir, reserve = os.mkdir, physics.reserve
 def terminate():
     (destination.parent / 'signal-sent').touch()
     os.kill(os.getpid(), getattr(signal, signame))
 
 def make_stage(name, *args, **kwargs):
     mkdir(name, *args, **kwargs)
+    if phase == 'workspace created' and str(name).startswith('hatch-physics-prepared-'):
+        terminate()
     if phase in ('stage created', 'export stage created') and str(name).startswith(stage_prefix):
         # Interrupt before private_stage_fd has even opened the directory.
         mkdir(name + '/marker', dir_fd=kwargs['dir_fd'])
@@ -285,16 +288,11 @@ stage_prefix = '.physics-export-' if phase == 'export stage created' else '.phys
 os.supports_dir_fd = os.supports_dir_fd | {make_stage}
 os.mkdir = make_stage
 
-def make_directory(*args, **kwargs):
-    path = mkdtemp(*args, **kwargs)
-    if phase == 'workspace created' and Path(path).name.startswith('hatch-physics-prepared-'):
+def reserve_workspace(*args, **kwargs):
+    workspace = reserve(*args, **kwargs)
+    if phase == 'workspace reserved':
         terminate()
-    return path
-
-def resolve_directory(path, *args, **kwargs):
-    if phase == 'workspace resolved' and path.name.startswith('hatch-physics-prepared-'):
-        terminate()
-    return resolve(path, *args, **kwargs)
+    return workspace
 
 def on_return(frame, event, value):
     if (event == 'return' and frame.f_code.co_name in ('prepare', '_prepare')
@@ -310,8 +308,7 @@ def admit_fixture(root, world, project_manifest):
     return bundle, {}, sum(r['vertices'] for r in resources), sum(r['triangles'] for r in resources)
 
 physics._source_admission = admit_fixture
-tempfile.mkdtemp = make_directory
-Path.resolve = resolve_directory
+physics.reserve = reserve_workspace
 physics.BlenderBackend._discover = lambda self: {}
 sys.argv = [physics.__file__, 'demo', str(destination)]
 with guard.end_on_signals():
@@ -343,7 +340,7 @@ with guard.end_on_signals():
         physics.main()
 '''
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            for phase in ('stage created', 'workspace created', 'workspace resolved',
+            for phase in ('stage created', 'workspace created', 'workspace reserved',
                           'workspace handed off', 'stage populated', 'stage cleanup', 'export stage created'):
                 with self.subTest(signal=number.name, phase=phase):
                     case = self.work / f'{number.name}-{phase}'
