@@ -430,6 +430,62 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             'test_vfx_volumetrics_acceptance.py',
         )
 
+    def test_acoustic_and_editor_commands_share_schema_math(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_acoustic_raytrace.py', 'test_rig_editor3d_commands.py'):
+            with self.subTest(filename=filename):
+                self.assertEqual(groups['schema-math'].count(filename), 1)
+
+    def test_acoustic_and_drainage_confluence_share_schema_math(self):
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_acoustic_raytrace.py',
+            'test_rig_terrain_drainage_confluence_regression.py',
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(patterns.count(filename), 1)
+
+    def test_acoustic_and_masked_grade_share_schema_math(self):
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_acoustic_raytrace.py',
+            'test_rig_cinematics3d_masked_grade_composite.py',
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(patterns.count(filename), 1)
+
+    def test_acoustic_and_shifted_rays_share_schema_math(self):
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_acoustic_raytrace.py',
+            'test_rig_camera3d_shifted_orthographic_rays.py',
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(patterns.count(filename), 1)
+
+    def test_acoustic_and_robotics_sim_bridge_share_schema_math(self):
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_acoustic_raytrace.py',
+            'test_rig_robotics_sim_bridge_acceptance.py',
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(patterns.count(filename), 1)
+
+    def test_acoustic_raytrace_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        filename = 'test_rig_acoustic_raytrace.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            gates = [gate for gate, files in GROUPS.items() for name in files if name == filename]
+            self.assertEqual(gates, ['schema-math'])
+            self.assertIn(filename, regression_modules('all'))
+            self.assertNotIn(filename, regression_modules('2d'))
+            self.assertNotIn('test_acoustic_raytrace.py', regression_modules('2d'))
+
     def test_robotics_sim_bridge_and_merged_gate_entries_stay_isolated(self):
         from unittest.mock import patch
 
