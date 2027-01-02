@@ -289,8 +289,18 @@ class ContinuityInspectionTests(unittest.TestCase):
         rig.manifest['limits']['source_bytes'] = original_limit
         save_rig(rig, operation='fixture-source-limit')
         assert_admitted(self.native_request(rig.root))
+        path = rig.root / 'rig.json'
+        active = path.read_bytes()
         rig.manifest['limits']['source_bytes'] = original_limit - 1
-        save_rig(rig, operation='fixture-source-limit-one-byte-below')
+        with self.assertRaises(RigError) as below:
+            save_rig(rig, operation='fixture-source-limit-one-byte-below')
+        self.assertEqual(below.exception.report['code'], 'RIG_LIMIT_BINARY')
+        self.assertEqual(path.read_bytes(), active)
+
+        # Simulate an externally lowered limit that the writer refuses to publish.
+        invalid = json.loads(active)
+        invalid['limits']['source_bytes'] = original_limit - 1
+        path.write_text(json.dumps(invalid), encoding='utf-8')
         assert_rejected(self.native_request(rig.root))
 
     def test_saved_rig_capture_retains_aggregate_closure_limits(self):

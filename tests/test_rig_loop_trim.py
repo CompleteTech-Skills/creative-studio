@@ -510,3 +510,49 @@ class RootMotionTests(unittest.TestCase):
             bad['track']['values'] = values
             with self.subTest(values=values), self.assertRaises(RigError):
                 restore_root_motion(self.rig, stationary, bad)
+
+    def test_aligned_cubic_rotation_preserves_fractional_loop_and_root_motion(self):
+        duration = Fraction(1, 3)
+        rotation = dict(schema_version=1, target='b1', path='rotation',
+                        interpolation='CUBICSPLINE', times=[0, duration],
+                        values=[[0., 0., 0., 1.], [0., 0., 0., -1.]],
+                        in_tangents=[[0.] * 4, [0.] * 4],
+                        out_tangents=[[0.] * 4, [0.] * 4])
+        self.track.update(times=[0, duration], values=[[0., 0., 0.], [1., 0., 0.]])
+        self.clip.update(duration=duration, loop=True, tracks=[self.track, rotation])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        restored = restore_root_motion(self.rig, *json.loads(json.dumps([stationary, motion])))
+        for name, clip in (('original', self.clip), ('stationary', stationary), ('restored', restored)):
+            with self.subTest(clip=name):
+                at_boundary = evaluate_animation(self.rig, clip, 1, loop=True)
+                self.assertEqual((at_boundary['cycle'], at_boundary['time']), (3, 0.))
+                self.assertEqual(at_boundary['root_motion'][0], 0. if name == 'stationary' else 3.)
+                np.testing.assert_array_equal(at_boundary['pose']['bones']['b1']['rotation'], [0., 0., 0., 1.])
+                for sample_time in (1.5, np.float32(1.5)):
+                    mid = evaluate_animation(self.rig, clip, sample_time, loop=True)
+                    self.assertEqual(mid['cycle'], 4)
+                    np.testing.assert_array_equal(mid['pose']['bones']['b1']['rotation'], [0., 0., 0., 1.])
+        # Authored cubic rotations with Decimal keys and tangents must match JSON precision.
+        authored = dict(schema_version=1, target='b1', path='rotation',
+                        interpolation='CUBICSPLINE', rotation_signs='authored',
+                        times=[Decimal('0'), Decimal('0.5'), Decimal('1')],
+                        values=[[0., 0., 0., 1.], [0., 0., .6, .8], [0., 0., 0., 1.]],
+                        in_tangents=[[0., 0., Decimal('0.1'), 0.]] * 3,
+                        out_tangents=[[0., 0., Fraction(1, 5), 0.]] * 3)
+        self.track.update(times=[0., 1.], values=[[0., 0., 0.], [1., 0., 0.]])
+        self.clip.update(duration=1., loop=False, tracks=[self.track, authored])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        restored = restore_root_motion(self.rig, *json.loads(json.dumps([stationary, motion])))
+        np.testing.assert_array_equal(
+            evaluate_animation(self.rig, restored, .25)['pose']['bones']['b1']['rotation'],
+            evaluate_animation(self.rig, self.clip, .25)['pose']['bones']['b1']['rotation'])
+        # Unsafe aligned cubic rotation segments are rejected during extraction.
+        unsafe = dict(schema_version=1, target='b1', path='rotation',
+                      interpolation='CUBICSPLINE', times=[0., 1.],
+                      values=[[0., 0., 0., 1.], [0., 0., 0., -1.]],
+                      in_tangents=[[0.] * 4, [0., 0., 0., -4.]],
+                      out_tangents=[[0., 0., 0., -4.], [0.] * 4])
+        self.clip['tracks'] = [self.track, unsafe]
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_QUATERNION')

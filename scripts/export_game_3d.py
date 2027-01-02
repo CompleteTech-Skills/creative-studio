@@ -20,7 +20,7 @@ from rig_contracts import DEFAULT_LIMITS
 from rig_errors import atomic_bytes, object_hash, safe_path
 from rig_gltf import extras_object, read_gltf
 from rig_load_limits import LoadBudget, effective_limits
-from rig_models import load_rig, rig_signature
+from rig_models import load_rig, rig_signature, with_rotation_signs
 from rig_validation import validate_rig
 
 TARGETS = ('godot4', 'unity', 'unreal')
@@ -43,7 +43,11 @@ def _saved_root_motion(rig):
         clip_id = descriptor['id']
         path = safe_path(rig.root, descriptor['path'], exists=True)
         saved = budget.json(path, expected_hash=descriptor['sha256'])
-        if (object_hash(saved) != object_hash(rig.clips[clip_id])
+        # Unmarked files predate alignment. New tracks can remain unmarked
+        # in memory because save_rig writes the policy only to its copy.
+        saved = with_rotation_signs(saved, 'authored')
+        current = with_rotation_signs(rig.clips[clip_id], 'aligned')
+        if (object_hash(saved) != object_hash(current)
                 or saved['id'] != clip_id or saved['version'] != descriptor['version']):
             raise ValueError('Clip contents differ from saved clips')
         motions[clip_id] = saved['root_motion']
