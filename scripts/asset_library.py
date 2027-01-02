@@ -993,10 +993,20 @@ class AssetLibrary:
         if not self.storage:
             return dict(durable=False, state='legacy-sqlite', migration='upgrade_storage')
         manifests, blobs, annotations, snapshot = self.storage.materialize()
+        quota = self.storage.quota_status()
         with _typed_io('Canonical staging inventory could not be scanned'):
             abandoned = len(list((self.storage.root / 'staging').iterdir()))
         return dict(durable=True, snapshot=snapshot, versions=len(manifests),
                     blobs=len(blobs), bytes=sum(map(len, blobs.values())),
+                    payload_bytes=quota['payload_bytes'],
+                    unreachable_bytes=quota['unreachable_bytes'],
+                    record_count=quota['record_count'],
+                    record_bytes=quota['record_bytes'],
+                    payload_limit=quota['payload_limit'],
+                    payload_remaining=quota['payload_remaining'],
+                    record_limit=quota['record_limit'],
+                    record_bytes_limit=quota['record_bytes_limit'],
+                    record_bytes_remaining=quota['record_bytes_remaining'],
                     abandoned_staging=abandoned)
 
     def storage_status(self):

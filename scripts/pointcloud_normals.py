@@ -1,10 +1,14 @@
-"""Sparse voxel downsampling for native, meter-space PLY point clouds.
+"""Bounded processing for native, meter-space PLY point clouds.
 
 ``voxel_downsample(mesh, voxel_size_m)`` returns a new Mesh. Cells are ordered
 lexicographically by signed integer coordinates. COLOR_0 is averaged in native
 linear RGBA space; input normals are normalized before averaging. A cell whose
 mean normal has length at most 1e-12 is rejected, since it has no stable direction.
 Other attributes and morphs are rejected rather than silently discarded.
+
+``nearest_neighbors`` uses a sparse spatial hash and stable distance/index ties.
+``statistical_outlier_removal`` compares each point's mean k-neighbor distance
+with the cloud mean plus a requested multiple of the population standard deviation.
 
 The caller must convert PLY units to meters first. The conservative scratch budget
 includes the output and is charged per input point, independent of cloud extent.
@@ -203,3 +207,169 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
             result['COLOR_0'][i] = _attribute_mean(attrs['COLOR_0'], rows, _linear_color)
     return replace(mesh, positions=points,
                    triangles=np.empty((0, 3), dtype=np.int64), attributes=result)
+
+
+MAX_SEARCH_WORK = 25_000_000
+_NEIGHBOR_BYTES_PER_POINT = 1536
+
+
+def _positions_array(positions, *, max_scratch_bytes):
+    try:
+        count = len(positions)
+    except TypeError:
+        raise ValueError('positions must be a nonempty Nx3 array') from None
+    if count < 2 or count > LIMITS['vertices']:
+        raise ValueError('positions must contain between two and the vertex limit')
+    if _SCRATCH_OVERHEAD + count * _NEIGHBOR_BYTES_PER_POINT > max_scratch_bytes:
+        raise ValueError('point cloud exceeds scratch budget')
+    result = _matrix(positions, count, 3, 'positions must be a nonempty numeric Nx3 array')
+    points = np.asarray(result, dtype=np.float64)
+    if points.shape != (count, 3) or not np.isfinite(points).all():
+        raise ValueError('positions must be finite and representable as float64')
+    return points
+
+
+def _cell_of(point, origin, width):
+    return tuple(math.floor((float(point[axis]) - origin[axis]) / width) for axis in range(3))
+
+
+def _surface_cells(center, radius, bounds):
+    """Yield the clipped shell of a cube, without scanning its interior again."""
+    low = tuple(max(bounds[0][axis], center[axis] - radius) for axis in range(3))
+    high = tuple(min(bounds[1][axis], center[axis] + radius) for axis in range(3))
+    if any(low[axis] > high[axis] for axis in range(3)):
+        return
+    for x in range(low[0], high[0] + 1):
+        for y in range(low[1], high[1] + 1):
+            for z in range(low[2], high[2] + 1):
+                if max(abs(x - center[0]), abs(y - center[1]), abs(z - center[2])) == radius:
+                    yield (x, y, z)
+
+
+def nearest_neighbors(positions, k: int, *, max_scratch_bytes: int = MAX_SCRATCH_BYTES,
+                      max_search_work: int = MAX_SEARCH_WORK):
+    """Return the k nearest other point indices and Euclidean distances per row.
+
+    Equal distances are ordered by source index. Only the query's own index is
+    excluded, so coincident points remain valid zero-distance neighbors. Search
+    uses bounded spatial-hash shells; the work ceiling counts both cell probes
+    and point distance evaluations.
+    """
+    if type(max_scratch_bytes) is not int or not 0 < max_scratch_bytes <= MAX_SCRATCH_BYTES:
+        raise ValueError('invalid scratch budget')
+    if type(max_search_work) is not int or not 0 < max_search_work <= MAX_SEARCH_WORK:
+        raise ValueError('invalid search work budget')
+    points = _positions_array(positions, max_scratch_bytes=max_scratch_bytes)
+    count = len(points)
+    if type(k) is not int or not 1 <= k < count:
+        raise ValueError('k must be an integer between one and point count minus one')
+    if _SCRATCH_OVERHEAD + count * (_NEIGHBOR_BYTES_PER_POINT + 16 * k) > max_scratch_bytes:
+        raise ValueError('neighborhood output exceeds scratch budget')
+    if count * k > max_search_work:
+        raise ValueError('nearest-neighbor search exceeds work budget')
+
+    minimum = tuple(float(x) for x in np.min(points, axis=0))
+    maximum = tuple(float(x) for x in np.max(points, axis=0))
+    extents = tuple(maximum[i] - minimum[i] for i in range(3))
+    if not all(math.isfinite(x) for x in extents):
+        raise ValueError('position range cannot be searched safely')
+    # A cube-root scale keeps the occupied grid shallow even for sparse clouds.
+    # Keep the scale relative to the cloud so small meter-space scans still split.
+    span = max(extents)
+    width = span / max(1, math.ceil(count ** (1 / 3))) if span else 1.0
+    if width == 0:
+        width = span
+    cells = {}
+    cell_rows = []
+    for i, point in enumerate(points):
+        cell = _cell_of(point, minimum, width)
+        cells.setdefault(cell, []).append(i)
+        cell_rows.append(cell)
+    bounds = (tuple(min(cell[a] for cell in cells) for a in range(3)),
+              tuple(max(cell[a] for cell in cells) for a in range(3)))
+    indices = np.empty((count, k), dtype=np.int64)
+    distances = np.empty((count, k), dtype=np.float64)
+    work = 0
+
+    for query, point in enumerate(points):
+        center = cell_rows[query]
+        best = []
+        max_radius = max(max(center[a] - bounds[0][a], bounds[1][a] - center[a]) for a in range(3))
+        for radius in range(max_radius + 1):
+            for cell in _surface_cells(center, radius, bounds):
+                work += 1
+                if work > max_search_work:
+                    raise ValueError('nearest-neighbor search exceeds work budget')
+                for candidate in cells.get(cell, ()):
+                    if candidate == query:
+                        continue
+                    work += 1
+                    if work > max_search_work:
+                        raise ValueError('nearest-neighbor search exceeds work budget')
+                    delta = points[candidate] - point
+                    distance = math.hypot(float(delta[0]), float(delta[1]), float(delta[2]))
+                    if not math.isfinite(distance):
+                        raise ValueError('point distance exceeds float64 range')
+                    best.append((distance, candidate))
+            if len(best) >= k:
+                best.sort(key=lambda item: (item[0], item[1]))
+                best = best[:k]
+                # Any point in an unvisited cell lies at least this far away.
+                local = tuple((float(point[a]) - minimum[a]) / width - center[a] for a in range(3))
+                outside = min(min((radius + 1 - local[a]) * width,
+                                  (radius + local[a]) * width) for a in range(3))
+                # Equality still needs inspection because an unvisited point can
+                # tie the distance and win by its lower source index.
+                if best[-1][0] < outside:
+                    break
+            if radius == max_radius:
+                if len(best) < k:
+                    raise ValueError('not enough distinct neighbor indices')
+                best.sort(key=lambda item: (item[0], item[1]))
+                best = best[:k]
+                break
+        indices[query] = [item[1] for item in best]
+        distances[query] = [item[0] for item in best]
+    return indices, distances
+
+
+def statistical_outlier_removal(mesh: Mesh, k: int, std_ratio: float, *,
+                                max_scratch_bytes: int = MAX_SCRATCH_BYTES,
+                                max_search_work: int = MAX_SEARCH_WORK):
+    """Return ``(retained_mesh, source_indices)`` after global k-distance SOR.
+
+    A point is retained when its mean distance to its k nearest other points is
+    no greater than the global mean plus ``std_ratio`` population deviations.
+    The returned indices are increasing and every per-point attribute stays aligned.
+    """
+    if (isinstance(std_ratio, (bool, np.bool_))
+            or not isinstance(std_ratio, (int, float, np.integer, np.floating))
+            or not np.isfinite(std_ratio) or std_ratio < 0):
+        raise ValueError('std_ratio must be finite and nonnegative')
+    if (not isinstance(mesh, Mesh) or not isinstance(mesh.triangles, np.ndarray)
+            or mesh.triangles.shape != (0, 3)):
+        raise ValueError('a point cloud must have zero triangles')
+    if (mesh.morphs or mesh.morph_defaults or len(mesh.attributes) > 2
+            or any(name not in ('NORMAL', 'COLOR_0') for name in mesh.attributes)):
+        raise ValueError('unsupported point cloud attributes or morphs')
+    points = _positions_array(mesh.positions, max_scratch_bytes=max_scratch_bytes)
+    count = len(points)
+    for name, width in (('NORMAL', 3), ('COLOR_0', 4)):
+        if name in mesh.attributes:
+            _matrix(mesh.attributes[name], count, width, 'invalid ' + name)
+    indices, distances = nearest_neighbors(points, k, max_scratch_bytes=max_scratch_bytes,
+                                           max_search_work=max_search_work)
+    means = np.asarray([math.fsum(float(value) / k for value in row) for row in distances],
+                       dtype=np.float64)
+    mean = math.fsum(float(value) / count for value in means)
+    deviations = [abs(float(value) - mean) for value in means]
+    deviation_scale = max(deviations, default=0.0)
+    spread = (deviation_scale * math.sqrt(math.fsum((value / deviation_scale) ** 2
+                                                    for value in deviations) / count)
+              if deviation_scale else 0.0)
+    threshold = mean + float(std_ratio) * spread
+    selected = np.flatnonzero(means <= threshold).astype(np.int64)
+    attributes = {name: np.asarray(value)[selected].copy() for name, value in mesh.attributes.items()}
+    result = replace(mesh, positions=points[selected].copy(),
+                     triangles=np.empty((0, 3), dtype=np.int64), attributes=attributes)
+    return result, selected
