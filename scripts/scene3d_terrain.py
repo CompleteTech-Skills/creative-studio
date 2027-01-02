@@ -152,7 +152,8 @@ class Heightfield:
         return self
 
 
-def scatter(terrain, total, spacing=1, seed=0, max_slope=30, exclusions=(), retries=50, clearance=0):
+def scatter(terrain, total, spacing=1, seed=0, max_slope=30, exclusions=(), retries=50, clearance=0,
+            footprint=False):
     """Poisson-like rejection sampling with grid broad phase and bounded failure."""
     count(total,'placement count',0,10000);positive(spacing,'spacing');count(retries,'retries',1,1000)
     require(type(seed) is int and 0<=seed<2**32 and type(max_slope) in (int,float) and 0<=max_slope<=90,'Invalid placement seed/slope.')
@@ -161,14 +162,24 @@ def scatter(terrain, total, spacing=1, seed=0, max_slope=30, exclusions=(), retr
         require(isinstance(rect,(list,tuple)) and len(rect)==4 and all(_finite_number(x) for x in rect) and rect[0]<=rect[2] and rect[1]<=rect[3],'Invalid exclusion rectangle.')
     require(type(clearance) in (int,float) and 0<=clearance<min(terrain.width,terrain.depth)/2 and math.isfinite(clearance),
             'Invalid placement clearance.')
+    require(type(footprint) is bool,'Placement footprint must be boolean.')
     require(spacing>=2*clearance,'Spacing must accommodate the complete prop footprint.')
     rng=random.Random(seed);grid={};points=[]
     for _ in range(min(total*retries,200000)):
         if len(points)==total: break
         x=rng.uniform(-terrain.width/2+clearance,terrain.width/2-clearance);z=rng.uniform(-terrain.depth/2+clearance,terrain.depth/2-clearance)
         if any(a-clearance<=x<=c+clearance and b-clearance<=z<=d+clearance for a,b,c,d in exclusions): continue
-        sample=terrain.sample(x,z)
-        if sample['slope']>max_slope:continue
+        # Custom props check the conservative square enclosing their footprint.
+        # The default trunk-and-crown path keeps its historical origin-only test.
+        slope_samples=[(x,z)]
+        if footprint:
+            corner_offset=clearance
+            slope_samples.extend((x+dx,z+dz) for dx,dz in (
+                (-corner_offset,-corner_offset),(-corner_offset,corner_offset),
+                (corner_offset,-corner_offset),(corner_offset,corner_offset)))
+        samples=[terrain.sample(sx,sz) for sx,sz in slope_samples]
+        if any(sample['slope']>max_slope for sample in samples):continue
+        sample=samples[0]
         key=(math.floor(x/spacing),math.floor(z/spacing))
         if any((x-p[0])**2+(z-p[2])**2<spacing**2 for dx in (-1,0,1) for dz in (-1,0,1)
                for p in grid.get((key[0]+dx,key[1]+dz),())):continue
