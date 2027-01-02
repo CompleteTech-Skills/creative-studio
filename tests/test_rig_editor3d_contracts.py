@@ -31,6 +31,7 @@ from editor3d_adapters import (euler_to_quaternion, frame_time,
     quaternion_to_euler, transform_to_blender, validate_api_request,
     verify_native_reference)
 from rig_errors import RigError
+import editor3d_selection
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / 'examples/editor3d-contracts'
@@ -1025,3 +1026,124 @@ class MergedNativeOwnerRegressions(unittest.TestCase):
                     media_type='application/json'))
                 with self.assertRaises(RigError):
                     verify_native_reference(reference, root)
+
+
+class EditorSelectionTests(unittest.TestCase):
+    def state(self):
+        project, scenes, nodes, _, _ = EditorContractTests().bundle()
+        session = example('session')
+        return project, scenes, nodes, session
+
+    def node(self, ident, parent=None, order=0, *, selectable=True, locked=False,
+             collections=()):
+        value = example('node')
+        value.update(id=ident, native_node_id='native-' + ident, parent=parent,
+            sibling_order=order, selectable=selectable, locked=locked,
+            collections=list(collections))
+        return value
+
+    def apply(self, operation, ids=(), collection_id=None):
+        project, scenes, nodes, session = self.state()
+        nodes[:] = [self.node('root', order=0), self.node('left', 'root', 0,
+            collections=['shared']), self.node('right', 'root', 1,
+            collections=['shared']), self.node('locked', 'root', 2, locked=True),
+            self.node('hidden', 'root', 3, selectable=False)]
+        scenes[0]['collections'] = ['default', 'shared']
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        session['base_project_sha256'] = contract_hash(project)
+        session['selection'] = ['left']
+        result = editor3d_selection.select(project, scenes, nodes, session,
+            operation, node_ids=ids, collection_id=collection_id)
+        return result, session
+
+    def test_replace_add_toggle_clear_and_repeated_clicks_are_deterministic(self):
+        result, original = self.apply('replace', ['right', 'left'])
+        self.assertEqual(result['selection'], ['left', 'right'])
+        self.assertEqual(original['selection'], ['left'])
+        result, _ = self.apply('add', ['right', 'left'])
+        self.assertEqual(result['selection'], ['left', 'right'])
+        result, _ = self.apply('toggle', ['left'])
+        self.assertEqual(result['selection'], [])
+        result, _ = self.apply('toggle', ['right'])
+        self.assertEqual(result['selection'], ['left', 'right'])
+        project, scenes, nodes, _session = self.state()
+        nodes[:] = [self.node('root', order=0), self.node('left', 'root', 0,
+            collections=['shared']), self.node('right', 'root', 1,
+            collections=['shared']), self.node('locked', 'root', 2, locked=True),
+            self.node('hidden', 'root', 3, selectable=False)]
+        scenes[0]['collections'] = ['default', 'shared']
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        result = editor3d_selection.select(project, scenes, nodes, result,
+            'toggle', node_ids=['right'])
+        self.assertEqual(result['selection'], ['left'])
+        result, _ = self.apply('clear')
+        self.assertEqual(result['selection'], [])
+
+    def test_collection_selects_all_selectable_members_across_shared_collection(self):
+        result, _ = self.apply('collection', collection_id='shared')
+        self.assertEqual(result['selection'], ['left', 'right'])
+
+    def test_add_and_toggle_preserve_existing_nonselectable_selection(self):
+        project, scenes, nodes, session = self.state()
+        nodes[:] = [self.node('root'), self.node('left', 'root', 0),
+                    self.node('hidden', 'root', 1, selectable=False)]
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        session['base_project_sha256'] = contract_hash(project)
+        session['selection'] = ['hidden']
+        added = editor3d_selection.select(project, scenes, nodes, session,
+            'add', node_ids=['left'])
+        self.assertEqual(added['selection'], ['left', 'hidden'])
+        toggled = editor3d_selection.select(project, scenes, nodes, session,
+            'toggle', node_ids=['left'])
+        self.assertEqual(toggled['selection'], ['left', 'hidden'])
+
+    def test_locked_nodes_remain_selectable_and_nonselectable_nodes_do_not(self):
+        result, _ = self.apply('replace', ['locked'])
+        self.assertEqual(result['selection'], ['locked'])
+        with self.assertRaises(RigError):
+            self.apply('replace', ['hidden'])
+
+    def test_foreign_ids_reject_atomically_and_empty_scene_clears(self):
+        project, scenes, nodes, session = self.state()
+        session['selection'] = []
+        original = deepcopy(session)
+        with self.assertRaises(RigError):
+            editor3d_selection.select(project, scenes, nodes, session,
+                'add', node_ids=['node', 'foreign'])
+        self.assertEqual(session, original)
+        scenes[0]['nodes'] = []
+        nodes.clear()
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        session['base_project_sha256'] = contract_hash(project)
+        self.assertEqual(editor3d_selection.select(project, scenes, nodes, session,
+            'clear')['selection'], [])
+        self.assertIsNone(editor3d_selection.hierarchy_neighbor(
+            project, scenes, nodes, session, 'next'))
+
+    def test_stale_session_and_scene_switch_are_checked(self):
+        project, scenes, nodes, session = self.state()
+        stale = deepcopy(session); stale['base_revision'] += 1
+        with self.assertRaises(RigError):
+            editor3d_selection.select(project, scenes, nodes, stale, 'clear')
+        second = deepcopy(scenes[0]); second['id'] = 'second-scene'
+        scenes.append(second)
+        foreign = self.node('other-scene'); foreign['scene_id'] = 'second-scene'
+        nodes.append(foreign)
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        session['base_project_sha256'] = contract_hash(project)
+        with self.assertRaises(RigError):
+            editor3d_selection.select(project, scenes, nodes, session,
+                'replace', node_ids=['other-scene'])
+
+    def test_hierarchy_next_previous_uses_sibling_order_and_stable_ids(self):
+        project, scenes, nodes, session = self.state()
+        nodes[:] = [self.node('root'), self.node('z-child', 'root', 1),
+                    self.node('a-child', 'root', 1)]
+        project, scenes, nodes, _, _ = rehash_bundle(project, scenes, nodes, [], [])
+        session['base_project_sha256'] = contract_hash(project)
+        session['selection'] = ['a-child']
+        self.assertEqual(editor3d_selection.hierarchy_neighbor(
+            project, scenes, nodes, session, 'next'), 'z-child')
+        session['selection'] = ['z-child']
+        self.assertEqual(editor3d_selection.hierarchy_neighbor(
+            project, scenes, nodes, session, 'previous'), 'a-child')
