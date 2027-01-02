@@ -64,7 +64,7 @@ def plan(recipe):
                 'Primitive requires a text kind and dimensions object.')
         add('mesh',primitive(p['kind'],**p['dimensions']))
     elif kind=='terrain':
-        allowed={'width','depth','resolution','elevation','max_slope','heights','smooth','paths','scatter_count','spacing','scatter_slope','exclusions','mask','mask_target','elevation_edits','lod_strides','planar_uv'}
+        allowed={'width','depth','resolution','elevation','max_slope','heights','smooth','paths','scatter_count','spacing','scatter_slope','exclusions','mask','mask_target','elevation_edits','lod_strides','planar_uv','scatter_primitive'}
         require(not set(p)-allowed,'Unknown terrain parameter.')
         planar_uv=p.get('planar_uv',False)
         require(type(planar_uv) is bool,'Terrain planar_uv must be boolean.')
@@ -84,12 +84,40 @@ def plan(recipe):
         require(isinstance(strides,list) and len(strides)<=4 and all(type(v) is int for v in strides) and len(set(strides))==len(strides),'Terrain supports up to four distinct integer LOD strides.')
         objects[-1]['lods']=[terrain.lod_mesh(stride,planar_uv=planar_uv) for stride in strides]
         total=count(p.get('scatter_count',0),'scatter count',0,10000)
-        positions=[] if total==0 else scatter(terrain,total,spacing=p.get('spacing',1.3),seed=recipe['seed'],clearance=.65,
-                        max_slope=p.get('scatter_slope',30),exclusions=p.get('exclusions',()))
+        custom='scatter_primitive' in p
+        if custom:
+            prop=p['scatter_primitive']
+            require(isinstance(prop,dict) and set(prop)=={'kind','dimensions'} and isinstance(prop['kind'],str)
+                    and isinstance(prop['dimensions'],dict),'Scatter primitive needs a text kind and dimensions object.')
+            prop_mesh=primitive(prop['kind'],**prop['dimensions'])
+            prop_mesh.validate()
+            # Bound the full local XZ rectangle by its farthest corner, so the
+            # scalar terrain sampler clearance conservatively covers any shape.
+            bounds=prop_mesh.bounds
+            lo,hi=bounds['minimum'],bounds['maximum']
+            clearance=math.hypot(max(abs(lo[0]),abs(hi[0])),max(abs(lo[2]),abs(hi[2])))
+            prop_meshes=[prop_mesh]
+        else:
+            # Keep the historical two-mesh tree and its exact placement contract.
+            prop_meshes=[primitive('cylinder',radius=.12,height=1.2,segments=8),
+                         primitive('cone',radius=.65,height=1.6,segments=8)]
+            clearance=.65
+        nodes_per_prop=len(prop_meshes)
+        require(len(objects)+total*nodes_per_prop<=recipe['budget'],
+                'Generator node budget exceeded.','SCENE3D_LAYOUT')
+        base_triangles=sum(len(mesh.triangles) for o in objects for mesh in [o['mesh'],*o.get('lods',[])])
+        prop_triangles=sum(len(mesh.triangles) for mesh in prop_meshes)
+        require(base_triangles+total*prop_triangles<=200000,'Aggregate triangle budget exceeded.')
+        positions=[] if total==0 else scatter(terrain,total,spacing=p.get('spacing',1.3),seed=recipe['seed'],clearance=clearance,
+                        max_slope=p.get('scatter_slope',30),exclusions=p.get('exclusions',()),footprint=custom)
         for i,position in enumerate(positions):
-            # Reusable low-polygon tree: actual trunk and crown meshes, separately editable.
-            add(f'trunk-{i}',primitive('cylinder',radius=.12,height=1.2,segments=8),[position[0],position[1]+.6,position[2]])
-            add(f'crown-{i}',primitive('cone',radius=.65,height=1.6,segments=8),[position[0],position[1]+1.8,position[2]])
+            if custom:
+                mesh=prop_meshes[0]
+                add(f'prop-{i}',mesh,[position[0],position[1]-mesh.bounds['minimum'][1],position[2]])
+            else:
+                # The historical trunk/crown positions remain byte-for-byte stable.
+                add(f'trunk-{i}',prop_meshes[0],[position[0],position[1]+.6,position[2]])
+                add(f'crown-{i}',prop_meshes[1],[position[0],position[1]+1.8,position[2]])
     elif kind in ('rooms','workshop','fantasy','science-fiction'):
         require(not set(p)-{'rooms','width','depth','height','thickness','door_width','door_height','windows','external_door'},'Unknown architecture parameter.')
         rooms=count(p.get('rooms',2),'rooms',1,20)
