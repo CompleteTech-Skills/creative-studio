@@ -603,10 +603,18 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     return budget.report()
 
 
+def with_rotation_signs(clip: dict, default: str) -> dict:
+    """Supply missing cubic rotation policies without changing the source clip."""
+    tracks = [dict(t, rotation_signs=default)
+              if t['path'] == 'rotation' and t['interpolation'] == 'CUBICSPLINE'
+              and 'rotation_signs' not in t else t for t in clip['tracks']]
+    return dict(clip, tracks=tracks)
+
+
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
              max_total_morph_targets: int | None = None, inspect_admission=None,
-             inspect_paths=None) -> RigAsset:
+             inspect_paths=None, _manifest_path='rig.json') -> RigAsset:
     """Load using restrictive caller caps without modifying source/review identity.
 
     Aggregate admission precedes every NumPy allocation. Limits cover native input
@@ -628,7 +636,7 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     root = normalize_root(root)
     preliminary = effective_limits(DEFAULT_LIMITS, limits)
     manifest_budget = LoadBudget(preliminary)
-    manifest = validate_contract(manifest_budget.json(safe_path(root, 'rig.json', exists=True),
+    manifest = validate_contract(manifest_budget.json(safe_path(root, _manifest_path, exists=True),
                                  expected_hash=expected_manifest_sha256), 'Rig')
     captured_manifest_bytes = manifest_budget.json_bytes
     limits = effective_limits(manifest['limits'], limits)
@@ -700,6 +708,9 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
         require(any(r.get('expected_sha256')==rig_signature(manifest) and r.get('reviewer_kind') in ('human','agent')
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
+    # Before sign alignment all stored cubic tracks used authored signs.
+    # Restore that policy in memory after checking the original evidence.
+    clips = {key: with_rotation_signs(clip, 'authored') for key, clip in clips.items()}
     if inspect_paths is not None:
         inspect_paths(budget.relative_paths(root))
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())

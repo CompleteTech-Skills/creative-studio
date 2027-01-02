@@ -74,11 +74,196 @@ class RigAnimationTests(unittest.TestCase):
         track['in_tangents'][1, 0] = 0.
         np.testing.assert_array_equal(evaluate_track(track, .25), key)
 
+    def test_cubic_hold_uses_effective_rotation_signs(self):
+        # Within tolerance, but normalizing would move the held components.
+        key = np.array([0., 0., .6, .800001])
+        values = np.array([key, -key, -key])
+        track = dict(times=[0., 1., 2.], values=values, path='rotation',
+                     interpolation='CUBICSPLINE', in_tangents=np.zeros_like(values),
+                     out_tangents=np.zeros_like(values))
+        for policy in (None, 'aligned', 'authored'):
+            with self.subTest(policy=policy):
+                if policy:
+                    track['rotation_signs'] = policy
+                sample = evaluate_track(track, .75)
+                if policy == 'authored':
+                    np.testing.assert_allclose(sample, -key / np.linalg.norm(key))
+                else:
+                    np.testing.assert_array_equal(sample, key)
+                self.assertFalse(np.shares_memory(sample, values))
+                np.testing.assert_array_equal(evaluate_track(track, 1.), -key)
+                np.testing.assert_array_equal(evaluate_track(track, 1.5), -key)
+
     def test_cubic_hermite_uses_tangents_and_quaternion_normalization(self):
         track=dict(times=[0.,2.],values=[[0,0,0],[2,0,0]],in_tangents=[[0,0,0],[0,0,0]],out_tangents=[[2,0,0],[0,0,0]],path='translation',interpolation='CUBICSPLINE')
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
         track.update(path='rotation',values=[[0,0,0,1],[0,0,1,0]],in_tangents=[[0]*4]*2,out_tangents=[[0]*4]*2)
         self.assertAlmostEqual(np.linalg.norm(evaluate_track(track,1)),1)
+    def test_cubic_rotation_float32_time_wraps_at_full_precision(self):
+        clip = self.rig.clips['bend']
+        clip['duration'] = 5.00000001
+        clip['tracks'] = [dict(schema_version=1, target='b1', path='rotation',
+                               interpolation='CUBICSPLINE', times=[0., 5.],
+                               values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+                               out_tangents=[[2e6, 0, 0, 0], [0]*4],
+                               in_tangents=[[0]*4, [-3e6, 0, 0, 0]])]
+        # Rounding the duration to float32 before wrapping loses the offset
+        # from the instant at which the two large tangents cancel.
+        expected = evaluate_track(clip['tracks'][0], 7. - clip['duration'])
+        pose = evaluate_animation(self.rig, clip, np.float32(7.), loop=True)['pose']
+        np.testing.assert_allclose(pose['bones']['b1']['rotation'], expected, atol=1e-8)
+
+    def test_cubic_rotation_exact_dot_sign(self):
+        from rig_animation import signed_cubic_rotation
+        # The first four products cancel in pairs. Moving one component
+        # by one representable step must still select the correct arc.
+        for last, sign in [(-.1, 1), (math.nextafter(-.1, -1.), -1),
+                           (math.nextafter(-.1, 0.), 1)]:
+            with self.subTest(last=last):
+                a, b = [.5]*4, [.7, .1, -.7, last]
+                track = dict(times=[0., 1.], values=[a, b], path='rotation',
+                             interpolation='CUBICSPLINE', in_tangents=[[0]*4]*2,
+                             out_tangents=[[0]*4]*2)
+                right = sign*np.array(b)
+                expected = a + right
+                np.testing.assert_allclose(evaluate_track(track, .5), expected/np.linalg.norm(expected))
+                np.testing.assert_array_equal(signed_cubic_rotation(track)['values'][1], right)
+
+    def test_cubic_rotation_aligns_right_key_and_incoming_tangent(self):
+        cases = [
+            ([[0, 0, 0, 1], [0, 0, 0, -1]], [[0]*4, [0]*4], [[0]*4, [0]*4]),
+            ([[0, 0, 0, 1], [0, 0, -.6, -.8]],
+             [[0]*4, [.2, -.1, .3, .4]], [[.1, .2, -.1, .05], [0]*4]),
+        ]
+        for values, incoming, outgoing in cases:
+            track = dict(times=[1., 3.5], values=values, in_tangents=incoming,
+                         out_tangents=outgoing, path='rotation', interpolation='CUBICSPLINE')
+            saved = deepcopy(track)
+            a, b = np.asarray(values[0]), -np.asarray(values[1])
+            m0, m1 = np.asarray(outgoing[0]), -np.asarray(incoming[1])
+            for u in (.25, .5, .75):
+                with self.subTest(values=values, u=u):
+                    expected = ((2*u**3-3*u**2+1)*a + (u**3-2*u**2+u)*2.5*m0
+                                + (-2*u**3+3*u**2)*b + (u**3-u**2)*2.5*m1)
+                    expected = expected / np.linalg.norm(expected)
+                    time = 1. + 2.5*u
+                    actual = evaluate_track(track, time)
+                    np.testing.assert_allclose(actual, expected, atol=1e-12)
+                    self.assertAlmostEqual(np.linalg.norm(actual), 1.)
+                    np.testing.assert_array_equal(evaluate_track(track, time), actual)
+            self.assertEqual(track, saved)
+            np.testing.assert_array_equal(evaluate_track(track, 1.), values[0])
+            np.testing.assert_array_equal(evaluate_track(track, 3.5), values[1])
+
+    def test_cubic_rotation_float32_tangents_cancel_at_full_precision(self):
+        identity = [0., 0., 0., 1.]
+        for right_sign, policy in ((-1, {}), (1, {'rotation_signs': 'aligned'})):
+            track = dict(times=[0., 5.], values=[identity, [0., 0., 0., float(right_sign)]],
+                         in_tangents=[[0.]*4, [right_sign*1.5e8, 0., 0., 0.]],
+                         out_tangents=[[1e8, 0., 0., 0.], [0.]*4],
+                         path='rotation', interpolation='CUBICSPLINE', **policy)
+            expected = evaluate_track(track, 2.)
+            np.testing.assert_allclose(expected, identity, atol=1e-8)
+            for fields in (('in_tangents', 'out_tangents'), ('times',)):
+                with self.subTest(right_sign=right_sign, fields=fields):
+                    arrays = {field: np.asarray(track[field], dtype=np.float32) for field in fields}
+                    np.testing.assert_allclose(evaluate_track(track | arrays, 2.), expected, atol=1e-8)
+
+    def test_cubic_rotation_float32_key_times_preserve_safe_segment(self):
+        # Rounding the duration to 1 would let the tangents cancel the keys
+        # exactly at the midpoint.
+        track = dict(times=[2.**-26, 1.], values=[[0., 0., 0., 1.]]*2,
+                     in_tangents=[[0.]*4, [0., 0., 0., 4.]],
+                     out_tangents=[[0., 0., 0., -4.], [0.]*4],
+                     path='rotation', interpolation='CUBICSPLINE')
+        midpoint = sum(track['times'])/2
+        expected = evaluate_track(track, midpoint)
+        np.testing.assert_array_equal(expected, track['values'][0])
+        track['times'] = np.asarray(track['times'], dtype=np.float32)
+        np.testing.assert_array_equal(evaluate_track(track, midpoint), expected)
+
+    def test_cubic_rotation_falls_back_for_entire_degenerate_segment(self):
+        track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, .8, -.6]],
+                     in_tangents=[[0]*4, [0, 0, -4.8, -6.4]],
+                     out_tangents=[[0, 0, 8, 0], [0]*4])
+        expected = np.array([0, 0, 2, 1])/np.sqrt(5)
+        np.testing.assert_allclose(evaluate_track(track, .5), expected)
+        for t in (.499999, .500001):
+            self.assertLess(qangle(expected, evaluate_track(track, t)), 1e-4)
+
+    def test_cubic_rotation_rejects_two_degenerate_sign_choices(self):
+        track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+                     in_tangents=[[0]*4, [0, 0, 0, -4]],
+                     out_tangents=[[0, 0, 0, -4], [0]*4])
+        # Both signs cancel at the midpoint, so even an earlier sample must fail.
+        with self.assertRaises(RigError) as error:
+            evaluate_track(track, .25)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
+    def test_cubic_rotation_rejects_unsafe_retained_signs(self):
+        from rig_animation import signed_cubic_rotation
+        from rig_validation import validate_rig
+        track = dict(schema_version=1, target='b1', path='rotation', times=[0., 1.],
+                     interpolation='CUBICSPLINE', rotation_signs='aligned',
+                     values=[[0, 0, 0, 1], [0, 0, 0, 1]],
+                     in_tangents=[[0]*4, [0, 0, 0, 4]],
+                     out_tangents=[[0, 0, 0, -4], [0]*4])
+        # Each key cancels its own tangent at .5, but .25 alone is regular.
+        with self.assertRaises(RigError) as error:
+            evaluate_track(track, .25)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+        with self.assertRaises(RigError):
+            signed_cubic_rotation(track)
+
+        self.rig.clips['bend']['tracks'] = [track]
+        checks = validate_rig(self.rig)['checks']
+        self.assertEqual(next(c['status'] for c in checks if c['name'] == 'clip:bend'), 'failed')
+
+        track['rotation_signs'] = 'authored'
+        np.testing.assert_array_equal(evaluate_track(track, .25), track['values'][0])
+        self.assertEqual(signed_cubic_rotation(track), track)
+
+    def test_cubic_rotation_validates_every_segment_after_key_budget(self):
+        clip = self.rig.clips['neutral']
+        # Only the second segment collapses, with either sign of its last key.
+        track = dict(schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE',
+                     times=[0., .25, .3125], values=[[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, -1]],
+                     in_tangents=[[0]*4, [0]*4, [0, 0, 0, -64]],
+                     out_tangents=[[0]*4, [0, 0, 0, -64], [0]*4])
+        clip['tracks'].append(track)
+        self.rig.manifest['limits']['keyframes'] = 4
+        with self.assertRaises(RigError) as error:
+            validate_animation(self.rig, clip)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+        self.rig.manifest['limits']['keyframes'] = 5
+        with self.assertRaises(RigError) as error:
+            validate_animation(self.rig, clip)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
+    def test_cubic_rotation_rejects_unsafe_orthogonal_arc_without_flipping(self):
+        # Flipping the right key would avoid the zero at .5 but change the arc.
+        track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, 1, 0]],
+                     in_tangents=[[0]*4, [0]*4],
+                     out_tangents=[[0, 0, -4, -4], [0]*4])
+        with self.assertRaises(RigError) as error:
+            evaluate_track(track, .25)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
+    def test_cubic_rotation_orientation_is_continuous_at_adjacent_keys(self):
+        track = dict(times=[0., 1., 3.5], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, 0, -1], [0, 0, -.6, -.8]],
+                     in_tangents=[[0]*4, [0, 0, -.2, 0], [.1, 0, .2, .1]],
+                     out_tangents=[[0, 0, .1, 0], [0, 0, -.2, 0], [0]*4])
+        saved = deepcopy(track)
+        for key in track['times']:
+            at_key = evaluate_track(track, key)
+            for nearby in (key-1e-7, key+1e-7):
+                self.assertLess(qangle(at_key, evaluate_track(track, nearby)), 1e-5)
+        self.assertEqual(track, saved)
+
     def test_slerp_changes_real_pose_and_duplicate_channels_fail(self):
         r=self.rig;pose=evaluate_animation(r,'bend',.25)['pose'];self.assertAlmostEqual(qangle(pose['bones']['b1']['rotation'],[0,0,0,1]),.4)
         bad=deepcopy(r.clips['bend']);bad['tracks'].append(deepcopy(bad['tracks'][0]))
