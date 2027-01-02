@@ -340,6 +340,93 @@ def _walk(value, *, container=False):
         for child in value: yield from _walk(child)
 
 
+def _transition_origins(transition, states):
+    """Return concrete source states after the caller checks the expansion bound."""
+    source=transition['from_state']
+    return states if source=='*' else (source,)
+
+
+def _check_transition_condition(condition, params):
+    require(condition['parameter'] in params,'ANIMATION_REFERENCE','Missing condition parameter.',stage='animation3d')
+    parameter=params[condition['parameter']]; ptype=parameter['type']; op=condition['operator']
+    require((ptype=='trigger' and op=='triggered' and 'value' not in condition) or
+        (ptype!='trigger' and op!='triggered' and 'value' in condition and
+         ((ptype=='bool' and type(condition['value']) is bool and op in ('eq','neq')) or
+          (ptype in ('float','int') and type(condition['value']) in (int,float) and (ptype!='int' or type(condition['value']) is int)))),
+        'ANIMATION_CONDITION','Condition operator/value mismatches parameter.',stage='animation3d')
+
+
+def _check_transition_conditions(transition, params):
+    equalities={}
+    for condition in transition['conditions']:
+        # Preserve the legacy error precedence: contradictory equality pairs
+        # are reported before a missing parameter reference is inspected.
+        if transition['condition_mode']=='all' and condition['operator']=='eq':
+            name=condition['parameter']
+            require(name not in equalities or equalities[name]==condition.get('value'),
+                'ANIMATION_CONDITION','Contradictory equality conditions.',stage='animation3d')
+            equalities[name]=condition.get('value')
+        _check_transition_condition(condition,params)
+    if transition['condition_mode']=='all': _check_condition_intersection(transition['conditions'],params)
+
+
+def _check_state_reachability(states, initial_state, edges):
+    visited=set(); pending=[initial_state]
+    while pending:
+        current=pending.pop()
+        if current not in visited:
+            visited.add(current)
+            pending.extend(edges[current]-visited)
+    require(visited==states,'ANIMATION_STATE','Unreachable state.',stage='animation3d')
+
+
+def _check_zero_time_cycles(states, transitions):
+    # Exit markers and positive normalized exit times remain time-advancing.
+    zero={state:set() for state in states}
+    for transition in transitions:
+        if (transition['duration_frames']==0 and 'exit_marker' not in transition and
+                transition.get('exit_time_normalized',0)==0):
+            for origin in _transition_origins(transition,states):
+                zero[origin].add(transition['to_state'])
+    # Kahn's algorithm stays iterative for graphs longer than Python's
+    # recursion limit.
+    incoming={state:0 for state in states}
+    for destinations in zero.values():
+        for destination in destinations: incoming[destination]+=1
+    ready=[state for state,count in incoming.items() if count==0]; processed=0
+    while ready:
+        source=ready.pop(); processed+=1
+        for destination in zero[source]:
+            incoming[destination]-=1
+            if incoming[destination]==0: ready.append(destination)
+    require(processed==len(states),'ANIMATION_CYCLE','Potential zero-time transition cycle.',stage='animation3d')
+
+
+def _check_state_machine(value):
+    states=_unique(value['states']); _unique(value['transitions']); _unique(value['parameters'],'name')
+    require(value['initial_state'] in states,'ANIMATION_REFERENCE','Missing initial state.',stage='animation3d')
+    params={parameter['name']:parameter for parameter in value['parameters']}
+    expansion_count=sum(len(states) if transition['from_state']=='*' else 1
+                        for transition in value['transitions'])
+    require(expansion_count<=MAX_STATE_TRANSITION_EXPANSIONS,
+        'ANIMATION_LIMIT','State transition expansion exceeds the bounded graph budget.',stage='animation3d')
+    edges={state:set() for state in states}; priorities=set()
+    for state in value['states']:
+        require(('clip' in state)^('blend_tree' in state),'ANIMATION_STATE','State needs exactly one clip or blend tree.',stage='animation3d')
+    for transition in value['transitions']:
+        source=transition['from_state']; dest=transition['to_state']
+        require(source in states|{'*'} and dest in states,'ANIMATION_REFERENCE','Missing transition state.',stage='animation3d')
+        origins=_transition_origins(transition,states)
+        for origin in origins:
+            priority=(origin,transition['priority'])
+            require(priority not in priorities,'ANIMATION_PRIORITY','Ambiguous transition priority.',stage='animation3d')
+            priorities.add(priority)
+        _check_transition_conditions(transition,params)
+        for origin in origins: edges[origin].add(dest)
+    _check_state_reachability(states,value['initial_state'],edges)
+    _check_zero_time_cycles(states,value['transitions'])
+
+
 def _semantic(value):
     for node in _walk(value):
         if set(node)=={'numerator','denominator'}: rate(node)
@@ -371,58 +458,7 @@ def _semantic(value):
         root=value['root_motion']; sources=set(root)&{'source_node','source_bone'}
         require(len(sources)==int(root['enabled']),'ANIMATION_ROOT','Enabled root motion requires exactly one source; disabled motion has none.',stage='animation3d')
     elif kind==KINDS['state-machine']:
-        states=_unique(value['states']); _unique(value['transitions']); _unique(value['parameters'],'name')
-        require(value['initial_state'] in states,'ANIMATION_REFERENCE','Missing initial state.',stage='animation3d')
-        params={p['name']:p for p in value['parameters']}; priorities=set(); edges={s:set() for s in states}
-        require(sum(len(states) if t['from_state']=='*' else 1 for t in value['transitions'])<=MAX_STATE_TRANSITION_EXPANSIONS,
-            'ANIMATION_LIMIT','State transition expansion exceeds the bounded graph budget.',stage='animation3d')
-        for state in value['states']:
-            require(('clip' in state)^('blend_tree' in state),'ANIMATION_STATE','State needs exactly one clip or blend tree.',stage='animation3d')
-        for transition in value['transitions']:
-            source=transition['from_state']; dest=transition['to_state']
-            require(source in states|{'*'} and dest in states,'ANIMATION_REFERENCE','Missing transition state.',stage='animation3d')
-            for origin in states if source=='*' else [source]:
-                priority=(origin,transition['priority'])
-                require(priority not in priorities,'ANIMATION_PRIORITY','Ambiguous transition priority.',stage='animation3d')
-                priorities.add(priority)
-            equalities={}
-            for condition in transition['conditions']:
-                if transition['condition_mode']=='all' and condition['operator']=='eq':
-                    name=condition['parameter']
-                    require(name not in equalities or equalities[name]==condition.get('value'),
-                        'ANIMATION_CONDITION','Contradictory equality conditions.',stage='animation3d')
-                    equalities[name]=condition.get('value')
-                require(condition['parameter'] in params,'ANIMATION_REFERENCE','Missing condition parameter.',stage='animation3d')
-                parameter=params[condition['parameter']]; ptype=parameter['type']; op=condition['operator']
-                require((ptype=='trigger' and op=='triggered' and 'value' not in condition) or
-                    (ptype!='trigger' and op!='triggered' and 'value' in condition and
-                     ((ptype=='bool' and type(condition['value']) is bool and op in ('eq','neq')) or
-                      (ptype in ('float','int') and type(condition['value']) in (int,float) and (ptype!='int' or type(condition['value']) is int)))),
-                    'ANIMATION_CONDITION','Condition operator/value mismatches parameter.',stage='animation3d')
-            if transition['condition_mode']=='all': _check_condition_intersection(transition['conditions'],params)
-            for origin in states if source=='*' else [source]: edges[origin].add(dest)
-        visited=set(); pending=[value['initial_state']]
-        while pending:
-            current=pending.pop()
-            if current not in visited: visited.add(current); pending.extend(edges[current]-visited)
-        require(visited==states,'ANIMATION_STATE','Unreachable state.',stage='animation3d')
-        # Zero-duration unconditional cycles cannot advance time. Conditions may
-        # legitimately form animation loops; the runtime transition limit stays explicit.
-        zero={s:set() for s in states}
-        for t in value['transitions']:
-            if t['duration_frames']==0 and 'exit_marker' not in t and t.get('exit_time_normalized',0)==0:
-                for s in states if t['from_state']=='*' else [t['from_state']]: zero[s].add(t['to_state'])
-        # Kahn's algorithm is bounded by graph size, not Python recursion depth.
-        incoming={s:0 for s in states}
-        for destinations in zero.values():
-            for destination in destinations: incoming[destination]+=1
-        ready=[s for s,count in incoming.items() if count==0]; processed=0
-        while ready:
-            source=ready.pop(); processed+=1
-            for destination in zero[source]:
-                incoming[destination]-=1
-                if incoming[destination]==0: ready.append(destination)
-        require(processed==len(states),'ANIMATION_CYCLE','Potential zero-time transition cycle.',stage='animation3d')
+        _check_state_machine(value)
     elif kind==KINDS['retarget']:
         _unique(value['mappings'],'source_bone'); _unique(value['mappings'],'target_bone')
         require(('explicit_scale' in value)==(value['scale_policy']=='explicit'),'ANIMATION_RETARGET','Explicit scale policy needs exactly one value.',stage='animation3d')
