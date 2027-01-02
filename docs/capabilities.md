@@ -73,6 +73,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Render rigs, export animated GLB and reopen Blender files. [Evidence](../examples/rig-3d/acceptance.json) covers three procedural characters with six motions each, a mechanical fixture and two retargets. Art approval is pending. | Works | `rig.py render`, `export`, `demo` | [Acceptance](../references/3d-rigging-acceptance.md) |
 | Render transparent 3D frames into a 2D run for normal extraction and review. | Works | `rig_2d_bridge.py` | [Import](../references/rig-2d-bridge.md) |
 | Validate versioned Animation3D documents and sample bone and morph channels at exact rational times. | Works | `animation3d.py capabilities`, `validate --file FILE`, `sample` | [Tracks](../references/3d-animation-contracts.md) |
+| Coordinate one or mutual gaze between independently moving native rig actors at an exact scene time, using explicit partner bone or socket targets. | Works | `animation3d_partner_gaze` | [Partner gaze](../references/animation3d-partner-gaze.md) |
 | Validate NLA timeline and F-curve documents, including ordered keys and strip overlap rules. | Contract only | `nla_animation.py capabilities`, `validate --file FILE`, `nla_contracts.schemas()` | [NLA contracts](../references/3d-animation-contracts.md#nla-timeline-and-curves) |
 | Edit, blend, mirror, compare and store poses. | Works | `animation3d_poses` | [Pose library](../references/3d-animation-poses.md) |
 | Sample deterministic rest-relative breathing and body sway for explicitly selected torso bones, then bake editable native rig tracks. | Works | `animation3d_idle_motion` | [Idle motion](../references/animation3d-idle-motion.md) |
@@ -104,6 +105,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Describe cinematic effect stacks, immutable references and allowed operations without executing effects. | Contract only | `cinematics3d_contracts.py --validate FILE` | [Effects](../references/cinematics3d-contracts.md) |
 | Meter straight scene-linear cinematic RGBA frames and produce smoothed shot exposure stops. | Works | `cinematics3d_autoexposure.AutoExposure` | [Exposure metering](../references/cinematics3d-contracts.md#shot-level-exposure-meter) |
 | Validate Render3D requests and freeze rig or Scene3D dependencies with project, scene, shot and camera IDs. | Works | `render3d.py snapshot-rig`, `snapshot-scene` | [Snapshots](../references/render3d-contracts.md) |
+| Preview a saved Render3D pass with explicit display mappings and bounded PNG output. | Works | `render3d.py preview` | [Preview](../references/render3d-preview.md) |
 | Independently verify supplied PNG or EXR outputs. | Works | `render3d_verify` | [Verification](../references/render3d-verification.md) |
 | Compare supplied RGBA arrays across explicitly tagged CPU and GPU devices with RMSE, SSIM and silhouette admission thresholds; synthetic comparisons do not prove real GPU rendering. | Works | `render3d_determinism` | [Verification](../references/render3d-verification.md) |
 | Edit a complete 3D scene interactively. | Planned | None | [Scene scope](../references/scene3d-service.md) |
