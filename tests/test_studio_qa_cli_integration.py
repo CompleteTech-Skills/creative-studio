@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
@@ -236,6 +237,30 @@ class AtlasCliIntegration(unittest.TestCase):
                 report = json.loads(result.stdout)
                 self.assertEqual(report['status'], 'invalid')
                 self.assertIn(expected, report['error']['message'])
+
+    def test_nonregular_atlas_descriptor_is_rejected_and_closed(self):
+        with mock.patch.object(sys, 'path', [str(CLI.parent), *sys.path]):
+            from rig_errors import RigError
+            from studio_qa_atlas import evaluate_atlas
+
+        atlas_path = self.directory / 'sheet.png'
+        Image.new('RGBA', (16, 8)).save(atlas_path)
+        rubric_path = self.write_json('rubric.json', rubric([
+            rule('margin-two', 'cell_margin_bleed', {'min_margin_px': 2})]))
+        closed = []
+        real_close = os.close
+
+        def tracking_close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        fifo_stat = mock.Mock(st_mode=stat.S_IFIFO | 0o600)
+        with mock.patch.object(os, 'fstat', return_value=fifo_stat), \
+                mock.patch.object(os, 'close', tracking_close):
+            with self.assertRaises(RigError) as ctx:
+                evaluate_atlas(atlas_path, rubric_path, profile())
+        self.assertEqual(ctx.exception.report['code'], 'STUDIO_QA_FILE')
+        self.assertEqual(len(closed), 1)
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), 'named pipes require POSIX')
     def test_idle_fifo_returns_invalid_without_blocking(self):
