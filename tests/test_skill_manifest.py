@@ -99,6 +99,13 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_new_asset_library_and_cinematics_guides_are_linked_from_their_entries(self):
+        links = local_links(self.skill)
+        self.assertIn('references/asset-library-cli.md', links)
+        cinematics = [line for line in self.skill.splitlines() if line.startswith('- **Cinematics:**')]
+        self.assertEqual(len(cinematics), 1)
+        self.assertIn('references/cinematics3d-lens-finish.md', local_links(cinematics[0]))
+
     def test_readme_leads_to_stereo_and_midi_contracts(self):
         self.assertIn('docs/capabilities.md', local_links(read('README.md')))
         links = local_links(read('docs/capabilities.md'))
