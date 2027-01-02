@@ -8,7 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_ENTRY_POINT_CHARS = 15_000
 REFERENCE_GUIDES = ('3d-foundations.md', 'acoustic-contracts.md', 'camera3d-stereo-contracts.md',
                     'cast-production.md', 'decomposition-foreground.md', 'lookdev-gaffer.md',
-                    'rig-workflow.md', 'state-selection.md', 'style-selection.md', 'vfx2d-bubbles.md')
+                    'rig-workflow.md', 'state-selection.md', 'style-selection.md', 'storyboard-dopesheet.md',
+                    'vfx2d-bubbles.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -126,6 +127,31 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
+
+    def test_purpose_keeps_pet_and_production_guidance_once(self):
+        opening, heading, rest = self.skill.partition('\n## Purpose\n')
+        self.assertTrue(heading)
+        purpose = rest.partition('\n## ')[0]
+        for path in ('profiles/codex-v1.json', 'scripts/production.py'):
+            with self.subTest(path=path):
+                self.assertNotIn(path, opening)
+                self.assertEqual(purpose.count(path), 1)
+
+    def test_reference_map_links_timing_charts_once(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertEqual(local_links(reference_map).count('references/storyboard-dopesheet.md'), 1)
+
+    def test_entry_point_keeps_bevel_and_timing_guides(self):
+        links = local_links(self.skill)
+        for guide in ('vector-svg-bevel.md', 'storyboard-dopesheet.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
+
+    def test_reference_map_keeps_timing_and_silent_video_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        for guide in ('storyboard-dopesheet.md', 'silent-video.md', 'silent-video-composite.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(local_links(reference_map).count('references/' + guide), 1)
 
     def test_reference_map_and_capabilities_link_all_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
