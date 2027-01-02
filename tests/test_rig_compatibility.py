@@ -14,6 +14,46 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_drainage_confluence_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_terrain_drainage_confluence_regression.py'
+        old_name = 'test_terrain_drainage_confluence_regression.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertNotIn(old_name, regression_modules('2d'))
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertIn(name, regression_modules('all'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual([gate for gate, files in groups.items() if name in files], ['schema-math'])
+        self.assertEqual(groups['schema-math'].count(name), 1)
+
+        patterns = self._gate_patterns('compatibility')
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
+
+    def test_schema_math_discovers_drainage_and_volumetrics_once(self):
+        patterns = self._gate_patterns('schema-math')
+        for name in ('test_rig_terrain_drainage_confluence_regression.py',
+                     'test_rig_vfx_volumetrics_acceptance.py',
+                     'test_rig_editor3d_commands.py'):
+            with self.subTest(module=name):
+                self.assertEqual(patterns.count(name), 1)
+
+    def _gate_patterns(self, gate):
+        from unittest.mock import patch
+
+        with patch.object(sys, 'path', list(sys.path)), \
+             patch.object(sys, 'argv', ['test_rig_gate.py', gate]), \
+             patch.object(unittest.defaultTestLoader, 'discover', return_value=unittest.TestSuite()) as discover, \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        return [call.kwargs['pattern'] for call in discover.call_args_list]
+
     def test_continuity_landmark_distance_runs_only_in_interoperability(self):
         from unittest.mock import patch
 
@@ -243,6 +283,15 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         for filename in ('test_rig_acoustic_raytrace.py', 'test_rig_editor3d_commands.py'):
             with self.subTest(filename=filename):
                 self.assertEqual(groups['schema-math'].count(filename), 1)
+
+    def test_acoustic_and_drainage_confluence_share_schema_math(self):
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_acoustic_raytrace.py',
+            'test_rig_terrain_drainage_confluence_regression.py',
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(patterns.count(filename), 1)
 
     def test_acoustic_raytrace_runs_only_in_schema_math(self):
         from unittest.mock import patch
