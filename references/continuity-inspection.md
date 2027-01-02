@@ -115,6 +115,8 @@ Separate index fingerprints preserve connectivity evidence, including
 distinctions between shared indices and coincident vertices.
 Comparisons report `semantic_equivalence: unverified`,
 `needs_visual_review: true`, and `visual_approval: false`.
+The narrower skeleton and bind result is documented in
+[continuity-rig-comparison.md](continuity-rig-comparison.md).
 
 Native preflight accounts for instantiated geometry, accessor work, and
 metadata. Image admission adds aggregate decoded texture capacity using
