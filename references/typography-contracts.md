@@ -241,7 +241,29 @@ can be refused. This cap budget is independent of the larger contract limit
 for points per glyph; callers must handle the smaller limit. The helper does
 not decode fonts, shape text or build meshes. In `capabilities`, `cap_points`
 reports the total limit for one triangulation call, while `points_per_glyph`
-reports the preset's separate per-glyph limit. The separate built-in layout helper integrates these caps.
+reports the preset's separate per-glyph limit. The built-in layout helper
+integrates these caps, and straight extrusion uses the same oriented boundaries.
+
+## Straight and beveled extrusion
+
+`scripts/typography_3d.py` exposes `extrude_rings(rings, depth_m, preset=None)` for unclosed planar
+outline rings. It returns a dictionary containing shared-topology `positions` in meters and triangle
+`faces`, per-face outward `normals`, and normalized per-corner `uvs`. The back is at z=0 and the
+front at z=`depth_m`. Outer boundaries and counters share the triangulator's even-odd winding,
+so the side walls preserve holes through the solid. The helper refuses invalid, touching,
+crossing, collinear or collapsed outlines and depths outside (0, 10] meters.
+
+A zero bevel gives the straight extrusion. For a positive bevel, both rims follow the
+`chamfer`, `fillet` or `step` samples from `bevel_steps`. A step keeps both ends of each
+riser at the same inset. The helper applies `miter_limit` and refuses offsets that collapse,
+reverse, cross or change outline containment. Fillets and steps also return `corner_normals`,
+three unit vectors per triangle in face index order. Use these for shading to blend a fillet
+into the wall and cap while keeping outline corners and step ledges sharp.
+
+Each call accepts at most 256 outline points and 32 bevel segments. Before building the
+offset rings, the helper checks the total mesh against limits of 34,000 vertices and 68,000
+triangles, including both caps and the central wall. Curved deformation and CAD export
+remain separate work.
 
 ## Built-in planar layout
 

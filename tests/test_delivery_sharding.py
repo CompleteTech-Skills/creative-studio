@@ -51,6 +51,13 @@ class ShardedRegressionTests(unittest.TestCase):
         self.assertNotIn(name, gate.regression_modules('2d'))
         self.assertNotIn('test_pointcloud_icp.py', gate.regression_modules('2d'))
 
+    def test_pointcloud_acceptance_is_in_model3d_not_2d(self):
+        tests = ROOT / 'tests'
+        name = 'test_model3d_pointcloud_acceptance.py'
+        self.assertIn(name, [path.name for path in tests.glob('test_model3d_*.py')])
+        self.assertNotIn(name, gate.regression_modules('2d'))
+        self.assertFalse((tests / 'test_pointcloud_acceptance.py').exists())
+
     def run_gate(self, files, **options):
         """Run synthetic test files through the real worker processes."""
         with tempfile.TemporaryDirectory(prefix='hatch-shards-') as temporary:
@@ -133,6 +140,42 @@ class ShardedRegressionTests(unittest.TestCase):
             summary['skipped'] = skipped
             with self.subTest(system=system, skipped=skipped), \
                     patch.object(gate, 'os', SimpleNamespace(name=system, environ={})), \
+                    patch.object(gate, '_merge_results', return_value=summary):
+                report, _ = self.run_gate({}, workers=1)
+                self.assertEqual(report['unexpected_skips'], unexpected)
+                self.assertEqual(report['ok'], not unexpected)
+
+    def test_only_windows_without_mkfifo_allows_fifo_skips(self):
+        atlas_cases = list(gate._cases(gate.load_module('test_studio_qa_cli_integration.py')))
+        style_cases = list(gate._cases(gate.load_module('test_style_catalog.py')))
+        skips = [
+            {'test': case.id(), 'reason': 'named pipes require POSIX'}
+            for case in style_cases + atlas_cases
+            if case.id().split('.')[-1] in {
+                'test_loader_rejects_named_pipes_without_blocking',
+                'test_idle_fifo_returns_invalid_without_blocking',
+            }
+        ]
+        self.assertEqual(len(skips), 2)
+        other = {
+            'test': 'test_studio_qa_cli_integration.AtlasCliIntegration.test_exact_thresholds_pass_and_keep_evidence_scope',
+            'reason': 'unexpected',
+        }
+        cases = (
+            ('nt', False, skips, []),
+            ('nt', False, skips + [other], [other]),
+            ('nt', True, skips, skips),
+            ('posix', False, skips, skips),
+            ('posix', True, skips, skips),
+        )
+        for system, has_mkfifo, skipped, unexpected in cases:
+            summary = gate._merge_results([], {}, {}, {})
+            summary['skipped'] = skipped
+            fake_os = SimpleNamespace(name=system, environ={})
+            if has_mkfifo:
+                fake_os.mkfifo = object()
+            with self.subTest(system=system, has_mkfifo=has_mkfifo, skipped=skipped), \
+                    patch.object(gate, 'os', fake_os), \
                     patch.object(gate, '_merge_results', return_value=summary):
                 report, _ = self.run_gate({}, workers=1)
                 self.assertEqual(report['unexpected_skips'], unexpected)

@@ -3,12 +3,13 @@ import subprocess
 import sys
 import unittest
 import wave
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from audio_beat_sync import estimate_beats, MAX_DURATION_SECONDS
+from audio_beat_sync import estimate_beats, snap_timeline_to_beats, MAX_DURATION_SECONDS
 
 
 class BeatSyncTests(unittest.TestCase):
@@ -134,6 +135,77 @@ class BeatSyncTests(unittest.TestCase):
         samples = np.zeros((MAX_DURATION_SECONDS + 1) * 8000, dtype=np.int16)
         with self.assertRaises(ValueError):
             estimate_beats(self.write_wav(samples, 8000))
+
+
+    def test_estimated_120_bpm_grid_snaps_each_cut_within_one_frame(self):
+        rate = 22050
+        clicks = np.arange(0.137, 10, 0.5)
+        samples = np.zeros(rate * 11, dtype=np.int16)
+        for time in clicks:
+            start = round(time * rate)
+            samples[start:start + 8] = 20000
+        estimated = estimate_beats(self.write_wav(samples, rate))
+        self.assertEqual(estimated['status'], 'ok')
+        cuts = [float(time + 0.025) for time in clicks]
+        result = snap_timeline_to_beats(cuts, estimated['beat_times_s'], Fraction(24, 1))
+        self.assertEqual(len(result['events']), len(cuts))
+        for cut, beat, event in zip(cuts, clicks, result['events']):
+            self.assertAlmostEqual(event['original_time_s'], cut)
+            self.assertLessEqual(abs(event['proposed_time_s'] - float(beat)), 1 / 24)
+            self.assertAlmostEqual(event['offset_s'], event['proposed_time_s'] - cut)
+
+    def test_half_frame_ties_choose_earlier_frame_and_earlier_beat(self):
+        result = snap_timeline_to_beats([0.25, 1.0], [0.25, 0.5, 1.5], 2)
+        self.assertEqual([event['proposed_frame'] for event in result['events']], [0, 1])
+        self.assertEqual(result['events'][0]['proposed_time_s'], 0.0)
+        self.assertEqual(result['events'][1]['proposed_time_s'], 0.5)
+
+    def test_fractional_rate_uses_exact_frame_arithmetic(self):
+        fps = Fraction(24000, 1001)
+        frames = (0, 240, 480, 24000)
+        beats = [frame * 1001 / 24000 for frame in frames]
+        cuts = [beat + 0.004 for beat in beats]
+        result = snap_timeline_to_beats(cuts, beats, fps)
+        self.assertEqual(result['fps'], '24000/1001')
+        self.assertEqual([event['proposed_frame'] for event in result['events']], list(frames))
+        for event, frame in zip(result['events'], frames):
+            self.assertAlmostEqual(event['proposed_time_s'], frame * 1001 / 24000,
+                                   delta=1e-12)
+
+    def test_silence_grid_preserves_cuts_and_bad_grids_are_rejected(self):
+        silent = estimate_beats(self.write_wav(np.zeros(16000, dtype=np.int16), 16000))
+        result = snap_timeline_to_beats([0.1, 0.2], silent['beat_times_s'], 24)
+        self.assertEqual([event['proposed_time_s'] for event in result['events']], [0.1, 0.2])
+        for beats in ([0.0, 0.5, 0.5], [0.0, float('nan')], [0.5, 0.0]):
+            with self.subTest(beats=beats), self.assertRaises(ValueError):
+                snap_timeline_to_beats([0.1], beats, 24)
+        for cuts in ([-0.1], [float('inf')]):
+            with self.subTest(cuts=cuts), self.assertRaises(ValueError):
+                snap_timeline_to_beats(cuts, [0.0, 0.5], 24)
+
+
+    def test_late_cuts_have_no_accumulated_drift_and_repeated_ids_survive(self):
+        fps = Fraction(24000, 1001)
+        frames = [0, 1, 2, 1000, 1001, 1002, 24000, 24001]
+        beats = [frame * 1001 / 24000 for frame in frames]
+        cuts = [beat + 0.001 for beat in beats]
+        ids = ['same', 'same', 'third', 'late', 'late', 'x', 'end', 'end']
+        result = snap_timeline_to_beats(cuts, beats, fps, event_ids=ids)
+        self.assertEqual([event['event_id'] for event in result['events']], ids)
+        self.assertEqual([event['proposed_frame'] for event in result['events']], frames)
+        self.assertEqual([event['index'] for event in result['events']], list(range(len(cuts))))
+
+    def test_collapsed_and_reordered_cut_intervals_are_reported(self):
+        collapsed = snap_timeline_to_beats([0.1, 0.2], [0.0, 0.5], 2)
+        self.assertEqual(collapsed['interval_issues'], [
+            {'kind': 'collapsed', 'from_index': 0, 'to_index': 1,
+             'from_frame': 0, 'to_frame': 0},
+        ])
+        reordered = snap_timeline_to_beats([0.6, 0.1], [0.0, 0.5], 2)
+        self.assertEqual(reordered['interval_issues'], [
+            {'kind': 'reordered', 'from_index': 0, 'to_index': 1,
+             'from_frame': 1, 'to_frame': 0},
+        ])
 
 
 if __name__ == '__main__':
