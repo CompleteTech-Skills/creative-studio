@@ -12,7 +12,7 @@ from rig_errors import RigError
 from rig_math import axis_angle
 from rig_models import Geometry, Mesh, RigAsset, SkinWeights, load_geometry, load_weights, save_geometry, save_weights
 from rig_skeleton import evaluate_fk, neutral_pose, rotate_bone, skeleton_from_heads
-from rig_skinning import (copy_weights, edit_weights, evaluate_deformation, generate_skin_weights,
+from rig_skinning import (copy_weights, deform_mesh, edit_weights, evaluate_deformation, generate_skin_weights,
                           smooth_weights, validate_skin)
 from rig_geometry import deformation_metrics
 from rig_deformation_review import inspect_deformation
@@ -285,6 +285,67 @@ class RigSkinningTests(unittest.TestCase):
         np.testing.assert_array_equal(mesh.triangles, original.meshes[0].triangles)
         rig = RigAsset({'skeleton': skeleton}, geometry, {'islands': skin})
         np.testing.assert_allclose(evaluate_deformation(rig)['islands']['positions'], mesh.positions, atol=1e-12)
+
+    def test_rigid_assigns_whole_components_and_deforms_parts_independently(self):
+        skeleton = chain_skeleton(2)
+        lower = np.array([[.1, .15, 0], [-.1, .15, 0], [0, .45, 0.]])
+        upper = np.array([[.1, 1.55, 0], [-.1, 1.55, 0], [0, 1.85, 0.]])
+        # Vertex 6 is isolated and belongs to its own one-vertex component.
+        mesh = Mesh('rigid-parts', np.vstack([lower, upper, [[0, 1.8, .1]]]),
+                    np.array([[0, 1, 2], [3, 4, 5]]))
+        geometry = Geometry([mesh], [dict(name='fixture')])
+        skin = generate_skin_weights(geometry, skeleton, method='rigid')['rigid-parts']
+        self.assertEqual(skin.method, 'rigid')
+        for rows, joint in ((slice(0, 3), 0), (slice(3, 6), 1), ([6], 1)):
+            np.testing.assert_array_equal(skin.indices[rows, 0], joint)
+            np.testing.assert_array_equal(skin.weights[rows, 0], 1.)
+            np.testing.assert_array_equal(skin.weights[rows, 1:], 0.)
+
+        rest = evaluate_fk(skeleton)
+        posed = evaluate_fk(skeleton, rotate_bone(skeleton, neutral_pose(skeleton),
+                                                    'b1', axis_angle([0, 0, 1], math.pi/2)))
+        before = deform_mesh(mesh, skin, rest)
+        after = deform_mesh(mesh, skin, posed)
+        np.testing.assert_allclose(after[:3], before[:3], atol=1e-12)
+        self.assertGreater(np.linalg.norm(after[3:6]-before[3:6]), .1)
+        for tri in mesh.triangles:
+            for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
+                self.assertAlmostEqual(np.linalg.norm(before[a]-before[b]),
+                                       np.linalg.norm(after[a]-after[b]), places=12)
+
+    def test_rigid_component_ties_use_deform_order_and_regions_override_mesh_region(self):
+        skeleton = chain_skeleton(2)
+        tie = Mesh('tie', np.array([[0, .8, 0], [0, 1.2, 0], [.1, 1, 0]]),
+                   np.array([[0, 1, 2]]))
+        region = Mesh('region', np.array([[0, 1.4, 0], [.1, 1.5, 0], [-.1, 1.5, 0]]),
+                      np.array([[0, 1, 2]]), region='b1')
+        geometry = Geometry([tie, region], [dict(name='fixture')])
+        weights = generate_skin_weights(geometry, skeleton, method='rigid', regions={'region': ['b0']})
+        np.testing.assert_array_equal(weights['tie'].indices[:, 0], 0)
+        np.testing.assert_array_equal(weights['region'].indices[:, 0], 0)
+
+    def test_rigid_preserves_manual_locked_vertex(self):
+        geometry = Geometry([Mesh('locked', np.array([[0, 1.4, 0], [.1, 1.5, 0], [-.1, 1.5, 0]]),
+                                  np.array([[0, 1, 2]]))], [dict(name='fixture')])
+        skeleton = chain_skeleton(2)
+        initial = generate_skin_weights(geometry, skeleton, method='rigid')['locked']
+        edited = edit_weights(initial, {1: {'b0': 1}})
+        regenerated = generate_skin_weights(geometry, skeleton, method='rigid', previous={'locked': edited})['locked']
+        np.testing.assert_array_equal(regenerated.indices[0, 0], 1)
+        np.testing.assert_array_equal(regenerated.indices[1, 0], 0)
+        np.testing.assert_array_equal(regenerated.locked, [1])
+
+    def test_rigid_component_spanning_chunk_boundary_stays_uniform(self):
+        skeleton = chain_skeleton(2)
+        count = 4097
+        positions = np.column_stack([np.zeros(count), np.linspace(.8, 1.2, count), np.zeros(count)])
+        # A connected triangle strip crosses the implementation's 4096-vertex chunk boundary.
+        triangles = np.array([[i, i+1, i+2] for i in range(count-2)])
+        mesh = Mesh('large-rigid', positions, triangles)
+        skin = generate_skin_weights(Geometry([mesh], [dict(name='fixture')]), skeleton,
+                                     method='rigid')['large-rigid']
+        np.testing.assert_array_equal(skin.indices[:, 0], 0)
+        np.testing.assert_array_equal(skin.weights[:, 0], 1.)
 
     def test_smoothing_preserves_isolated_vertices_at_full_strength_and_smooths_edges(self):
         rig = bound_fixture()

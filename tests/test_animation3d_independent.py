@@ -15,9 +15,10 @@ import animation3d_time as clock
 from rig_errors import RigError
 from animation3d_contracts import validate_contract
 from animation3d_registry import TargetRegistry, sample_track
+from animation3d_clip_pose import animation3d_clip_pose
 from rig_test_helpers import fixture
 from rig_skeleton import neutral_pose
-from rig_skinning import evaluate_deformation
+from rig_skinning import evaluate_deformation, edit_weights
 
 
 class AnimationIndependentClockTests(unittest.TestCase):
@@ -403,6 +404,95 @@ class AnimationIndependentRegistryTests(unittest.TestCase):
         # The Hermite midpoint is .875: inside generic [0,1], outside this target's [.25,.75].
         with self.assertRaises(RigError):
             sample_track(track, {'frame': 5}, registry)
+
+
+class AnimationIndependentClipPoseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.rig = fixture(Path(self.tmp.name), animated=False)
+        # Give one upper vertex a known, single-joint binding so its oracle is
+        # the composed parent and child local translations, without generated
+        # weight falloff obscuring the hand calculation.
+        self.rig.weights['strip'] = edit_weights(self.rig.weights['strip'], {
+            0: {'b0': 1.}, 2: {'b1': 1.}})
+        self.registry = TargetRegistry.from_rig(self.rig.root, 'robot')
+
+    @staticmethod
+    def track(identifier, target, value_type, default, end_value):
+        return {'id': identifier, 'target': target, 'value_type': value_type,
+                'default_value': default, 'extrapolation_before': 'hold',
+                'extrapolation_after': 'hold', 'enabled': True,
+                'keys': [{'time': {'frame': 0}, 'value': default, 'interpolation': 'linear'},
+                         {'time': {'frame': 10}, 'value': end_value, 'interpolation': 'linear'}]}
+
+    def clip(self):
+        return {'schema_version': 1, 'kind': 'animation_clip_3d', 'id': 'walk', 'version': '1.0.0',
+                'name': 'walk', 'description': 'independent fixture', 'fps': {'numerator': 24, 'denominator': 1},
+                'duration_frames': 10, 'tags': [], 'categories': [], 'loop_mode': 'once',
+                'completion_mode': 'hold', 'default_speed': 1, 'tracks': [
+                    self.track('parent', {'kind': 'bone', 'actor_id': 'robot', 'bone_id': 'b0', 'property': 'translation'},
+                               'vec3', [0, 0, 0], [1, 0, 0]),
+                    self.track('child', {'kind': 'bone', 'actor_id': 'robot', 'bone_id': 'b1', 'property': 'translation'},
+                               'vec3', [0, 1, 0], [0, 2, 0]),
+                    self.track('morph', {'kind': 'morph', 'actor_id': 'robot', 'mesh_id': 'strip', 'morph_id': 'blink', 'property': 'weight'},
+                               'float', 0, 1)],
+                'events': [], 'contacts': [], 'root_motion': {'enabled': False, 'mode': 'in_place',
+                    'translation_axes': [False, False, False], 'extract_rotation': False},
+                'entry_pose': 'neutral', 'exit_pose': 'neutral', 'interruption_policy': 'any_frame',
+                'interruption_markers': [], 'constraints': [], 'procedural_modifiers': [],
+                'provenance': {'origin': 'independent fixture', 'kind': 'fixture', 'fixture': True, 'sources': []},
+                'dependencies': []}
+
+    def test_complete_pose_is_pure_seekable_and_includes_zero_morph(self):
+        clip = self.clip()
+        subframe = {'frame': 5, 'subframe_ticks': 250000}
+        first = animation3d_clip_pose(self.rig, clip, subframe, self.registry)
+        backwards = animation3d_clip_pose(self.rig, clip, {'frame': 2}, self.registry)
+        repeated = animation3d_clip_pose(self.rig, clip, subframe, self.registry)
+        self.assertEqual(first['bones']['b0']['translation'], [.525, 0, 0])
+        self.assertEqual(first['bones']['b1']['translation'], [0, 1.525, 0])
+        self.assertEqual(first['morphs']['strip']['blink'], .525)
+        self.assertEqual(backwards['bones']['b0']['translation'], [.2, 0, 0])
+        self.assertEqual(repeated, first)
+        zero = deepcopy(clip)
+        zero['tracks'][2]['default_value'] = 0
+        zero['tracks'][2]['keys'] = []
+        zero_pose = animation3d_clip_pose(self.rig, zero, {'frame': 4}, self.registry)
+        self.assertIn('blink', zero_pose['morphs']['strip'])
+        self.assertEqual(zero_pose['morphs']['strip']['blink'], 0)
+
+    def test_terminal_frame_and_native_skin_morph_vertex_oracle(self):
+        pose = animation3d_clip_pose(self.rig, self.clip(), {'frame': 10}, self.registry)
+        self.assertEqual(pose['bones']['b0']['translation'], [1, 0, 0])
+        self.assertEqual(pose['bones']['b1']['translation'], [0, 2, 0])
+        self.assertEqual(pose['morphs']['strip']['blink'], 1)
+        result = evaluate_deformation(self.rig, pose)['strip']['positions']
+        # The fixture's blink delta adds 0.2 m in Z. Parent and child move
+        # the upper vertex attached to b1 by (1, 1, 0); the morph adds 0.2 m.
+        np.testing.assert_allclose(result[0], [.1 + 1, 0, .2], atol=1e-9)
+        np.testing.assert_allclose(result[2], [.1 + 1, 2 + 1, .2], atol=1e-9)
+
+    def test_changed_rig_source_is_refused(self):
+        manifest = self.rig.root / 'rig.json'
+        manifest.write_bytes(manifest.read_bytes() + b'\n')
+        with self.assertRaises(RigError):
+            animation3d_clip_pose(self.rig, self.clip(), {'frame': 3}, self.registry)
+
+    def test_refuses_actor_mismatch_space_solver_and_root_extraction(self):
+        clip = self.clip()
+        clip['tracks'][0]['target']['actor_id'] = 'someone-else'
+        with self.assertRaises(RigError):
+            animation3d_clip_pose(self.rig, clip, {'frame': 3}, self.registry)
+        clip = self.clip(); clip['tracks'][0]['coordinate_space'] = 'world'
+        with self.assertRaises(RigError):
+            animation3d_clip_pose(self.rig, clip, {'frame': 3}, self.registry)
+        clip = self.clip(); clip['constraints'] = ['ik']
+        with self.assertRaises(RigError):
+            animation3d_clip_pose(self.rig, clip, {'frame': 3}, self.registry)
+        clip = self.clip(); clip['root_motion']['enabled'] = True
+        with self.assertRaises(RigError):
+            animation3d_clip_pose(self.rig, clip, {'frame': 3}, self.registry)
 
 
 if __name__ == '__main__':
