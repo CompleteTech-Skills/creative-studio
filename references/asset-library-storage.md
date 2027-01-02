@@ -77,6 +77,25 @@ Canonical payloads plus commit records fit within 1 GiB; each commit is at most
 bounded closure before changing indexed records. The implementation materializes
 that bounded closure in memory; it does not claim arbitrary-size streaming.
 
+`storage_status()` keeps its existing `bytes` value and adds `payload_bytes` for
+reachable canonical payload bytes. It also reports `unreachable_bytes`,
+`record_count`, and `record_bytes`. `payload_bytes` retains the reachable-byte
+meaning of the legacy `bytes` field. Unreachable bytes are blobs no committed
+version references; they still consume quota until the explicit
+`analyze_gc()` / `apply_gc()` process removes verified candidates. Staging files
+are reported separately and are not included in canonical quota accounting.
+
+`payload_limit` and `payload_remaining` describe the combined canonical blob and
+commit byte budget. `record_limit` and `record_count` describe commit count;
+`record_bytes_limit` and `record_bytes_remaining` show the derived upper bound
+from the per-record size and commit-count limits. Admission checks both the
+commit-count limit and the per-record size limit. It uses the same
+bounded inventory scan, so the figures explain quota refusals. Remaining capacity
+is a snapshot under the writer lock; a subsequent write can change it. Repeating
+an identical content address does not charge payload bytes a second time, while
+each new annotation or event commit consumes record capacity. A commit that would
+exceed a limit is refused before any of its new payloads are published.
+
 In durable mode `resolve()`, `inspect()`, and the file readers require the exact
 canonical version commit. `inspect(reference, verify_payloads=False)` still
 verifies the commit. `inspect(reference, verify_payloads=True)` and

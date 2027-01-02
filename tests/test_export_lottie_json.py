@@ -1,6 +1,7 @@
 """Static Lottie conversion of validated 2D records."""
 import copy
 import json
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -31,6 +32,242 @@ def fixtures():
 
 
 class LottieTests(unittest.TestCase):
+    @staticmethod
+    def _matrix_mul(a, b):
+        return [a[0]*b[0]+a[2]*b[1], a[1]*b[0]+a[3]*b[1],
+                a[0]*b[2]+a[2]*b[3], a[1]*b[2]+a[3]*b[3],
+                a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5]]
+
+    @staticmethod
+    def _pose_matrix(pivot, translation, rotation, scale):
+        angle = math.radians(rotation)
+        c, s = math.cos(angle), math.sin(angle)
+        return [c*scale[0], s*scale[0], -s*scale[1], c*scale[1],
+                pivot[0] + translation[0] - c*scale[0]*pivot[0] + s*scale[1]*pivot[1],
+                pivot[1] + translation[1] - s*scale[0]*pivot[0] - c*scale[1]*pivot[1]]
+
+    @staticmethod
+    def _apply_matrix(matrix, point):
+        return [matrix[0]*point[0] + matrix[2]*point[1] + matrix[4],
+                matrix[1]*point[0] + matrix[3]*point[1] + matrix[5]]
+
+    @staticmethod
+    def _sample_keys(prop, frame):
+        if prop['a'] == 0:
+            return prop['k']
+        keys = prop['k']
+        if isinstance(keys, (int, float)):
+            return keys
+        if frame <= keys[0]['t']:
+            return keys[0]['s']
+        for left, right in zip(keys, keys[1:]):
+            if frame <= right['t']:
+                if left.get('h') == 1:
+                    return left['s']
+                ratio = (frame-left['t'])/(right['t']-left['t'])
+                end = left.get('e', right['s'])
+                return [a + ratio*(b-a) for a, b in zip(left['s'], end)]
+        return keys[-1]['s']
+
+    @classmethod
+    def _sample_scalar(cls, prop, frame):
+        value = cls._sample_keys(prop, frame)
+        return value[0] if isinstance(value, list) else value
+
+    def test_nested_animation_world_points_match_documented_pose_math(self):
+        rig, profile = fixtures()
+        clip = self.animated_clip()
+        clip['tracks'][0]['keyframes'][1]['easing'] = 'linear'
+        clip['tracks'][0]['keyframes'][1]['handle_out'] = None
+        clip['tracks'][0]['keyframes'][1]['handle_in'] = None
+        doc = export_lottie(rig, profile, clip)
+        layers = {layer['nm']: layer for layer in doc['layers']}
+        body, head = layers['body'], layers['Head']
+        # Sample at the start, the fractional middle key, and the exclusive end.
+        for clip_frame in (0, 6.25, 12.5, 24):
+            with self.subTest(frame=clip_frame):
+                lottie_frame = clip_frame * 30 / 24
+                p_body = self._sample_keys(body['ks']['p'], lottie_frame)
+                a_body = body['ks']['a']['k']
+                body_s = [v/100 for v in self._sample_keys(body['ks']['s'], lottie_frame)]
+                body_r = self._sample_scalar(body['ks']['r'], lottie_frame)
+                p_head = self._sample_keys(head['ks']['p'], lottie_frame)
+                a_head = head['ks']['a']['k']
+                head_s = [v/100 for v in self._sample_keys(head['ks']['s'], lottie_frame)]
+                head_r = self._sample_scalar(head['ks']['r'], lottie_frame)
+                # Transform a visible point from the head layer through its
+                # parent, using Lottie's anchor/position semantics.
+                point = [100, 95]
+                child_local = self._apply_matrix(self._pose_matrix(a_head, [p_head[0]-a_head[0], p_head[1]-a_head[1]], head_r, head_s), point)
+                parent_local = self._apply_matrix(self._pose_matrix(a_body, [p_body[0]-a_body[0], p_body[1]-a_body[1]], body_r, body_s), child_local)
+
+                # Independent documented pose calculation in rig coordinates.
+                progress = clip_frame / 12.5 if clip_frame <= 12.5 else (24-clip_frame)/11.5
+                body_t = [10*progress, -4*progress]
+                head_rot = 0 if clip_frame < 12 else 90
+                scale_progress = clip_frame / 24
+                head_scale = [1-2*scale_progress, 1-scale_progress]
+                body_world = self._matrix_mul(rig['bones'][0]['matrix'],
+                                              self._pose_matrix(rig['bones'][0]['pivot'], body_t, 0, [1, 1]))
+                head_world = self._matrix_mul(body_world, self._matrix_mul(rig['bones'][1]['matrix'],
+                                              self._pose_matrix(rig['bones'][1]['pivot'], [0, 0], head_rot, head_scale)))
+                expected = self._apply_matrix(head_world, point)
+                # The unit fit preserves world coordinates; pivots are anchors,
+                # not an extra offset to add to the sampled world point.
+                self.assertAlmostEqual(parent_local[0], expected[0], places=6)
+                self.assertAlmostEqual(parent_local[1], expected[1], places=6)
+
+    def animated_clip(self):
+        return {
+            'schema_version': 1, 'kind': 'vector-puppet-clip', 'id': 'test-motion',
+            'version': '1.0.0', 'rig': 'mascot',
+            'fps': {'numerator': 24, 'denominator': 1}, 'duration_frames': 24,
+            'tracks': [
+                {'target': 'body', 'property': 'translation', 'keyframes': [
+                    {'frame': 0, 'value': [0, 0], 'easing': 'linear', 'handle_out': None, 'handle_in': None},
+                    {'frame': 12.5, 'value': [10, -4], 'easing': 'cubic-bezier',
+                     'handle_out': {'time': .25, 'value': .1}, 'handle_in': {'time': .75, 'value': .9}},
+                    {'frame': 24, 'value': [0, 0], 'easing': None, 'handle_out': None, 'handle_in': None},
+                ]},
+                {'target': 'head', 'property': 'rotation', 'keyframes': [
+                    {'frame': 0, 'value': 0, 'easing': 'hold', 'handle_out': None, 'handle_in': None},
+                    {'frame': 12, 'value': 90, 'easing': None, 'handle_out': None, 'handle_in': None},
+                ]},
+                {'target': 'head', 'property': 'scale', 'keyframes': [
+                    {'frame': 0, 'value': [1, 1], 'easing': 'linear', 'handle_out': None, 'handle_in': None},
+                    {'frame': 24, 'value': [-1, 0], 'easing': None, 'handle_out': None, 'handle_in': None},
+                ]},
+            ],
+        }
+
+    def test_animated_clip_maps_tracks_and_fractional_frames(self):
+        rig, profile = fixtures()
+        profile['fps'] = {'numerator': 30, 'denominator': 1}
+        clip = self.animated_clip()
+        doc = export_lottie(rig, profile, clip)
+        validate_lottie(doc)
+        self.assertEqual(doc['fr'], 30)
+        self.assertEqual((doc['ip'], doc['op']), (0, 30))
+        layers = {layer['nm']: layer for layer in doc['layers']}
+        body, head = layers['body'], layers['Head']
+        # Clip frames are converted to profile time by 30/24. Lottie's
+        # position includes the layer pivot while clip translation does not.
+        p = body['ks']['p']['k']
+        self.assertEqual([key['t'] for key in p], [0, 15.625, 30])
+        self.assertEqual(p[0]['s'], [110, 220])
+        self.assertEqual(p[1]['s'], [120, 216])
+        self.assertEqual(p[0]['e'], [120, 216])
+        self.assertEqual((p[1]['o'], p[1]['i']),
+                         ({'x': .25, 'y': .1}, {'x': .75, 'y': .9}))
+        rot = head['ks']['r']['k']
+        self.assertEqual(rot[0]['h'], 1)
+        self.assertEqual(rot[1]['s'], [90])
+        scale = head['ks']['s']['k']
+        self.assertEqual(scale[-1]['s'], [-100, 0])
+        self.assertEqual(json.dumps(doc, allow_nan=False),
+                         json.dumps(export_lottie(rig, profile, clip), allow_nan=False))
+
+    def test_animated_clip_rejects_unsupported_or_conflicting_inputs(self):
+        rig, profile = fixtures()
+        clip = self.animated_clip()
+        duplicate = copy.deepcopy(clip)
+        duplicate['tracks'].append(copy.deepcopy(duplicate['tracks'][0]))
+        with self.assertRaises(ValueError):
+            export_lottie(rig, profile, duplicate)
+        restricted = copy.deepcopy(profile)
+        restricted['easing_modes'] = ['linear']
+        with self.assertRaises(ValueError):
+            export_lottie(rig, restricted, clip)
+        invalid = copy.deepcopy(clip)
+        invalid['tracks'][0]['keyframes'][1]['value'][0] = float('nan')
+        with self.assertRaises(ValueError):
+            export_lottie(rig, profile, invalid)
+        bad = copy.deepcopy(clip)
+        bad['tracks'].append({'target': 'head', 'property': 'weight', 'keyframes': []})
+        with self.assertRaises(ValueError):
+            export_lottie(rig, profile, bad)
+        missing_bone = copy.deepcopy(clip)
+        missing_bone['tracks'][0]['target'] = 'unmapped-bone'
+        with self.assertRaises(ValueError):
+            export_lottie(rig, profile, missing_bone)
+
+    def test_animated_opacity_and_generated_key_validation(self):
+        rig, profile = fixtures()
+        clip = {
+            'schema_version': 1, 'kind': 'vector-puppet-clip', 'id': 'fade',
+            'version': '1.0.0', 'rig': 'mascot', 'fps': {'numerator': 24, 'denominator': 1},
+            'duration_frames': 24,
+            'tracks': [{'target': 'body', 'property': 'opacity', 'keyframes': [
+                {'frame': 0, 'value': 1, 'easing': 'linear', 'handle_out': None, 'handle_in': None},
+                {'frame': 24, 'value': .25, 'easing': None, 'handle_out': None, 'handle_in': None},
+            ]}],
+        }
+        doc = export_lottie(rig, profile, clip)
+        group = next(layer for layer in doc['layers'] if layer['nm'] == 'body')['shapes'][0]['it']
+        fill = next(item for item in group if item['ty'] == 'fl')
+        self.assertEqual(fill['o']['k'][0]['s'], [100])
+        self.assertEqual(fill['o']['k'][0]['e'], [25])
+
+        bad = copy.deepcopy(doc)
+        body_layer = next(layer for layer in bad['layers'] if layer['nm'] == 'body')
+        animated_fill = next(item for item in body_layer['shapes'][0]['it'] if item['ty'] == 'fl')
+        animated_fill['o']['k'][0]['o'] = {'x': 1.1, 'y': .5}
+        with self.assertRaises(ValueError):
+            validate_lottie(bad)
+        bad = copy.deepcopy(doc)
+        body_layer = next(layer for layer in bad['layers'] if layer['nm'] == 'body')
+        animated_fill = next(item for item in body_layer['shapes'][0]['it'] if item['ty'] == 'fl')
+        del animated_fill['o']['k'][0]['i']
+        with self.assertRaises(ValueError):
+            validate_lottie(bad)
+        bad = copy.deepcopy(doc)
+        body_layer = next(layer for layer in bad['layers'] if layer['nm'] == 'body')
+        animated_fill = next(item for item in body_layer['shapes'][0]['it'] if item['ty'] == 'fl')
+        animated_fill['o']['k'][0]['e'] = [25, 0]
+        with self.assertRaises(ValueError):
+            validate_lottie(bad)
+
+    def test_animated_translation_uses_rest_matrix_axes(self):
+        rig, profile = fixtures()
+        rig['bones'][0]['matrix'] = [2, 0, 0, 2, 10, 20]
+        for path in rig['paths']:
+            if path['stroke'] is not None:
+                path['stroke']['width_mode'] = 'transform'
+        validate_contract(rig)
+        clip = {
+            'schema_version': 1, 'kind': 'vector-puppet-clip', 'id': 'translated',
+            'version': '1.0.0', 'rig': 'mascot', 'fps': {'numerator': 30, 'denominator': 1},
+            'duration_frames': 10,
+            'tracks': [{'target': 'body', 'property': 'translation', 'keyframes': [
+                {'frame': 0, 'value': [0, 0], 'easing': 'linear', 'handle_out': None, 'handle_in': None},
+                {'frame': 10, 'value': [10, -4], 'easing': None, 'handle_out': None, 'handle_in': None},
+            ]}],
+        }
+        doc = export_lottie(rig, profile, clip)
+        body = next(layer for layer in doc['layers'] if layer['nm'] == 'body')
+        keys = body['ks']['p']['k']
+        self.assertEqual(keys[0]['s'], [210, 420])
+        self.assertEqual(keys[1]['s'], [230, 412])
+
+    def test_animated_rotation_rejects_interpolated_rest_shear(self):
+        rig, profile = fixtures()
+        rig['bones'][1]['matrix'] = [2, 0, 0, 1, 3, 4]
+        for path in rig['paths']:
+            if path['stroke'] is not None:
+                path['stroke']['width_mode'] = 'transform'
+        validate_contract(rig)
+        clip = {
+            'schema_version': 1, 'kind': 'vector-puppet-clip', 'id': 'turn',
+            'version': '1.0.0', 'rig': 'mascot', 'fps': {'numerator': 30, 'denominator': 1},
+            'duration_frames': 10,
+            'tracks': [{'target': 'head', 'property': 'rotation', 'keyframes': [
+                {'frame': 0, 'value': 0, 'easing': 'linear', 'handle_out': None, 'handle_in': None},
+                {'frame': 10, 'value': 180, 'easing': None, 'handle_out': None, 'handle_in': None},
+            ]}],
+        }
+        with self.assertRaisesRegex(ValueError, 'shear'):
+            export_lottie(rig, profile, clip)
+
     def test_static_geometry_and_determinism(self):
         rig, profile = fixtures()
         doc = export_lottie(rig, profile)
