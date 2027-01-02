@@ -69,14 +69,14 @@ def build_outliner(project, scenes, nodes, session, native_scene):
 
     def visit(binding, depth):
         state = evaluated[binding['native_node_id']]
+        native_node = native_by_id[binding['native_node_id']]
         reasons = ['outliner is read-only']
         if not state['editor_visible']:
             reasons.append('hidden in editor')
-        if state['locked']:
+        if binding['locked'] or state['locked']:
             reasons.append('node or inherited collection is locked')
-        if not binding['selectable']:
+        if not binding['selectable'] or not native_node['selectable']:
             reasons.append('node is not selectable')
-        native_node = native_by_id[binding['native_node_id']]
         rows.append({'id': binding['id'], 'native_id': binding['native_node_id'],
             'name': native_node['name'], 'depth': depth,
             'parent_id': binding['parent'], 'sibling_order': binding['sibling_order'],

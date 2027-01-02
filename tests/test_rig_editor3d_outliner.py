@@ -84,6 +84,45 @@ class Editor3DOutlinerTests(unittest.TestCase):
         with self.assertRaises(RigError):
             build_outliner(project, scenes, nodes, session, native)
 
+    def test_reports_editor_only_lock_and_native_or_editor_nonselectable(self):
+        project, scenes, nodes, session, native = fixture()
+        native['collections'][0]['locked'] = False
+        for native_node in native['nodes']:
+            native_node['visible'] = True
+            native_node['render']['visible'] = True
+            native_node['locked'] = False
+            native_node['selectable'] = True
+        for item in nodes:
+            item['locked'] = False
+            item['selectable'] = True
+
+        def resign():
+            scenes[0]['nodes'] = [dict(id=n['id'], sha256=contract_hash(n)) for n in nodes]
+            project['scenes'][0]['sha256'] = contract_hash(scenes[0])
+            session['base_project_sha256'] = contract_hash(project)
+
+        resign()
+        baseline = {n['id']: n for n in build_outliner(project, scenes, nodes, session, native)['nodes']}
+        self.assertEqual(baseline['editor-first']['editing_disabled_reason'], 'outliner is read-only')
+        self.assertEqual(baseline['editor-second']['editing_disabled_reason'], 'outliner is read-only')
+
+        # Editor-only lock on editor-first while native node and collections remain unlocked.
+        nodes[1]['locked'] = True
+        resign()
+        editor_locked = {n['id']: n for n in build_outliner(project, scenes, nodes, session, native)['nodes']}
+        self.assertIn('locked', editor_locked['editor-first']['editing_disabled_reason'])
+        self.assertEqual(editor_locked['editor-second']['editing_disabled_reason'], 'outliner is read-only')
+
+        # Native-only and editor-only non-selectable flags are both reported.
+        nodes[1]['locked'] = False
+        nodes[1]['selectable'] = False
+        native['nodes'][2]['selectable'] = False
+        resign()
+        nonselectable = {n['id']: n for n in build_outliner(project, scenes, nodes, session, native)['nodes']}
+        self.assertIn('not selectable', nonselectable['editor-first']['editing_disabled_reason'])
+        self.assertIn('not selectable', nonselectable['editor-second']['editing_disabled_reason'])
+        self.assertEqual(nonselectable['editor-root']['editing_disabled_reason'], 'outliner is read-only')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -92,6 +92,41 @@ class MatteTests(unittest.TestCase):
         self.assertEqual(output[0][0], [0.0, 0.0, 4.0, 1.0])
         self.assertEqual(output[0][-1], [8.0, 2.0, 0.5, 1.0])
 
+    def test_feathered_non_binary_edges_stay_in_unit_interval_for_composite_and_invert(self):
+        cases = (
+            [[0.9, 1.0, 1.0, 1.0, 1.0]],
+            [[0.0, 41 / 255, 1.0, 1.0, 1.0, 1.0, 1.0]],
+            [[0.9], [1.0], [1.0], [1.0], [1.0]],
+        )
+        effect = default_effect('alpha-composite', 'over')
+        for mask in cases:
+            with self.subTest(mask=mask):
+                feathered = clean_matte(mask, [{'type': 'feather', 'radius': 1}])
+                self.assertMaskClose(feathered, neighborhood(mask, 1, 'feather'))
+                for row in feathered:
+                    for value in row:
+                        self.assertGreaterEqual(value, 0.0)
+                        self.assertLessEqual(value, 1.0)
+                inverted_chained = clean_matte(
+                    mask, [{'type': 'feather', 'radius': 1}, {'type': 'invert'}])
+                inverted_second = clean_matte(feathered, [{'type': 'invert'}])
+                self.assertEqual(inverted_chained, inverted_second)
+                for row in inverted_chained:
+                    for value in row:
+                        self.assertGreaterEqual(value, 0.0)
+                        self.assertLessEqual(value, 1.0)
+                foreground = [[[6.0, 1.5, 0.5, 1.0] for _ in row] for row in feathered]
+                plate = [[[0.0, 0.25, 3.0, 1.0] for _ in row] for row in feathered]
+                for matte in (feathered, inverted_chained):
+                    output = composite(foreground, plate, matte, effect,
+                                       alpha='straight', output_alpha='straight')
+                    for out_row, mask_row in zip(output, matte):
+                        for actual, coverage in zip(out_row, mask_row):
+                            self.assertAlmostEqual(actual[0], 6.0 * coverage)
+                            self.assertAlmostEqual(actual[1], 1.5 * coverage + 0.25 * (1.0 - coverage))
+                            self.assertAlmostEqual(actual[2], 0.5 * coverage + 3.0 * (1.0 - coverage))
+                            self.assertEqual(actual[3], 1.0)
+
     def test_rejects_bad_dimensions_coverage_operations_and_radii(self):
         good = [[0.0, 1.0], [0.5, 0.25]]
         bad_masks = [[], [[]], [[0.0, 1.0], [0.5]],

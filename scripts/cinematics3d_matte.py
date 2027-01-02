@@ -89,7 +89,7 @@ def _window_pass(values, radius, mode):
             total = prefix[high + 1] - prefix[low]
             total += max(0, radius - i) * values[0]
             total += max(0, i + radius - count + 1) * values[-1]
-            result.append(total / (2 * radius + 1))
+            result.append(min(1.0, max(0.0, total / (2 * radius + 1))))
         return result
     # No radius can expose more than the whole line for extrema.
     radius = min(radius, count - 1)
