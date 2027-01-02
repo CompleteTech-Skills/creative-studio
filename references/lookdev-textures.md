@@ -76,6 +76,26 @@ bounded atlas and reports the exact UV scale and missing tiles. Missing tiles
 are transparent. Atlas packing is an explicit new derivative, never an in-place
 rewrite of approved originals.
 
+`convert_udim_mesh(root, manifest, uvs, triangles, limits=...)` verifies the
+declared files with `verify_udim_set`, builds the atlas with `atlas_udim`, and
+returns `uvs` as atlas coordinates for each indexed triangle corner plus a
+`receipt` containing the atlas conversion metadata. UVs are interpreted in the
+standard UDIM grid: tile 1001 is at (0, 0), U increases to the right, and V
+increases upward by tile row. Atlas pixels are stored top-down, so the atlas
+builder reverses the tile-row placement when writing raster rows. Each triangle
+must fit wholly within one declared tile. An integer U or V edge belongs to
+the tile indicated by the triangle interior; this permits shared edges without
+guessing from the edge vertex alone. Missing tiles, ambiguous ownership,
+triangles that cross tile boundaries, invalid indices, and nonfinite UVs reject
+the conversion. The helper reads inputs without modifying them.
+
+The mapping preserves normalized position within a tile and scales the UDIM
+grid by the atlas dimensions. It does not add gutters, duplicate border texels,
+or generate mipmaps. Bilinear filtering near a tile seam can therefore sample
+the adjacent tile (or transparent pixels at a sparse hole), and mip filtering
+can mix those samples further. Callers needing seam-safe filtering must prepare
+padding and mip levels in a separately specified derivative workflow.
+
 ## Publication and limits
 
 `Limits` bounds encoded source bytes, decoded pixels, working memory and outputs.
