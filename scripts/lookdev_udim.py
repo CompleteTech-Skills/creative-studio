@@ -8,6 +8,7 @@ No filename is returned as authority for a subsequent independent read.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import stat
@@ -107,3 +108,56 @@ def verify_udim_set(root, manifest, *, limits=Limits(), total_bytes=64 * 1024 * 
         except OSError:
             raise RigError('UDIM_FILE', 'Cannot close the supplied root directory.') from None
     return result
+
+
+def convert_udim_mesh(root, manifest, uvs, triangles, *, limits=Limits()):
+    """Verify a UDIM set and map bounded indexed triangle corners into its atlas.
+
+    UVs use the conventional lower-left origin, with UDIM V rows increasing
+    upward. Atlas pixels remain top-down; the returned coordinates use the same
+    lower-left UV convention as the source. Every triangle must fit wholly in
+    one declared tile. Exact integer edges are assigned according to the
+    triangle interior, so neighboring faces can share a border without
+    ambiguity. Inputs are only read and are never rewritten.
+    """
+    import numpy as np
+    from lookdev_textures import _numbers, atlas_udim
+
+    mesh_uvs = _numbers(uvs, 'TEXTURE_UV', 'UVs', np.float64,
+                        max_elements=2_000_000, max_rows=1_000_000)
+    faces = _numbers(triangles, 'TEXTURE_UV', 'Triangle indices', np.float64,
+                     max_elements=300_000, max_rows=100_000)
+    require(mesh_uvs.ndim == 2 and mesh_uvs.shape[1] == 2 and len(mesh_uvs) <= 1_000_000
+            and np.isfinite(mesh_uvs).all(), 'TEXTURE_UV', 'Expected bounded finite two-dimensional UVs.')
+    require(faces.ndim == 2 and faces.shape[1] == 3 and len(faces) <= 100_000
+            and np.isfinite(faces).all() and (faces >= 0).all()
+            and np.equal(faces, np.floor(faces)).all()
+            and (not len(faces) or (np.all(faces[:, 0] != faces[:, 1])
+                                    and np.all(faces[:, 1] != faces[:, 2])
+                                    and np.all(faces[:, 0] != faces[:, 2]))),
+            'TEXTURE_UV', 'Expected bounded nonnegative integer triangle indices.')
+    require(not faces.size or faces.max() < len(mesh_uvs),
+            'TEXTURE_UV', 'Triangle indices exceed the UV vertex count.')
+
+    tiles = verify_udim_set(root, manifest, limits=limits)
+    atlas = atlas_udim(tiles, limits=limits)
+    declared = set(tiles)
+    mapped = []
+    for face in faces.astype(np.int64, copy=False):
+        triangle = mesh_uvs[face]
+        center = triangle.mean(axis=0)
+        # The barycenter is strictly inside every nondegenerate triangle. A
+        # constant integer axis has no interior side and is therefore ambiguous.
+        if any(np.all(triangle[:, axis] == math.floor(float(triangle[0, axis])))
+               for axis in range(2)):
+            raise RigError('UDIM_TILE', 'A triangle on an integer tile border has no unique interior tile.')
+        tile_x, tile_y = math.floor(float(center[0])), math.floor(float(center[1]))
+        number = 1001 + tile_y * 10 + tile_x
+        require(0 <= tile_x < 10 and 0 <= tile_y < 10 and number in declared,
+                'UDIM_TILE', 'A triangle interior is outside the declared UDIM tiles.')
+        require((triangle[:, 0] >= tile_x).all() and (triangle[:, 0] <= tile_x + 1).all()
+                and (triangle[:, 1] >= tile_y).all() and (triangle[:, 1] <= tile_y + 1).all(),
+                'UDIM_TILE', 'A triangle straddles UDIM tiles.')
+        mapped.extend([[float(u) * atlas['uv_scale'][0], float(v) * atlas['uv_scale'][1]]
+                       for u, v in triangle])
+    return {'uvs': [mapped[i:i + 3] for i in range(0, len(mapped), 3)], 'receipt': atlas}

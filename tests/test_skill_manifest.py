@@ -208,6 +208,18 @@ class SkillManifestTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIn('| Contract only | `botany.py validate --file FILE` |', rows[0])
 
+    def test_merge_keeps_partner_gaze_and_nla_capabilities(self):
+        capabilities = read('docs/capabilities.md').splitlines()
+        expected = (
+            ('`animation3d_partner_gaze`', '../references/animation3d-partner-gaze.md'),
+            ('`nla_animation.py capabilities`', '../references/3d-animation-contracts.md'),
+        )
+        for command, guide in expected:
+            with self.subTest(command=command):
+                rows = [row for row in capabilities if command in row]
+                self.assertEqual(len(rows), 1)
+                self.assertIn(guide, local_links(rows[0]))
+
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
             links = local_links(read(document))

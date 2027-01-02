@@ -12,7 +12,7 @@ metadata:
 
 Create reusable characters, scenes, illustrations, pictograms, research stimuli, cursors and craft grids while preserving source and review evidence. For Codex pets, use `profiles/codex-v1.json`: its state order, counts, durations, 192×208 cells, eight columns, transparency and package contract are fixed; existing `examples/*.json` remain supported. Other uses need a validated profile or one of the [ten purpose-specific presets](references/additional-uses.md).
 
-For casts and scenes, use `scripts/production.py` and its separate schema. Read [production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering](references/production-rendering.md) and the [pilot recipe](references/production-pilot.md). Keep legacy milliseconds separate from integer production frames and rational frame rates.
+For casts and scenes, use `scripts/production.py` and its separate schema. Read [production contracts](references/production-contracts.md) before constructing characters or clips, [operations](references/production-operations.md) for commands, and [rendering](references/production-rendering.md) for compositor, preview and editor handoff. Follow the [production recipe](references/production-pilot.md) for retained Milo/Luma sources and the two-scene demonstration. Keep legacy milliseconds separate from integer production frames and rational frame rates.
 
 ## Choose the source and contract
 
@@ -102,9 +102,9 @@ Run from this skill's directory, e.g. `python scripts/doctor.py`; use `--help` f
 
 ## 3D document foundations
 
-Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. These validators do not generate, edit, schedule or render scenes.
+Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. Each validates its contract; none is a complete generator, editor, scheduler or renderer.
 
-- **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
+- **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md), [pose editing](references/3d-animation-poses.md) and [procedural idle motion](references/animation3d-idle-motion.md).
 - [Director laboratory performance](references/director-performance.md)
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
 - **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md).

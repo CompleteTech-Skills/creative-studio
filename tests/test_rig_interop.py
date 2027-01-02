@@ -40,6 +40,301 @@ class RigInterchangeTests(unittest.TestCase):
             doc=read_gltf(output).json;attrs=doc['meshes'][0]['primitives'][0]['attributes']
             self.assertIn('JOINTS_0',attrs);self.assertIn('WEIGHTS_0',attrs);self.assertIn('inverseBindMatrices',doc['skins'][0])
             self.assertGreater(len(doc['animations'][0]['channels']),0)
+    def test_cubic_rotation_import_and_export_match_signed_gltf_playback(self):
+        from rig_animation import evaluate_track
+        clip = next(iter(self.rig.clips.values()))
+        target = self.rig.skeleton['root']
+        track = dict(schema_version=1, target=target, path='rotation', interpolation='CUBICSPLINE',
+                     times=[0., .5, 1.], values=[[0, 0, 0, 1], [0, 0, -.6, -.8], [0, 0, .8, .6]],
+                     in_tangents=[[0]*4, [.1, 0, .2, .3], [0, .1, .2, 0]],
+                     out_tangents=[[0]*4, [.2, .1, 0, .1], [0]*4])
+        clip['tracks'] = [track]
+        clip['contacts'] = []
+        def gltf_sample(doc, sampler, segment):
+            triples = doc.accessor(sampler['output']).reshape(-1, 3, 4)
+            a, m0 = triples[segment, 1], triples[segment, 2]
+            b, m1 = triples[segment+1, 1], triples[segment+1, 0]
+            result = .5*a + .125*.5*m0 + .5*b - .125*.5*m1
+            return result/np.linalg.norm(result)
+        for authored in (True, False):
+            if authored:track['rotation_signs'] = 'authored'
+            else:track.pop('rotation_signs', None)
+            saved = deepcopy(track)
+            output = Path(self.temp.name)/('signed-%s.glb' % authored)
+            export_gltf(self.rig, output, bake=False)
+            self.assertEqual(track, saved)
+            doc = read_gltf(output);sampler = doc.json['animations'][0]['samplers'][0]
+            imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
+            self.assertEqual(imported['rotation_signs'], 'authored')
+            for segment in (0, 1):
+                expected = gltf_sample(doc, sampler, segment)
+                for actual in (evaluate_track(track, .25 + segment*.5),
+                               evaluate_track(imported, .25 + segment*.5)):
+                    self.assertAlmostEqual(abs(np.dot(actual, expected)), 1., places=6)
+            if authored:
+                self.assertLess(gltf_sample(doc, sampler, 0)[2], -.9)
+
+    def test_saved_legacy_import_preserves_authored_playback_and_export(self):
+        self._check_legacy_import('Imported existing glTF animation')
+
+    def test_saved_scene3d_import_preserves_authored_playback_and_export(self):
+        self._check_legacy_import('Native scene import; original clip walk')
+
+    def test_approved_legacy_native_cubic_keeps_reviewed_motion(self):
+        self._check_legacy_import('native edit')
+
+    def test_sidecar_accepts_legacy_cubic_rotation_after_load(self):
+        from export_game_3d import generate_sidecar
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, signature = self._reload_approved_legacy(clip)
+        output = Path(self.temp.name) / 'legacy.glb'
+        export_gltf(reopened, output)
+
+        sidecar = generate_sidecar(reopened, output, 'unity')
+        self.assertEqual(sidecar['source']['rig_sha256'], signature)
+        mapped = next(c for c in sidecar['clips'] if c['id'] == clip['id'])
+        self.assertEqual((mapped['status'], mapped['root_motion']), ('mapped', clip['root_motion']))
+        reopened.clips[clip['id']]['tracks'][0]['rotation_signs'] = 'aligned'
+        with self.assertRaisesRegex(ValueError, 'Clip contents differ'):
+            generate_sidecar(reopened, output, 'unity')
+
+    def test_sidecar_accepts_integer_key_times_before_reload(self):
+        from export_game_3d import generate_sidecar
+        from rig_models import load_rig
+
+        self.rig.clips['neutral']['tracks'][0]['times'] = [0, 1]
+        save_rig(self.rig)
+        output = Path(self.temp.name) / 'integer-times.glb'
+        export_gltf(self.rig, output)
+        sidecar = generate_sidecar(self.rig, output, 'unity')
+        self.assertEqual(sidecar, generate_sidecar(load_rig(self.rig.root), output, 'unity'))
+
+    def test_sidecar_accepts_native_cubic_rotation_before_reload(self):
+        from export_game_3d import generate_sidecar
+        from rig_models import load_rig
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        save_rig(self.rig)
+        output = Path(self.temp.name) / 'native.glb'
+        export_gltf(self.rig, output)
+
+        sidecar = generate_sidecar(self.rig, output, 'unity')
+        self.assertNotIn('rotation_signs', track)
+        self.assertEqual(sidecar, generate_sidecar(load_rig(self.rig.root), output, 'unity'))
+        track['rotation_signs'] = 'authored'
+        with self.assertRaisesRegex(ValueError, 'Clip contents differ'):
+            generate_sidecar(self.rig, output, 'unity')
+
+    def test_legacy_rotation_load_reports_consumed_paths(self):
+        from rig_animation import evaluate_track
+        from rig_models import load_rig
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, _ = self._reload_approved_legacy(clip)
+        consumed = []
+        loaded = load_rig(reopened.root, inspect_paths=consumed.append)
+        self.assertEqual(len(consumed), 1)
+        self.assertIn('animations/legacy.json', consumed[0])
+        self.assertIn('review/legacy.json', consumed[0])
+        actual = loaded.clips[clip['id']]['tracks'][0]
+        self.assertEqual(actual['rotation_signs'], 'authored')
+        np.testing.assert_allclose(evaluate_track(actual, .5), np.array([0, 0, -3, 1])/np.sqrt(10))
+
+    def _check_legacy_import(self, operation):
+        from rig_animation import evaluate_track
+        from rig_models import load_rig
+        clip = next(iter(self.rig.clips.values()))
+        clip['tracks'] = [dict(schema_version=1, target=self.rig.skeleton['root'], path='rotation',
+            interpolation='CUBICSPLINE', times=[0., 1.],
+            values=[[0, 0, 0, 1], [0, 0, -.6, -.8]],
+            in_tangents=[[0]*4, [0]*4], out_tangents=[[0]*4, [0]*4])]
+        clip['contacts'] = []
+        clip['provenance']['operation'] = operation
+        reopened, signature = self._reload_approved_legacy(clip)
+        track = reopened.clips[clip['id']]['tracks'][0]
+        expected = np.array([0., 0., -3., 1.]) / np.sqrt(10.)
+        np.testing.assert_allclose(evaluate_track(track, .5), expected)
+        output = Path(self.temp.name) / 'legacy.glb'
+        export_gltf(reopened, output)
+        metadata = read_gltf(output).json['asset']['extras']['hatchRig']
+        self.assertEqual((metadata['sha256'], metadata['review_status']), (signature, 'approved'))
+        imported = load_character_model(output).clips[clip['id']]['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, .5), expected, atol=1e-6)
+        # Native clips with no import provenance still align.
+        clip['provenance']['operation'] = 'native edit'
+        save_rig(self.rig)
+        native = load_rig(self.rig.root).clips[clip['id']]['tracks'][0]
+        self.assertEqual(native['rotation_signs'], 'aligned')
+        self.assertGreater(evaluate_track(native, .5)[2], 0)
+
+    def test_animate_file_preserves_legacy_cubic_signs(self):
+        from rig import dispatch, parser
+        from rig_animation import evaluate_track
+        from rig_models import load_rig
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, _ = self._reload_approved_legacy(clip)
+        descriptor = next(d for d in reopened.manifest['animations'] if d['id'] == clip['id'])
+        root = reopened.root
+
+        def animate(path):
+            dispatch(parser().parse_args(['animate', '--run-dir', str(root), '--file', str(path)]))
+            return load_rig(root).clips[clip['id']]['tracks'][0]
+
+        restored = animate(root / descriptor['path'])
+        self.assertEqual(restored['rotation_signs'], 'authored')
+        np.testing.assert_allclose(evaluate_track(restored, .5), np.array([0, 0, -3, 1])/np.sqrt(10))
+        # A new unmarked document can reuse the same clip ID.
+        track['times'] = [0, 1]
+        path = Path(self.temp.name) / 'new.json'
+        atomic_json(path, clip)
+        new = animate(path)
+        self.assertEqual(new['rotation_signs'], 'aligned')
+        np.testing.assert_allclose(evaluate_track(new, .5), np.array([0, 0, 1, 3])/np.sqrt(10))
+
+    def test_approved_legacy_cubic_cancelling_tangents(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 3.], [1e-8, 0., 0., 1e8])
+        track['values'][1] = [0, 0, 0, 1]
+        track['in_tangents'][1] = [0., 0., 0., 50000002.25]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, _ = self._reload_approved_legacy(clip)
+        # Reproduce the reviewed power basis with the platform's rounding.
+        u = 2. / 3.
+        outgoing = (u**3 - 2*u**2 + u)*3.
+        incoming = (u**3 - u**2)*3.
+        w = (2*u**3 - 3*u**2 + 1) + outgoing*1e8 + (-2*u**3 + 3*u**2) + incoming*50000002.25
+        expected = np.array([outgoing*1e-8, 0., 0., w])
+        actual = evaluate_track(reopened.clips[clip['id']]['tracks'][0], 2.)
+        np.testing.assert_allclose(actual, expected / np.linalg.norm(expected))
+
+    def _reload_approved_legacy(self, clip):
+        from rig_errors import timestamp
+        from rig_models import rig_signature
+        from rig_validation import REVIEW_DIMENSIONS
+        from rig_models import load_rig
+        save_rig(self.rig)
+        descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == clip['id'])
+        # Reconstruct the pre-policy snapshot independently of today's writer.
+        root, manifest = self.rig.root, self.rig.manifest
+        legacy = deepcopy(clip)
+        legacy['tracks'][0].pop('rotation_signs', None)
+        path = 'animations/legacy.json'
+        atomic_json(root / path, legacy)
+        descriptor.update(path=path, sha256=sha256(root / path))
+        signature = rig_signature(manifest)
+        receipt = dict(schema_version=1, kind='hatch-3d-rig-review', rig_id=manifest['id'],
+            rig_version=manifest['version'], expected_sha256=signature, author='test fixture',
+            reviewer_kind='human', created_at=timestamp(), fixture=True,
+            evidence=[dict(path=path, sha256=descriptor['sha256'])],
+            dimensions={k:dict(verdict='approved', note='Synthetic test only') for k in REVIEW_DIMENSIONS})
+        atomic_json(root / 'review/legacy.json', receipt)
+        manifest['review'] = dict(status='approved', receipts=[
+            dict(path='review/legacy.json', sha256=sha256(root / 'review/legacy.json'))])
+        atomic_json(root / 'rig.json', manifest)
+        stored = (root / path).read_bytes()
+        reopened = load_rig(self.rig.root)
+        track = reopened.clips[clip['id']]['tracks'][0]
+        self.assertEqual(track['rotation_signs'], 'authored')
+        self.assertEqual((self.rig.root / descriptor['path']).read_bytes(), stored)
+        return reopened, signature
+
+    def _antipodal_track(self, times, tangent):
+        clip = next(iter(self.rig.clips.values()))
+        track = dict(schema_version=1, target=self.rig.skeleton['root'], path='rotation',
+            interpolation='CUBICSPLINE', times=times,
+            values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+            out_tangents=[tangent, [0]*4], in_tangents=[[0]*4, tangent])
+        clip.update(tracks=[track], duration=times[-1], contacts=[])
+        return track
+
+    def test_cubic_float32_sample_time_matches_signed_export(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 5.], [2e6, 0., 0., 0.])
+        track['in_tangents'][1] = [-3e6, 0., 0., 0.]
+        output = Path(self.temp.name) / 'signed-cancellation.glb'
+        export_gltf(self.rig, output, bake=False)
+        imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
+        # After signing, the tangent contributions cancel exactly at two seconds.
+        expected = evaluate_track(imported, 2.)
+        np.testing.assert_allclose(expected, [0., 0., 0., 1.], atol=1e-8)
+        for time in (2., np.float32(2.)):
+            with self.subTest(sample_type=type(time)):
+                np.testing.assert_allclose(evaluate_track(track, time), expected, atol=1e-8)
+
+    def test_large_cubic_tangents_sample_and_round_trip(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 10.], [1e9, 0, 0, 0])
+        expected = [1., 0., 0., 4e-10]
+        np.testing.assert_allclose(evaluate_track(track, 5.), expected)
+        output = Path(self.temp.name) / 'large.glb'
+        export_gltf(self.rig, output, bake=False)
+        imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, 5.), expected)
+
+    def test_export_refuses_cubic_viewer_endpoint_cancellation(self):
+        from rig_animation import evaluate_track, signed_cubic_rotation
+        track = self._antipodal_track([0., 100.], [-1000., 0., 0., -1e9])
+        track['out_tangents'][0] = [0.]*4
+        signed = signed_cubic_rotation(track)
+        time = 99.999999999
+        # GLTFLoader uses the difference of rounded powers for the incoming basis.
+        p = time / 100.
+        viewer = np.array([0., 0., 0., 1.]) + (p*p*p - p*p)*(
+            100.*np.array(signed['in_tangents'][1]))
+        viewer /= np.linalg.norm(viewer)
+        self.assertLess(abs(np.dot(viewer, evaluate_track(track, time))), .4)
+        output = Path(self.temp.name) / 'cancellation.glb'
+        with self.assertRaises(RigError) as error:
+            export_gltf(self.rig, output)
+        self.assertEqual(error.exception.report['code'], 'RIG_GLTF_CUBIC_ROTATION')
+        self.assertFalse(output.exists())
+
+    def test_export_refuses_float32_rotation_drift(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 1.], [4e-8, 0, 0, -3.99999992])
+        np.testing.assert_allclose(evaluate_track(track, .5), np.array([1, 0, 0, 2])/np.sqrt(5))
+        rounded = deepcopy(track)
+        for field in ('in_tangents', 'out_tangents'):
+            rounded[field] = np.asarray(track[field], dtype=np.float32).tolist()
+        np.testing.assert_allclose(evaluate_track(rounded, .5), [1, 0, 0, 0])
+        output = Path(self.temp.name) / 'drift.glb'
+        for times, tangent in (([0., 1.], [4e-8, 0, 0, -3.99999992]),
+                               ([1.00000005, 2.], [1e8, 0, 0, 0])):
+            with self.subTest(times=times):
+                self._antipodal_track(times, tangent)
+                with self.assertRaises(RigError) as error:
+                    export_gltf(self.rig, output, bake=False)
+                self.assertEqual(error.exception.report['code'], 'RIG_GLTF_CUBIC_ROTATION')
+                self.assertFalse(output.exists())
+
+    def test_export_refuses_float32_degenerate_cubic_rotation(self):
+        from rig_animation import evaluate_track
+        clip = next(iter(self.rig.clips.values()))
+        track = dict(schema_version=1, target=self.rig.skeleton['root'], path='rotation',
+            interpolation='CUBICSPLINE', times=[0., 1.],
+            values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+            out_tangents=[[1, 0, 0, -3.99999992], [0]*4],
+            in_tangents=[[0]*4, [-1, 0, 0, -3.99999992]])
+        clip['tracks'] = [track];clip['contacts'] = []
+        self.assertTrue(np.all(np.isfinite(evaluate_track(track, .5))))
+        output = Path(self.temp.name) / 'unsafe.glb'
+        output.write_bytes(b'previous')
+        with self.assertRaises(RigError) as error:
+            export_gltf(self.rig, output, bake=False)
+        self.assertEqual(error.exception.report['code'], 'RIG_GLTF_CUBIC_ROTATION')
+        self.assertEqual(output.read_bytes(), b'previous')
+        # A representable neighbouring curve exports and samples successfully.
+        track['out_tangents'][0][3] = -3.99
+        track['in_tangents'][1][3] = -3.99
+        export_gltf(self.rig, output, bake=False)
+        imported = load_character_model(output).clips[clip['id']]['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, .5), evaluate_track(track, .5), atol=1e-5)
+
     def test_embedded_texture_bytes_and_uv_preserved(self):
         geometry=deepcopy(self.rig.geometry);buffer=io.BytesIO();Image.new('RGBA',(2,2),(255,30,50,255)).save(buffer,format='PNG')
         geometry.images=[TextureImage('fixture.png','image/png',buffer.getvalue())];geometry.textures=[dict(source=0)]

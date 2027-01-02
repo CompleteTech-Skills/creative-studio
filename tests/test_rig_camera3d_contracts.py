@@ -750,5 +750,99 @@ class CameraMathTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.camera.unproject([1,2],0,self.world,self.np.zeros((4,4)),480,240)
 
 
+class CameraPresetResolverTests(unittest.TestCase):
+    def write_registry(self, root, camera, optics, presets):
+        documents=[optics,camera,*presets]
+        refs={}
+        for document in documents:
+            # Replace each exact reference after its target has been written.
+            def replace(value):
+                if isinstance(value,dict):
+                    if set(value)=={'id','version','path','sha256','kind'}:
+                        return deepcopy(refs[(value['kind'],value['id'])])
+                    return {key:replace(child) for key,child in value.items()}
+                if isinstance(value,list):return [replace(child) for child in value]
+                return value
+            resolved=replace(document)
+            payload=contracts.canonical_bytes(resolved)
+            name=resolved['id']+'.json'
+            (root/name).write_bytes(payload)
+            refs[(resolved['kind'],resolved['id'])]=dict(id=resolved['id'],version=resolved['version'],
+                path=name,sha256=hashlib.sha256(payload).hexdigest(),kind=resolved['kind'])
+        registry=deepcopy(fixtures()['registry'])
+        registry['resources']=list(refs.values())
+        return registry,refs
+
+    def test_shared_camera_presets_are_detached_and_project_differently(self):
+        import camera3d_presets
+        import camera3d_math
+        base=fixtures();camera=deepcopy(base['camera']);camera['id']='shared-camera'
+        optics=deepcopy(base['optics']);optics['id']='base-optics'
+        camera['optics']=pointer('optics','base-optics')
+        empty=deepcopy(base['preset']);empty['id']='neutral';empty['camera']=pointer('camera','shared-camera')
+        empty['overrides']={}
+        changed=deepcopy(empty);changed['id']='portrait';changed['overrides']={
+            'transform':dict(translation=[1,0,0],rotation=[0,0,0,1],scale=[1,1,1]),
+            'optics':pointer('optics','portrait-optics')}
+        alt=deepcopy(optics);alt['id']='portrait-optics';alt['projection']['focal_length_mm']=85
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            registry,refs=self.write_registry(root,camera,optics,[alt,empty,changed])
+            loaded=contracts.load_registry(root,registry)
+            changed_doc=next(v for v in loaded.values() if v['id']=='portrait')
+            self.assertEqual(changed_doc['overrides']['optics'],refs[('camera3d-optics','portrait-optics')])
+            source=loaded[('camera3d-camera','shared-camera','1.0.0')]
+            before=deepcopy(camera)
+            neutral=camera3d_presets.resolve_preset(root,registry,'neutral','1.0.0')
+            portrait=camera3d_presets.resolve_preset(root,registry,'portrait','1.0.0')
+            self.assertEqual(neutral['camera'],source)
+            self.assertEqual(portrait['camera']['parent'],camera['parent'])
+            self.assertEqual(portrait['camera']['animation'],camera['animation'])
+            self.assertEqual(portrait['camera']['optics'],refs[('camera3d-optics','portrait-optics')])
+            self.assertEqual(portrait['camera']['transform']['translation'],[1,0,0])
+            self.assertEqual(portrait['camera']['id'],camera['id'])
+            self.assertEqual(camera,before)
+            # Detached outputs and repeated resolution cannot affect one another.
+            portrait['camera']['transform']['translation'][0]=99
+            again=camera3d_presets.resolve_preset(root,registry,'portrait','1.0.0')
+            self.assertEqual(again['camera']['transform']['translation'],[1,0,0])
+            self.assertEqual(camera,before)
+            render=base['render']
+            world0=self._world(neutral['camera'])
+            world1=self._world(again['camera'])
+            p0=camera3d_math.projection_matrix(optics,render)
+            p1=camera3d_math.projection_matrix(alt,render)
+            point=[1,0,-5]
+            baseline=camera3d_math.project(point,world0,p0,360,240)['pixel']
+            lens_changed=camera3d_math.project(point,world0,p1,360,240)['pixel']
+            position_changed=camera3d_math.project(point,world1,p0,360,240)['pixel']
+            self.assertNotEqual(baseline,lens_changed)
+            self.assertNotEqual(baseline,position_changed)
+            self.assertNotEqual(world0.tolist(),world1.tolist())
+
+    @staticmethod
+    def _world(camera):
+        import numpy as np
+        world=np.eye(4)
+        world[:3,3]=camera['transform']['translation']
+        return world
+
+    def test_stale_hash_missing_reference_and_non_exact_identity_reject(self):
+        import camera3d_presets
+        base=fixtures();camera=deepcopy(base['camera']);camera['id']='shared-camera'
+        optics=deepcopy(base['optics']);optics['id']='base-optics';camera['optics']=pointer('optics','base-optics')
+        preset=deepcopy(base['preset']);preset['id']='one';preset['camera']=pointer('camera','shared-camera')
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);registry,refs=self.write_registry(root,camera,optics,[preset])
+            (root/'one.json').write_bytes((root/'one.json').read_bytes()+b' ')
+            with self.assertRaisesRegex(ValueError,'hash'):
+                camera3d_presets.resolve_preset(root,registry,'one','1.0.0')
+            registry,refs=self.write_registry(root,camera,optics,[preset])
+            missing=deepcopy(registry);missing['resources']=[r for r in missing['resources'] if r['id']!='base-optics']
+            with self.assertRaisesRegex(ValueError,'unresolved'):
+                camera3d_presets.resolve_preset(root,missing,'one','1.0.0')
+            with self.assertRaises((ValueError,KeyError)):
+                camera3d_presets.resolve_preset(root,registry,'one','2.0.0')
+
 if __name__ == '__main__':
     unittest.main()

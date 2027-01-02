@@ -392,6 +392,15 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             with self.subTest(filename=filename):
                 self.assertEqual(patterns.count(filename), 1)
 
+    def test_acoustic_and_robotics_sim_bridge_share_schema_math(self):
+        patterns = self._gate_patterns('schema-math')
+        for filename in (
+            'test_rig_acoustic_raytrace.py',
+            'test_rig_robotics_sim_bridge_acceptance.py',
+        ):
+            with self.subTest(filename=filename):
+                self.assertEqual(patterns.count(filename), 1)
+
     def test_acoustic_raytrace_runs_only_in_schema_math(self):
         from unittest.mock import patch
 
@@ -406,6 +415,39 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
             self.assertNotIn(filename, regression_modules('2d'))
             self.assertNotIn('test_acoustic_raytrace.py', regression_modules('2d'))
 
+    def test_robotics_sim_bridge_and_merged_gate_entries_stay_isolated(self):
+        from unittest.mock import patch
+
+        self._assert_3d_regression_runs_only_in_schema_math(
+            'test_rig_robotics_sim_bridge_acceptance.py',
+            'test_robotics_sim_bridge_acceptance.py',
+        )
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            delivery_2d = regression_modules('2d')
+            delivery_all = regression_modules('all')
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        schema_math_patterns = self._gate_patterns('schema-math')
+        interoperability_patterns = self._gate_patterns('interoperability')
+        compatibility_patterns = self._gate_patterns('compatibility')
+        for filename, expected_gate, gate_patterns in (
+            ('test_rig_robotics_sim_bridge_acceptance.py', 'schema-math', schema_math_patterns),
+            ('test_rig_camera3d_shifted_orthographic_rays.py', 'schema-math', schema_math_patterns),
+            ('test_rig_cinematics3d_masked_grade_composite.py', 'schema-math', schema_math_patterns),
+            ('test_rig_terrain_drainage_confluence_regression.py', 'schema-math', schema_math_patterns),
+            ('test_rig_vfx_volumetrics_acceptance.py', 'schema-math', schema_math_patterns),
+            ('test_rig_editor3d_commands.py', 'schema-math', schema_math_patterns),
+            ('test_rig_continuity_rig_comparison.py', 'interoperability', interoperability_patterns),
+        ):
+            with self.subTest(filename=filename):
+                self.assertTrue((ROOT / 'tests' / filename).is_file())
+                self.assertNotIn(filename, delivery_2d)
+                self.assertIn(filename, delivery_all)
+                matches = [name for name, files in groups.items() for file in files if file == filename]
+                self.assertEqual(matches, [expected_gate])
+                self.assertEqual(gate_patterns.count(filename), 1)
+                self.assertNotIn(filename, compatibility_patterns)
 
     def test_editor3d_commands_run_only_in_schema_math(self):
         from unittest.mock import patch

@@ -10,6 +10,7 @@ GROUPS={
  'schema-math': [
      'test_rig_terrain_drainage_confluence_regression.py',
      'test_rig_robotics_mjcf_sdf.py',
+     'test_rig_robotics_sim_bridge_acceptance.py',
      'test_rig_vrm_humanoid.py',
      'test_rig_acoustic_raytrace.py',
      'test_rig_audio_spatial_3d.py',
