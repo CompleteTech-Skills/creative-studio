@@ -400,6 +400,59 @@ class CapabilityTest(unittest.TestCase):
             m=result['checks'][0]['measurements']
             self.assertTrue(m['world_matrices']);self.assertTrue(m['deformation']);self.assertTrue(m['skin_bindings'])
 
+    def textured_rig(self, size, memory_mib=2048):
+        import numpy as np
+        from PIL import Image
+        from rig_jobs import save_rig
+        from rig_models import TextureImage
+        from rig_test_helpers import fixture
+
+        rig = fixture(self.root, name='rig', animated=False)
+        encoded = io.BytesIO()
+        Image.new('I;16', (size, size), 32768).save(encoded, format='PNG')
+        rig.geometry.images = [TextureImage('gray.png', 'image/png', encoded.getvalue())]
+        rig.geometry.textures = [dict(source=0)]
+        mesh = rig.geometry.meshes[0]
+        mesh.attributes['TEXCOORD_0'] = np.zeros((len(mesh.positions), 2))
+        rig.geometry.materials[mesh.material]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
+        rig.manifest['limits']['memory_bytes'] = memory_mib*1024**2
+        save_rig(rig)
+
+    def test_preview_probe_respects_process_reservation(self):
+        self.textured_rig(4096)
+        with patch('rig_render._decode_rgba') as decode:
+            with self.assertRaises(RigError) as error:
+                self.rig('visual-reference')
+            self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_TEXTURE')
+            self.assertIn('memory_bytes', error.exception.report['expected'])
+            decode.assert_not_called()
+        self.assertFalse(list((self.root/'evidence').iterdir()))
+
+    def test_preview_probe_respects_lower_manifest_limit(self):
+        self.textured_rig(2560, memory_mib=128)
+        with patch('rig_render._decode_rgba') as decode:
+            with self.assertRaises(RigError) as error:
+                self.rig('gpu-rendering')
+            self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_TEXTURE')
+            self.assertIn('memory_bytes', error.exception.report['expected'])
+            decode.assert_not_called()
+
+    def test_preview_execution_charges_live_rig_before_decode(self):
+        self.textured_rig(2048)
+        manifest = (self.root/'rig/rig.json').read_bytes()
+        owner, request = self.bound('visual-reference')
+        evidence = set((self.root/'evidence').iterdir())
+        # After the 64 MiB baseline and 32 MiB workspace, the 64 MiB
+        # texture workspace fits only if the live rig's retained bytes are ignored.
+        request['checks'][0]['resources']['memory_bytes'] = 224*1024**2
+        with patch('rig_render._decode_rgba') as decode:
+            result = self.engine(owner).run(request)
+            decode.assert_not_called()
+        self.assertEqual(result['outcome'], 'failed')
+        self.assertEqual(result['checks'][0]['unsatisfied_gates'], ['resource-memory_bytes'])
+        self.assertEqual(set((self.root/'evidence').iterdir()), evidence)
+        self.assertEqual((self.root/'rig/rig.json').read_bytes(), manifest)
+
     def test_actual_cpu_reference_does_not_grant_visual_approval(self):
         owner, request=self.bound('visual-reference')
         request['checks'][0]['needs_visual_approval']=True
