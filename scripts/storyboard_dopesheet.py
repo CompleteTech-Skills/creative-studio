@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Read-only timing charts for production and animation records.
+
+See references/storyboard-dopesheet.md for supported inputs and clock domains.
+"""
+import argparse
+import hashlib
+import html
+import json
+from dataclasses import dataclass, field
+from fractions import Fraction
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+PLOT_WIDTH = 1200
+LEFT = 220
+ROW = 34
+MAX_LANES = 512
+MAX_MARKS = 50000
+SVG = 'http://www.w3.org/2000/svg'
+ET.register_namespace('', SVG)
+
+
+def number(value):
+    return Fraction(str(value))
+
+
+def rate(value):
+    result = (Fraction(value['numerator'], value['denominator']) if isinstance(value, dict)
+              else number(value))
+    if result <= 0:
+        raise ValueError('Frame rate must be positive')
+    return result
+
+
+def show(value):
+    return str(value)
+
+
+@dataclass
+class Mark:
+    kind: str
+    start: Fraction
+    end: Fraction | None = None
+    label: str = ''
+
+
+@dataclass
+class Lane:
+    label: str
+    marks: list = field(default_factory=list)
+    budget: list = field(default_factory=lambda: [0])
+
+
+@dataclass
+class Chart:
+    lanes: list = field(default_factory=list)
+    end: Fraction = Fraction(1)
+    budget: list = field(default_factory=lambda: [0])
+
+    def lane(self, label):
+        for lane in self.lanes:
+            if lane.label == label:
+                return lane
+        if len(self.lanes) >= MAX_LANES:
+            raise ValueError('Too many chart lanes')
+        lane = Lane(str(label), budget=self.budget)
+        self.lanes.append(lane)
+        return lane
+
+
+def add(lane, kind, start, end=None, label=''):
+    start = number(start)
+    end = number(end) if end is not None else None
+    if start < 0 or (end is not None and end < start):
+        raise ValueError('Invalid chart interval')
+    if lane.budget[0] >= MAX_MARKS:
+        raise ValueError('Too many chart marks')
+    lane.budget[0] += 1
+    lane.marks.append(Mark(kind, start, end, str(label)))
+
+
+def keys(node):
+    """Walk production component/root track maps without interpreting values."""
+    if isinstance(node, dict):
+        if 'keys' in node:
+            for key in node['keys']:
+                yield key['frame']
+        else:
+            for child in node.values():
+                yield from keys(child)
+
+
+def from_production(scenes, clips=()):
+    chart = Chart()
+    lookup = {str(c['id']) + '@' + str(c['version']): c for c in clips}
+    origin = 0
+    shots = [shot for scene in scenes for shot in scene['shots']]
+    for index, shot in enumerate(shots):
+        if index:
+            add(chart.lane('Cuts'), 'cut', origin, label=shot['id'])
+        for instance in shot.get('instances', []):
+            lane = chart.lane(instance['id'])
+            for frame in keys(instance.get('tracks', {})):
+                add(lane, 'key', origin + frame, label='instance key')
+            for placement in instance.get('clips', []):
+                start, end = placement['start_frame'], placement['end_frame']
+                add(lane, 'clip', origin + start, origin + end, placement['clip'])
+                clip = lookup.get(placement['clip'])
+                if not clip:
+                    continue
+                duration = clip['duration_frames']
+                if duration <= 0:
+                    raise ValueError('Clip duration must be positive')
+                clip_keys = list(keys(clip.get('tracks', {}))) + list(keys(clip.get('root', {})))
+                contacts, events = clip.get('contacts', []), clip.get('events', [])
+                if not (clip_keys or contacts or events):
+                    continue
+                if clip.get('mode') == 'loop' and (end - start + duration - 1) // duration > MAX_MARKS:
+                    raise ValueError('Too many clip repetitions')
+                offsets = range(0, end - start, duration) if clip.get('mode') == 'loop' else (0,)
+                for offset in offsets:
+                    base = origin + start + offset
+                    limit = origin + min(end, start + offset + duration)
+                    for frame in clip_keys:
+                        if base + frame <= limit:
+                            add(lane, 'key', base + frame, label='clip key')
+                    for contact in contacts:
+                        a, b = base + contact['start_frame'], min(base + contact['end_frame'], limit)
+                        if a < b:
+                            add(lane, 'contact', a, b, contact.get('kind', 'contact'))
+                    for event in events:
+                        if base + event['frame'] < limit:
+                            add(lane, event['type'], base + event['frame'], label=event.get('id', ''))
+        for frame in keys(shot.get('camera', {})):
+            add(chart.lane('Camera'), 'key', origin + frame, label='camera key')
+        for prop in shot.get('props', []):
+            for frame in keys(prop.get('tracks', {})):
+                add(chart.lane(prop['id']), 'key', origin + frame, label='prop key')
+            for change in prop.get('ownership', []):
+                add(chart.lane(prop['id']), 'handoff', origin + change['frame'], label=change.get('event', ''))
+        origin += shot['duration_frames']
+    chart.end = max(Fraction(origin), Fraction(1))
+    return chart
+
+
+def from_rig_clip(clip, fps=None):
+    fps = rate(fps if fps is not None else clip['fps'])
+    chart = Chart(end=number(clip['duration']) * fps)
+    for track in clip.get('tracks', []):
+        lane = chart.lane(str(track['target']) + ' / ' + track['path'])
+        add(lane, 'clip', 0, chart.end, clip.get('id', 'clip'))
+        for time in track.get('times', []):
+            add(lane, 'key', number(time) * fps, label='key')
+    for event in clip.get('events', []):
+        add(chart.lane('Events'), event['type'], number(event['time']) * fps, label=event.get('value', event['type']))
+    for contact in clip.get('contacts', []):
+        add(chart.lane('Contacts'), 'contact', number(contact['start']) * fps, number(contact['end']) * fps, contact.get('id', 'contact'))
+    return chart
+
+
+def from_animation3d_clip(clip):
+    chart = Chart(end=number(clip['duration_frames']))
+    for track in clip.get('tracks', []):
+        lane = chart.lane(track['id'])
+        add(lane, 'clip', 0, chart.end, clip.get('name', clip.get('id', 'clip')))
+        for key in track.get('keys', []):
+            time = key['time']
+            add(lane, 'key', Fraction(time['frame']) + Fraction(time.get('subframe_ticks', 0), 1000000), label='key')
+    for event in clip.get('events', []):
+        add(chart.lane('Events'), event['type'], event['frame'], label=event.get('name', event['type']))
+    for contact in clip.get('contacts', []):
+        add(chart.lane('Contacts'), 'contact', contact['start_frame'], contact['end_frame'], contact.get('id', 'contact'))
+    return chart
+
+
+def from_animation3d_sequence(sequence):
+    chart = Chart(end=number(sequence['total_frames']))
+    for index, shot in enumerate(sequence['shots']):
+        if index and sequence['shots'][index - 1].get('transition_to_next', {'type': 'cut'})['type'] == 'cut':
+            add(chart.lane('Cuts'), 'cut', shot['start_frame'], label=shot['id'])
+        for placement in shot.get('clip_placements', []):
+            if not placement.get('enabled', True):
+                continue
+            start = placement['start_frame']
+            ref = placement['clip']
+            add(chart.lane(placement['actor_id']), 'clip', start, start + placement['duration_frames'],
+                ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref)
+    for event in sequence.get('markers', []):
+        add(chart.lane('Events'), event['type'], event['frame'], label=event.get('name', event['type']))
+    return chart
+
+
+def to_svg(chart):
+    if len(chart.lanes) > MAX_LANES or sum(len(l.marks) for l in chart.lanes) > MAX_MARKS:
+        raise ValueError('Chart exceeds lane or mark limit')
+    end = max(chart.end, Fraction(1), *(m.end if m.end is not None else m.start for lane in chart.lanes for m in lane.marks))
+    height = 64 + ROW * len(chart.lanes)
+    root = ET.Element('{' + SVG + '}svg', {'width': str(LEFT + PLOT_WIDTH + 20), 'height': str(height), 'viewBox': f'0 0 {LEFT + PLOT_WIDTH + 20} {height}', 'role': 'img'})
+    ET.SubElement(root, 'title').text = 'Read-only timing chart'
+    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px sans-serif;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:2}.event{fill:#a64c79}'
+    def x(frame):
+        return LEFT + float(frame / end) * PLOT_WIDTH
+    def fmt(value):
+        return f'{value:.6f}'.rstrip('0').rstrip('.')
+    for i in range(11):
+        frame = end * i / 10
+        tick = ET.SubElement(root, 'text', {'class': 'tick', 'x': fmt(x(frame)), 'y': '20', 'text-anchor': 'middle'})
+        tick.text = show(frame)
+    for index, lane in enumerate(chart.lanes):
+        y = 48 + index * ROW
+        group = ET.SubElement(root, 'g', {'class': 'lane', 'data-lane': str(index)})
+        ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(y + 5)}).text = lane.label
+        ET.SubElement(group, 'line', {'x1': str(LEFT), 'x2': str(LEFT + PLOT_WIDTH), 'y1': str(y), 'y2': str(y), 'stroke': '#ddd'})
+        for mark in lane.marks:
+            attrs = {'data-kind': mark.kind, 'data-frame': show(mark.start)}
+            if mark.end is not None:
+                attrs['data-end'] = show(mark.end)
+            px = x(mark.start)
+            if mark.kind in ('clip', 'contact') and mark.end is not None:
+                attrs.update({'class': mark.kind, 'x': fmt(px), 'y': str(y - (8 if mark.kind == 'clip' else 3)), 'width': fmt(x(mark.end) - px), 'height': '16' if mark.kind == 'clip' else '6'})
+                element = ET.SubElement(group, 'rect', attrs)
+            elif mark.kind == 'cut':
+                attrs.update({'class': 'cut', 'x1': fmt(px), 'x2': fmt(px), 'y1': str(y - 12), 'y2': str(y + 12)})
+                element = ET.SubElement(group, 'line', attrs)
+            else:
+                attrs.update({'class': 'key' if mark.kind == 'key' else 'event', 'points': f'{fmt(px)},{y-6} {fmt(px+6)},{y} {fmt(px)},{y+6} {fmt(px-6)},{y}'})
+                element = ET.SubElement(group, 'polygon', attrs)
+            ET.SubElement(element, 'title').text = f'{mark.kind}: {mark.label} ({show(mark.start)}' + (f'–{show(mark.end)}' if mark.end is not None else '') + ')'
+    return ET.tostring(root, encoding='unicode')
+
+
+def to_html(chart):
+    options = ''.join(f'<label><input type="checkbox" checked data-lane="{i}"> {html.escape(lane.label)}</label> ' for i, lane in enumerate(chart.lanes))
+    return ('<!doctype html><html lang="en"><meta charset="utf-8"><title>Timing chart</title>'
+            '<style>body{font:14px sans-serif;margin:1em}label{display:inline-block;margin:.3em} .chart{overflow:auto}</style>'
+            '<h1>Timing chart</h1><p>Hover over a mark for its details. Toggle lanes below.</p>'
+            f'<div>{options}</div><div class="chart">{to_svg(chart)}</div>'
+            '<script>document.querySelectorAll("input[data-lane]").forEach(function(c){c.addEventListener("change",function(){document.querySelector("g[data-lane=\\""+c.dataset.lane+"\\"]").style.display=c.checked?"":"none"})})</script></html>')
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding='utf-8'), parse_float=Fraction)
+
+
+def read_ref(base, record):
+    path = (base / record['path']).resolve()
+    if not path.is_relative_to(base.resolve()):
+        raise ValueError('Reference must stay inside the project directory')
+    data = path.read_bytes()
+    if 'sha256' in record and hashlib.sha256(data).hexdigest() != record['sha256']:
+        raise ValueError('Reference hash mismatch')
+    return json.loads(data, parse_float=Fraction)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('input', type=Path, help='project, scene, rig clip, Animation3D clip or sequence JSON')
+    parser.add_argument('--format', choices=('production-project', 'production-scene', 'production-clip', 'rig-clip', 'animation3d-clip', 'animation3d-sequence'), required=True)
+    parser.add_argument('--svg', type=Path, required=True)
+    parser.add_argument('--html', type=Path, required=True)
+    args = parser.parse_args()
+    data = read_json(args.input)
+    if args.format == 'production-project':
+        scenes = [read_ref(args.input.parent, ref) for ref in data['scenes']]
+        clips = [read_ref(args.input.parent, ref) for ref in data['clips']]
+        chart = from_production(scenes, clips)
+    elif args.format == 'production-scene':
+        chart = from_production([data])
+    elif args.format == 'production-clip':
+        scene = {'shots': [{'id': data['id'], 'duration_frames': data['duration_frames'], 'instances': [{'id': data['id'], 'clips': [{'clip': data['id'] + '@' + data['version'], 'start_frame': 0, 'end_frame': data['duration_frames']}]}]}]}
+        chart = from_production([scene], [data])
+    else:
+        chart = {'rig-clip': from_rig_clip, 'animation3d-clip': from_animation3d_clip, 'animation3d-sequence': from_animation3d_sequence}[args.format](data)
+    args.svg.write_text(to_svg(chart), encoding='utf-8')
+    args.html.write_text(to_html(chart), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()
